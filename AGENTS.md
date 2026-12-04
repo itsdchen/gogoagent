@@ -13,8 +13,8 @@ tokens, private transcript contents, personal paths, or customer data.
 - Agent: Codex (current session)
 - Task: Review usability, audit pending changes, and commit them for push.
 - Started: 2026-12-04
-- Status / next step: Complete; audited changes and prepared the commit for push.
-- Last verification: Privacy scan, typecheck, desktop and sidecar builds, document smoke, and diff check passed.
+- Status / next step: Complete; audited changes committed and pushed.
+- Last verification: Privacy scan, typecheck, desktop and sidecar builds, document smoke, diff check, and push passed.
 
 ## Product
 
