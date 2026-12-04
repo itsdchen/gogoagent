@@ -64,9 +64,10 @@ export async function parseCodexTranscript(
     } catch {
       continue
     }
+    if (!line || typeof line !== 'object') continue
     if (line.type === 'session_meta' && !metadata) metadata = line.payload
     const timestamp = line.timestamp
-    if (!timestamp || !Number.isFinite(Date.parse(timestamp))) continue
+    if (typeof timestamp !== 'string' || !timestamp || !Number.isFinite(Date.parse(timestamp))) continue
     if (timestamp > lastTimestamp) lastTimestamp = timestamp
     const payload = line.payload
     if (!payload) continue

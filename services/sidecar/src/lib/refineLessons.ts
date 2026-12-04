@@ -61,6 +61,8 @@ const CODEX_WRITING_GUIDANCE = [
   'Follow the requested JSON schema; this guidance applies to the strings inside it.',
 ].join('\n')
 
+const CODEX_TIMEOUT_MS = 180_000
+
 export const defaultCodexRunner: CodexRunner = async ({ prompt, schemaPath }) => {
   const lastMessageFile = path.join(
     await mkdtemp(path.join(os.tmpdir(), 'gogoagent-codex-')),
@@ -81,12 +83,46 @@ export const defaultCodexRunner: CodexRunner = async ({ prompt, schemaPath }) =>
           lastMessageFile,
           '-',
         ],
-        { stdio: ['pipe', 'inherit', 'inherit'] },
+        { stdio: ['pipe', 'ignore', 'pipe'] },
       )
-      child.on('error', reject)
-      child.on('exit', (code) => {
-        if (code === 0) resolve()
-        else reject(new Error(`codex exec exited with code ${code}`))
+      let settled = false
+      let stderrTail = ''
+      child.stderr?.setEncoding('utf8')
+      child.stderr?.on('data', (chunk: string) => {
+        stderrTail = (stderrTail + chunk).slice(-4096)
+      })
+      const finish = (err?: Error) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timeout)
+        if (err) reject(err)
+        else resolve()
+      }
+      const timeout = setTimeout(() => {
+        child.kill('SIGTERM')
+        setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+        }, 3000).unref()
+        finish(new Error('codex exec timed out after 3 minutes'))
+      }, CODEX_TIMEOUT_MS)
+      timeout.unref()
+      child.stdin.on('error', () => {
+        // Ignore EPIPE when codex exits before draining stdin; exit/error handler reports the real failure.
+      })
+      child.on('error', (error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') {
+          finish(new Error('Codex CLI (`codex`) was not found on PATH. Install Codex CLI or skip Codex-assisted actions.'))
+          return
+        }
+        finish(error)
+      })
+      child.on('exit', (code, signal) => {
+        if (code === 0) finish()
+        else {
+          const detail = stderrTail.trim().split('\n').slice(-2).join(' ').slice(0, 240)
+          const status = signal ? `signal ${signal}` : `code ${code}`
+          finish(new Error(detail ? `codex exec exited with ${status}: ${detail}` : `codex exec exited with ${status}`))
+        }
       })
       child.stdin.end(`${prompt}\n\n${CODEX_WRITING_GUIDANCE}\n`)
     })

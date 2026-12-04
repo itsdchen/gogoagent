@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { Project } from '@gogoagent/shared'
@@ -21,30 +21,43 @@ interface ArchiveFile {
 }
 
 let memory: ArchiveFile | null = null
+let loadPromise: Promise<ArchiveFile> | null = null
 let persistQueue = Promise.resolve()
 
 async function load(): Promise<ArchiveFile> {
   if (memory) return memory
-  let migratedFromCache = false
-  try {
-    let text: string
+  if (loadPromise) return loadPromise
+  loadPromise = (async () => {
+    let migratedFromCache = false
     try {
-      text = await readFile(STATE_FILE, 'utf8')
-    } catch {
-      text = await readFile(LEGACY_CACHE_FILE, 'utf8')
-      migratedFromCache = true
-    }
-    const parsed = JSON.parse(text) as ArchiveFile
-    if (parsed && parsed.entries && typeof parsed.entries === 'object') {
+      let text: string
+      try {
+        text = await readFile(STATE_FILE, 'utf8')
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error
+        text = await readFile(LEGACY_CACHE_FILE, 'utf8')
+        migratedFromCache = true
+      }
+      const parsed = JSON.parse(text) as Partial<ArchiveFile> | null
+      if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) {
+        throw new Error('Invalid workstream-archive store format')
+      }
       memory = { version: parsed.version ?? 'v1', entries: parsed.entries }
       if (migratedFromCache) await persist().catch(() => undefined)
       return memory
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        const sourceFile = migratedFromCache ? LEGACY_CACHE_FILE : STATE_FILE
+        console.error(`[gogoagent/sidecar] failed to read ${sourceFile}: ${error instanceof Error ? error.message : String(error)}`)
+        await copyFile(sourceFile, `${sourceFile}.corrupt.${Date.now()}`).catch(() => undefined)
+      }
     }
-  } catch {
-    // Fall through to empty cache.
-  }
-  memory = { version: 'v1', entries: {} }
-  return memory
+    memory = { version: 'v1', entries: {} }
+    return memory
+  })().finally(() => {
+    loadPromise = null
+  })
+  return loadPromise
 }
 
 async function persist() {

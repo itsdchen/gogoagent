@@ -168,66 +168,71 @@ export async function loadTerminalLogSessions(
   for (const cachedPath of terminalLogCache.keys()) {
     if (!validMetadataPaths.has(cachedPath)) terminalLogCache.delete(cachedPath)
   }
-  const results: Array<TranscriptParseResult | null> = await Promise.all(
-    metadataFiles.map(async (metadataPath) => {
-      try {
-        const metadataInfo = await stat(metadataPath)
-        const metadataStamp = fileStamp(metadataInfo)
-        const cached = terminalLogCache.get(metadataPath)
-        const metadata = cached && sameStamp(cached.metadataStamp, metadataStamp)
-          ? cached.metadata
-          : safeJsonParse<TerminalLogMetadata>(await readFile(metadataPath, 'utf8'))
-        if (!metadata?.id || !metadata.cwd || !metadata.startedAt || !metadata.logPath) return null
-        if (metadata.userInteracted === false) return null
+  const results: Array<TranscriptParseResult | null> = []
+  for (let start = 0; start < metadataFiles.length; start += 16) {
+    const batch = await Promise.all(
+      metadataFiles.slice(start, start + 16).map(async (metadataPath) => {
+        try {
+          const metadataInfo = await stat(metadataPath)
+          const metadataStamp = fileStamp(metadataInfo)
+          const cached = terminalLogCache.get(metadataPath)
+          const metadata = cached && sameStamp(cached.metadataStamp, metadataStamp)
+            ? cached.metadata
+            : safeJsonParse<TerminalLogMetadata>(await readFile(metadataPath, 'utf8'))
+          if (!metadata?.id || !metadata.cwd || !metadata.startedAt || !metadata.logPath) return null
+          if (metadata.userInteracted === false) return null
 
-        const sessionId = `terminal-${metadata.id}`
-        const workstreamId = metadata.workstreamId ?? `terminal-workstream-${metadata.id}`
-        const projectRoot = await deps.resolveProjectRoot(metadata.cwd)
-        const projectId = deps.projectIdForRoot(projectRoot)
-        // Legacy metadata can point at its old app directory. Prefer the log
-        // that sits beside the copied metadata so imported history is portable.
-        const logPath = await resolveLogPath(metadataPath, metadata.logPath)
-        const logInfo = await stat(logPath)
-        const logStamp = fileStamp(logInfo)
-        if (
-          cached &&
-          cached.logPath === logPath &&
-          sameStamp(cached.metadataStamp, metadataStamp) &&
-          sameStamp(cached.logStamp, logStamp)
-        ) {
-          return cached.result
-        }
+          // Legacy metadata can point at its old app directory. Prefer the log
+          // that sits beside the copied metadata so imported history is portable.
+          const logPath = cached && sameStamp(cached.metadataStamp, metadataStamp)
+            ? cached.logPath
+            : await resolveLogPath(metadataPath, metadata.logPath)
+          const logInfo = await stat(logPath)
+          const logStamp = fileStamp(logInfo)
+          if (
+            cached &&
+            cached.logPath === logPath &&
+            sameStamp(cached.metadataStamp, metadataStamp) &&
+            sameStamp(cached.logStamp, logStamp)
+          ) {
+            return cached.result
+          }
 
-        const log = await readLogTail(logPath, logInfo)
-        const updatedAt = metadata.endedAt ?? metadata.lastActivityAt ?? metadata.startedAt
-        const messages = chunkTerminalMessages(sessionId, log.text, updatedAt)
-        // A persisted log only proves that a terminal existed. The sidecar
-        // process that owned it may have exited without updating metadata, so
-        // live status is applied later from the in-memory terminal registry.
-        const status = 'archived'
-        const artifacts = [
-          makeArtifact(sessionId, 'terminal_log', 'Terminal log', {
-            path: logPath,
-            detail: `${metadata.kind ?? 'terminal'} · ${log.bytes} bytes`,
-            evidence: 'mentioned',
-            timestamp: updatedAt,
-          }),
-          makeArtifact(sessionId, 'cwd', 'Working directory', {
-            path: metadata.cwd,
-            evidence: 'workspace_root',
-            timestamp: updatedAt,
-          }),
-          ...(projectRoot !== metadata.cwd
-            ? [
-                makeArtifact(sessionId, 'directory', 'Inferred project root', {
-                  path: projectRoot,
-                  evidence: 'workspace_root',
-                  timestamp: updatedAt,
-                }),
-              ]
-            : []),
-          ...collectPathArtifacts(sessionId, log.text, updatedAt),
-        ]
+          const sessionId = `terminal-${metadata.id}`
+          const workstreamId = metadata.workstreamId ?? `terminal-workstream-${metadata.id}`
+          const projectRoot = await deps.resolveProjectRoot(metadata.cwd)
+          const projectId = deps.projectIdForRoot(projectRoot)
+
+          const log = await readLogTail(logPath, logInfo)
+          const updatedAt = metadata.endedAt ?? metadata.lastActivityAt ?? metadata.startedAt
+          const messages = chunkTerminalMessages(sessionId, log.text, updatedAt)
+          // A persisted log only proves that a terminal existed. The sidecar
+          // process that owned it may have exited without updating metadata, so
+          // live status is applied later from the in-memory terminal registry.
+          const status = 'archived'
+          const artifacts = [
+            makeArtifact(sessionId, 'terminal_log', 'Terminal log', {
+              path: logPath,
+              detail: `${metadata.kind ?? 'terminal'} · ${log.bytes} bytes`,
+              evidence: 'mentioned',
+              timestamp: updatedAt,
+            }),
+            makeArtifact(sessionId, 'cwd', 'Working directory', {
+              path: metadata.cwd,
+              evidence: 'workspace_root',
+              timestamp: updatedAt,
+            }),
+            ...(projectRoot !== metadata.cwd
+              ? [
+                  makeArtifact(sessionId, 'directory', 'Inferred project root', {
+                    path: projectRoot,
+                    evidence: 'workspace_root',
+                    timestamp: updatedAt,
+                  }),
+                ]
+              : []),
+            ...collectPathArtifacts(sessionId, log.text, updatedAt),
+          ]
 
         const result: TranscriptParseResult = {
           session: {
@@ -265,7 +270,9 @@ export async function loadTerminalLogSessions(
         return null
       }
     }),
-  )
+    )
+    results.push(...batch)
+  }
 
   return results.filter((result): result is TranscriptParseResult => result !== null)
 }

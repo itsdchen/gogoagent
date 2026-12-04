@@ -68,14 +68,28 @@ export async function findGitRoot(startPath: string) {
   }
 }
 
-export async function resolveProjectRoot(cwd: string) {
-  const gitRoot = await findGitRoot(cwd)
-  if (gitRoot) return gitRoot
+const PROJECT_ROOT_CACHE_TTL_MS = 30_000
+const projectRootCache = new Map<string, { root: string; expiresAt: number }>()
 
-  const normalized = cwd.replace(/\/$/, '') || '/'
-  const parts = normalized.split('/').filter(Boolean)
-  if (parts.length >= 3) return `/${parts.slice(0, 3).join('/')}`
-  return normalized.startsWith('/') ? normalized : `/${normalized}`
+export async function resolveProjectRoot(cwd: string) {
+  const key = path.resolve(cwd)
+  const now = Date.now()
+  const cached = projectRootCache.get(key)
+  if (cached && cached.expiresAt > now) return cached.root
+
+  const gitRoot = await findGitRoot(cwd)
+  let root: string
+  if (gitRoot) {
+    root = gitRoot
+  } else {
+    const normalized = cwd.replace(/\/$/, '') || '/'
+    const parts = normalized.split('/').filter(Boolean)
+    root = parts.length >= 3 ? `/${parts.slice(0, 3).join('/')}` : (normalized.startsWith('/') ? normalized : `/${normalized}`)
+  }
+
+  if (projectRootCache.size >= 500) projectRootCache.clear()
+  projectRootCache.set(key, { root, expiresAt: now + PROJECT_ROOT_CACHE_TTL_MS })
+  return root
 }
 
 export async function loadHistoryIndex(historyPath: string) {
@@ -99,8 +113,12 @@ export async function loadSessionMeta(sessionsDir: string) {
   try {
     const files = await walkFiles(sessionsDir, (entryPath) => entryPath.endsWith('.json'))
     for (const filePath of files) {
-      const parsed = safeJsonParse<SessionMeta>(await readFile(filePath, 'utf8'))
-      if (parsed?.sessionId) bySessionId.set(parsed.sessionId, parsed)
+      try {
+        const parsed = safeJsonParse<SessionMeta>(await readFile(filePath, 'utf8'))
+        if (parsed?.sessionId) bySessionId.set(parsed.sessionId, parsed)
+      } catch {
+        // Ignore transient vanished or unreadable session metadata files.
+      }
     }
   } catch {
     // ignore missing sessions dir
@@ -116,8 +134,12 @@ export async function loadTodoCounts(todosDir: string) {
       const base = path.basename(filePath)
       const sessionId = base.match(/^([0-9a-f-]+)-agent-/)?.[1]
       if (!sessionId) continue
-      const parsed = safeJsonParse<unknown[]>(await readFile(filePath, 'utf8'))
-      counts.set(sessionId, Array.isArray(parsed) ? parsed.length : 0)
+      try {
+        const parsed = safeJsonParse<unknown[]>(await readFile(filePath, 'utf8'))
+        counts.set(sessionId, (counts.get(sessionId) ?? 0) + (Array.isArray(parsed) ? parsed.length : 0))
+      } catch {
+        // Ignore transient vanished or unreadable todo files.
+      }
     }
   } catch {
     // ignore missing todos dir

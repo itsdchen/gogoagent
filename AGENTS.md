@@ -11,10 +11,10 @@ work, and leave it accurate when it hands off. Keep it short and never include
 tokens, private transcript contents, personal paths, or customer data.
 
 - Agent: Codex (current session)
-- Task: Ship workstream context, agent sessions, reader, and navigation updates.
-- Started: 2026-11-23
-- Status / next step: Complete; restart an older sidecar after live terminals finish to load new routes.
-- Last verification: Typecheck, desktop build, six smoke tests, and diff check passed.
+- Task: Review usability, audit pending changes, and commit them for push.
+- Started: 2026-12-04
+- Status / next step: Complete; audited changes and prepared the commit for push.
+- Last verification: Privacy scan, typecheck, desktop and sidecar builds, document smoke, and diff check passed.
 
 ## Product
 

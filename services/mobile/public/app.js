@@ -83,12 +83,19 @@ const state = {
   decision: null,
   paired: false,
   dashboardBusy: false,
+  dashboardQueued: false,
+  dashboardVersion: 0,
+  projectLoadState: 'idle',
   logRequests: new Set(),
+  logRefreshQueued: new Map(),
   navigationVersion: 0,
   logLoaded: false,
   terminalMemory: Object.create(null),
   deliveries: new Map(),
   submittedDecisions: new Map(),
+  transientFeedback: null,
+  persistTimer: null,
+  closingSheet: false,
   lastSelection: null,
   switcherSignature: '',
   afterSheetClose: null,
@@ -105,14 +112,32 @@ function terminalMemory(id) {
 }
 
 function persistWorkspace() {
+  if (state.persistTimer !== null) {
+    window.clearTimeout(state.persistTimer)
+    state.persistTimer = null
+  }
   try {
+    const entries = Object.entries(state.terminalMemory)
+    if (entries.length > 100) {
+      const pruned = Object.create(null)
+      for (const [id, value] of entries.slice(-100)) pruned[id] = value
+      state.terminalMemory = pruned
+    }
     localStorage.setItem(MEMORY_KEY, JSON.stringify({ terminals: state.terminalMemory, selection: state.lastSelection }))
   } catch {
     // Keep the in-memory draft even if browser storage is unavailable or full.
   }
 }
 
-function rememberTerminal() {
+function schedulePersistWorkspace() {
+  if (state.persistTimer !== null) return
+  state.persistTimer = window.setTimeout(() => {
+    state.persistTimer = null
+    persistWorkspace()
+  }, 250)
+}
+
+function rememberTerminal(options = {}) {
   if (!state.selectedTerminalId) return
   const memory = terminalMemory(state.selectedTerminalId)
   memory.draft = elements.feedbackText.value
@@ -120,7 +145,8 @@ function rememberTerminal() {
     memory.scrollTop = elements.terminalOutput.scrollTop
     memory.follow = terminalIsAtBottom()
   }
-  persistWorkspace()
+  if (options.deferred) schedulePersistWorkspace()
+  else persistWorkspace()
 }
 
 function resizeComposer() {
@@ -132,9 +158,14 @@ function resizeComposer() {
 
 function syncViewport() {
   const viewport = window.visualViewport
-  document.documentElement.style.setProperty('--viewport-height', `${viewport?.height ?? window.innerHeight}px`)
-  document.documentElement.style.setProperty('--viewport-top', `${viewport?.offsetTop ?? 0}px`)
-  document.documentElement.style.setProperty('--viewport-bottom', `${Math.max(0, window.innerHeight - (viewport?.height ?? window.innerHeight) - (viewport?.offsetTop ?? 0))}px`)
+  if (viewport && viewport.scale > 1.01) return
+  const height = viewport?.height ?? window.innerHeight
+  const offsetTop = viewport?.offsetTop ?? 0
+  const bottom = Math.max(0, window.innerHeight - height - offsetTop)
+  document.documentElement.style.setProperty('--viewport-height', `${height}px`)
+  document.documentElement.style.setProperty('--viewport-top', `${offsetTop}px`)
+  document.documentElement.style.setProperty('--viewport-bottom', `${bottom}px`)
+  document.body.classList.toggle('keyboard-open', bottom > 80)
   if (state.selectedTerminalId && terminalMemory(state.selectedTerminalId).follow) {
     elements.terminalOutput.scrollTop = elements.terminalOutput.scrollHeight
   }
@@ -172,9 +203,12 @@ function openSheet(dialog) {
 }
 
 function closeSheet(afterClose = null) {
+  if (state.closingSheet) return
   state.afterSheetClose = afterClose
-  if (history.state?.sheet) history.back()
-  else {
+  if (history.state?.sheet) {
+    state.closingSheet = true
+    history.back()
+  } else {
     sheets.forEach((sheet) => { if (sheet.open) sheet.close() })
     state.afterSheetClose = null
     afterClose?.()
@@ -225,11 +259,13 @@ async function api(path, options = {}) {
   })
   const payload = await response.json().catch(() => ({}))
   if (response.status === 401 && path !== '/api/pair') {
-    showPairing()
+    showPairing({ reason: 'Your pairing session expired. Pair this phone again to continue.' })
   }
   if (!response.ok) {
     const message = payload.error || payload.detail || `Request failed (${response.status})`
-    throw new Error(message)
+    const error = new Error(message)
+    error.status = response.status
+    throw error
   }
   return payload
 }
@@ -239,15 +275,28 @@ function setStatus(element, message, isError = false) {
   element.classList.toggle('error', isError)
 }
 
-function showPairing() {
+function showPairing(options = {}) {
   rememberTerminal()
   state.navigationVersion++
   state.paired = false
+  state.selectedProjectId = null
+  state.selectedTerminalId = null
+  state.projectDetail = null
+  state.decision = null
+  state.logLoaded = false
+  state.projectLoadState = 'idle'
+  state.closingSheet = false
   sheets.forEach((sheet) => { if (sheet.open) sheet.close() })
+  if (history.state?.sheet || history.state?.workspace) {
+    history.replaceState({}, '')
+  }
   document.body.classList.remove('working')
+  elements.detailView.hidden = true
+  elements.listView.hidden = false
   elements.appView.hidden = true
   elements.pairView.hidden = false
-  elements.pairCode.focus()
+  if (options.reason) setStatus(elements.pairStatus, options.reason, true)
+  if (options.focus !== false) elements.pairCode.focus()
 }
 
 function showApp() {
@@ -438,9 +487,11 @@ function renderTerminals() {
   const terminals = state.terminals.filter((terminal) => projects.has(terminal.workstreamId))
     .sort((left, right) => rank(left) - rank(right))
   const selected = currentTerminal()
-  elements.workspaceEmpty.hidden = Boolean(selected)
-  elements.terminalPanel.hidden = !selected
-  elements.workspaceEmpty.textContent = 'No terminal selected. Open Context to review this workstream, or return to your workstreams.'
+  if (state.projectLoadState === 'idle') {
+    elements.workspaceEmpty.hidden = Boolean(selected)
+    elements.terminalPanel.hidden = !selected
+    elements.workspaceEmpty.textContent = 'No terminal selected. Open Context to review this workstream, or return to your workstreams.'
+  }
   elements.nextAgentButton.hidden = !nextWaitingAgent()
   const signature = JSON.stringify([state.selectedTerminalId, terminals.map((terminal) => [
     terminal.id, terminal.title, terminal.kind, terminal.status, terminal.needsInput, terminal.exitCode,
@@ -472,7 +523,7 @@ function currentTerminal() {
 
 function stripTerminalCodes(value) {
   return value
-    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, '')
+    .replace(/\u001b\](?:[^\u0007\u001b]|\u001b(?!\\))*(?:\u0007|\u001b\\)/g, '')
     .replace(/\u001bP[\s\S]*?\u001b\\/g, '')
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\r/g, '')
@@ -607,7 +658,12 @@ function renderTerminalPanel() {
   elements.inputLabel.textContent = `To ${terminal.title || kindLabel(terminal.kind)}`
   elements.inputLabel.title = elements.inputLabel.textContent
   elements.sendFeedbackButton.textContent = delivery?.pending ? 'Sending…' : 'Send'
-  setStatus(elements.feedbackStatus, delivery?.message || '', delivery?.error)
+  const statusEntry = delivery?.message
+    ? { message: delivery.message, error: Boolean(delivery.error) }
+    : state.transientFeedback?.terminalId === terminal.id
+      ? state.transientFeedback
+      : null
+  setStatus(elements.feedbackStatus, statusEntry?.message || '', Boolean(statusEntry?.error))
   elements.feedbackText.disabled = !canRespond
   elements.sendFeedbackButton.disabled = !canRespond
   elements.feedbackText.placeholder = canRespond
@@ -617,29 +673,66 @@ function renderTerminalPanel() {
   renderDecisionReceipt()
 }
 
+function pruneRuntimeTerminalCaches() {
+  const activeIds = new Set(state.terminals.map((terminal) => terminal.id))
+  for (const id of [...state.deliveries.keys()]) {
+    if (!activeIds.has(id) && !state.deliveries.get(id)?.pending) state.deliveries.delete(id)
+  }
+  for (const id of [...state.submittedDecisions.keys()]) {
+    if (!activeIds.has(id)) state.submittedDecisions.delete(id)
+  }
+}
+
 async function refreshDashboard(showActivity = false) {
-  if (!state.paired || state.dashboardBusy || document.hidden) return
+  if (!state.paired) return
+  if (document.hidden && !showActivity) return
+  if (state.dashboardBusy) {
+    if (showActivity) state.dashboardQueued = true
+    return
+  }
   state.dashboardBusy = true
+  const version = ++state.dashboardVersion
   if (showActivity) {
     elements.refreshButton.disabled = true
     setConnection('Refreshing')
   }
   try {
     const dashboard = await api('/api/dashboard')
+    if (version !== state.dashboardVersion || !state.paired) return
     state.projects = Array.isArray(dashboard.projects) ? dashboard.projects : []
     state.attention = Array.isArray(dashboard.attention) ? dashboard.attention : []
     state.terminals = Array.isArray(dashboard.terminals) ? dashboard.terminals : []
+    pruneRuntimeTerminalCaches()
+    if (state.projectDetail?.project?.id) {
+      const updatedProject = state.projects.find((project) => project.id === state.projectDetail.project.id)
+      if (updatedProject) {
+        state.projectDetail = { ...state.projectDetail, project: updatedProject }
+        if (elements.stateForm.hidden) renderStateSummary(updatedProject)
+        renderDecisionCard(currentTerminal())
+      }
+    }
+    if (state.transientFeedback?.source === 'dashboard') {
+      state.transientFeedback = null
+      if (state.selectedTerminalId) renderTerminalPanel()
+    }
     setConnection('Connected', 'online')
     renderAttention()
     renderWorkstreams()
     if (state.selectedProjectId) renderTerminals()
     if (state.selectedTerminalId) await refreshTerminalLog()
   } catch (error) {
-    setConnection('Offline · reconnecting', 'offline')
-    if (showActivity) setStatus(elements.feedbackStatus, error.message, true)
+    setConnection(showActivity ? `Refresh failed · ${error.message}` : 'Offline · reconnecting', 'offline')
+    if (showActivity && state.selectedTerminalId) {
+      state.transientFeedback = { terminalId: state.selectedTerminalId, message: error.message, error: true, source: 'dashboard' }
+      setStatus(elements.feedbackStatus, error.message, true)
+    }
   } finally {
     state.dashboardBusy = false
     elements.refreshButton.disabled = false
+    if (state.dashboardQueued) {
+      state.dashboardQueued = false
+      void refreshDashboard(true)
+    }
   }
 }
 
@@ -655,6 +748,7 @@ async function selectProject(projectId, terminalId, navigate = true) {
   if (navigate && opening) history.pushState({ workspace: { projectId, terminalId } }, '')
   state.selectedProjectId = projectId
   state.selectedTerminalId = null
+  state.projectLoadState = 'loading'
   state.logLoaded = false
   state.terminalLog = ''
   state.decision = null
@@ -691,6 +785,7 @@ async function selectProject(projectId, terminalId, navigate = true) {
     }
     $('context-button').disabled = false
     elements.continueButton.disabled = false
+    state.projectLoadState = 'idle'
     const terminals = projectTerminals(projectId)
     const selected = terminals.find((terminal) => terminal.id === terminalId)
       || terminals.find((terminal) => terminal.id === project.view?.terminalId)
@@ -703,6 +798,7 @@ async function selectProject(projectId, terminalId, navigate = true) {
     }
   } catch (error) {
     if (version !== state.navigationVersion) return
+    state.projectLoadState = 'error'
     elements.workspaceEmpty.hidden = false
     elements.workspaceEmpty.textContent = `Could not open workstream: ${error.message}. Go back and try again.`
   }
@@ -797,24 +893,47 @@ async function submitContinuation(event) {
 }
 
 async function refreshTerminalLog(scrollToBottom = false) {
-  if (!state.selectedTerminalId || document.hidden) return
+  if (!state.selectedTerminalId || (document.hidden && !scrollToBottom)) return
   const terminalId = state.selectedTerminalId
   const version = state.navigationVersion
   const requestKey = `${version}:${terminalId}`
-  if (state.logRequests.has(requestKey)) return
+  if (state.logRequests.has(requestKey)) {
+    state.logRefreshQueued.set(requestKey, Boolean(state.logRefreshQueued.get(requestKey) || scrollToBottom))
+    return
+  }
   state.logRequests.add(requestKey)
   try {
     const log = await api(`/api/terminals/${encodeURIComponent(terminalId)}/log`)
     const terminal = state.terminals.find((entry) => entry.id === terminalId)
-    const decision = terminal && terminal.kind !== 'shell'
-      ? await api(`/api/terminals/${encodeURIComponent(terminalId)}/decision`).catch(() => null)
-      : null
+    let decision = state.decision
+    if (terminal && terminal.kind !== 'shell') {
+      try {
+        decision = await api(`/api/terminals/${encodeURIComponent(terminalId)}/decision`)
+      } catch {
+        // Keep the last known decision state on transient errors.
+      }
+    } else {
+      decision = null
+    }
     if (terminalId !== state.selectedTerminalId || version !== state.navigationVersion || !state.paired) return
     const memory = terminalMemory(terminalId)
     const followOutput = scrollToBottom || (state.logLoaded ? terminalIsAtBottom() : memory.follow)
     const previousScrollTop = state.logLoaded ? elements.terminalOutput.scrollTop : memory.scrollTop
-    state.terminalLog = stripTerminalCodes(typeof log.data === 'string' ? log.data : '')
+    const nextLog = stripTerminalCodes(typeof log.data === 'string' ? log.data : '')
+    const currentDelivery = state.deliveries.get(terminalId)
+    if (state.logLoaded && nextLog !== state.terminalLog) {
+      if (currentDelivery && !currentDelivery.pending && !currentDelivery.error) {
+        state.deliveries.delete(terminalId)
+      }
+    }
+    if (currentDelivery?.promptChanged && !decision?.waiting) {
+      state.deliveries.delete(terminalId)
+    }
+    state.terminalLog = nextLog
     state.decision = decision
+    if (state.transientFeedback?.terminalId === terminalId && state.transientFeedback.source === 'log') {
+      state.transientFeedback = null
+    }
     renderTerminalPanel()
     elements.terminalOutput.scrollTop = followOutput ? elements.terminalOutput.scrollHeight : previousScrollTop
     state.logLoaded = true
@@ -823,10 +942,18 @@ async function refreshTerminalLog(scrollToBottom = false) {
     elements.terminalLatest.hidden = terminalIsAtBottom()
   } catch (error) {
     if (terminalId === state.selectedTerminalId && version === state.navigationVersion) {
+      state.transientFeedback = { terminalId, message: `Output unavailable: ${error.message}`, error: true, source: 'log' }
       setStatus(elements.feedbackStatus, `Output unavailable: ${error.message}`, true)
     }
   } finally {
     state.logRequests.delete(requestKey)
+    if (state.logRefreshQueued.has(requestKey)) {
+      const queuedScroll = state.logRefreshQueued.get(requestKey)
+      state.logRefreshQueued.delete(requestKey)
+      if (terminalId === state.selectedTerminalId && version === state.navigationVersion && state.paired) {
+        void refreshTerminalLog(Boolean(queuedScroll))
+      }
+    }
   }
 }
 
@@ -835,6 +962,7 @@ async function sendResponse(text, sourceButton, isQuickChoice = false, decisionI
   if (!terminal || terminal.status !== 'running' || terminal.kind === 'shell' || state.deliveries.get(terminal.id)?.pending) return
   rememberTerminal()
   const originalDraft = terminalMemory(terminal.id).draft
+  state.transientFeedback = null
   const delivery = { pending: true, message: 'Sending…', error: false }
   state.deliveries.set(terminal.id, delivery)
   renderTerminalPanel()
@@ -845,6 +973,12 @@ async function sendResponse(text, sourceButton, isQuickChoice = false, decisionI
     })
     if (state.deliveries.get(terminal.id) !== delivery) return
     delivery.message = 'Sent to terminal.'
+    window.setTimeout(() => {
+      if (state.deliveries.get(terminal.id) === delivery && !delivery.pending && !delivery.error) {
+        state.deliveries.delete(terminal.id)
+        if (state.paired && state.selectedTerminalId === terminal.id) renderTerminalPanel()
+      }
+    }, 4500)
     if (isQuickChoice && decisionId) state.submittedDecisions.set(terminal.id, decisionId)
     if (isQuickChoice && response.receipt && state.selectedTerminalId === terminal.id) {
       terminal.needsInput = false
@@ -862,7 +996,12 @@ async function sendResponse(text, sourceButton, isQuickChoice = false, decisionI
       if (state.paired && state.selectedTerminalId === terminal.id) refreshTerminalLog(true)
     }, 350)
   } catch (error) {
-    delivery.message = `Send not confirmed. Check the output before retrying. ${error.message}`
+    if (error.status === 409) {
+      delivery.message = `Prompt changed — nothing was sent. ${error.message}`
+      delivery.promptChanged = true
+    } else {
+      delivery.message = `Send not confirmed. Check the output before retrying. ${error.message}`
+    }
     delivery.error = true
     if (isQuickChoice && decisionId) window.setTimeout(() => refreshTerminalLog(true), 0)
   } finally {
@@ -934,6 +1073,7 @@ for (const sheet of sheets) {
   })
 }
 window.addEventListener('popstate', (event) => {
+  state.closingSheet = false
   sheets.forEach((sheet) => { if (sheet.open) sheet.close() })
   const afterClose = state.afterSheetClose
   state.afterSheetClose = null
@@ -943,19 +1083,30 @@ window.addEventListener('popstate', (event) => {
   else if (selection.projectId !== state.selectedProjectId || selection.terminalId !== state.selectedTerminalId) {
     selectProject(selection.projectId, selection.terminalId, false)
   }
-  if (event.state?.sheet) $(event.state.sheet)?.showModal()
+  if (event.state?.sheet && event.state.sheet !== 'continuation-dialog') {
+    if (event.state.sheet === 'agents-dialog') renderTerminals()
+    $(event.state.sheet)?.showModal()
+  }
   afterClose?.()
 })
 
 elements.feedbackText.addEventListener('input', () => {
   if (!state.selectedTerminalId) return
+  if (state.deliveries.get(state.selectedTerminalId)?.promptChanged) {
+    state.deliveries.delete(state.selectedTerminalId)
+    setStatus(elements.feedbackStatus, '', false)
+  }
+  if (state.transientFeedback?.terminalId === state.selectedTerminalId) {
+    state.transientFeedback = null
+    setStatus(elements.feedbackStatus, state.deliveries.get(state.selectedTerminalId)?.message || '', Boolean(state.deliveries.get(state.selectedTerminalId)?.error))
+  }
   terminalMemory(state.selectedTerminalId).draft = elements.feedbackText.value
   persistWorkspace()
   resizeComposer()
 })
 elements.terminalOutput.addEventListener('scroll', () => {
   elements.terminalLatest.hidden = terminalIsAtBottom()
-  if (state.logLoaded) rememberTerminal()
+  if (state.logLoaded) rememberTerminal({ deferred: true })
 }, { passive: true })
 elements.terminalWrap.addEventListener('change', () => {
   elements.terminalOutput.classList.toggle('no-wrap', !elements.terminalWrap.checked)
@@ -1032,6 +1183,9 @@ elements.feedbackForm.addEventListener('submit', async (event) => {
   event.preventDefault()
   const text = elements.feedbackText.value.trim()
   if (!text) {
+    if (state.selectedTerminalId) {
+      state.transientFeedback = { terminalId: state.selectedTerminalId, message: 'Write a response first.', error: true, source: 'validation' }
+    }
     setStatus(elements.feedbackStatus, 'Write a response first.', true)
     return
   }
@@ -1041,10 +1195,14 @@ elements.feedbackForm.addEventListener('submit', async (event) => {
 elements.signoutButton.addEventListener('click', async () => {
   try {
     await api('/api/signout', { method: 'POST', body: JSON.stringify({}) })
+  } catch {
+    // Clear local phone state even if the gateway is currently unreachable.
   } finally {
     showList()
     state.terminalMemory = Object.create(null)
     state.deliveries.clear()
+    state.submittedDecisions.clear()
+    state.transientFeedback = null
     persistWorkspace()
     history.replaceState({}, '')
     state.projects = []
@@ -1098,7 +1256,7 @@ async function boot() {
   const pairingToken = fragment.get('pair')
   if (pairingToken) {
     window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
-    showPairing()
+    showPairing({ focus: false })
     setStatus(elements.pairStatus, 'Pairing this phone…')
     try {
       await api('/api/pair', { method: 'POST', body: JSON.stringify({ code: pairingToken }) })

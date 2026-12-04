@@ -4,7 +4,7 @@ import { get as httpGet } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import QRCode from 'qrcode'
-import type { AttentionItem, DebugState, HealthResponse, LinkedInvestigation, MessageSearchResponse, RepositoryState, SessionDetail, SidecarSnapshot, TerminalDecision, TerminalDecisionReceipt, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamState, WorkstreamTextFile } from '@gogoagent/shared'
+import type { AttentionItem, AutoDocumentSettings, DebugState, HealthResponse, LinkedInvestigation, MessageSearchResponse, RepositoryState, SessionDetail, SidecarSnapshot, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamReadableFile, WorkstreamState, WorkstreamTextFile } from '@gogoagent/shared'
 
 type TerminalKind = 'shell' | 'claude' | 'codex' | 'agy'
 
@@ -70,10 +70,16 @@ function readAuthToken() {
   return token
 }
 
-let authToken = readAuthToken()
+let authToken = ''
+try {
+  authToken = readAuthToken()
+} catch {
+  // Sidecar may still be starting; requestJson and ensureTerminalEvents will load it lazily.
+}
 let terminalEventsConnected = false
 let terminalEventsConnectionId = 0
 let terminalEventsReconnectTimer: ReturnType<typeof setTimeout> | null = null
+let terminalEventsRequest: ReturnType<typeof httpGet> | null = null
 const terminalCreatedCallbacks = new Set<(record: TerminalSessionRecord) => void>()
 const terminalDataCallbacks = new Set<(payload: TerminalDataPayload) => void>()
 const terminalExitCallbacks = new Set<(payload: TerminalExitPayload) => void>()
@@ -97,6 +103,13 @@ async function requestJson<T>(path: string, init: SidecarRequestInit = {}): Prom
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
   })
 
+  if (!authToken) {
+    try {
+      authToken = readAuthToken()
+    } catch {
+      // Fall through so callers receive a structured error or retry via waitForSidecar.
+    }
+  }
   const requestToken = authToken
   let response = await makeRequest(requestToken)
   if (response.status === 401) {
@@ -201,8 +214,19 @@ function terminalPath(id: string, suffix: string) {
 }
 
 function dispatchTerminalEvent<T>(data: string, callbacks: Set<(payload: T) => void>) {
-  const payload = JSON.parse(data) as T
-  for (const callback of callbacks) callback(payload)
+  let payload: T
+  try {
+    payload = JSON.parse(data) as T
+  } catch {
+    return
+  }
+  for (const callback of callbacks) {
+    try {
+      callback(payload)
+    } catch {
+      // Isolate subscriber errors so one handler never wedges the SSE stream.
+    }
+  }
 }
 
 function hasTerminalEventSubscribers() {
@@ -234,10 +258,13 @@ function ensureTerminalEvents() {
   const disconnected = () => {
     if (connectionId !== terminalEventsConnectionId) return
     terminalEventsConnected = false
+    terminalEventsRequest = null
     scheduleTerminalEventsReconnect()
   }
 
-  const request = httpGet(`${baseUrl}/terminals/events?token=${encodeURIComponent(authToken)}`, (response) => {
+  const request = httpGet(`${baseUrl}/terminals/events`, {
+    headers: { authorization: `Bearer ${authToken}` },
+  }, (response) => {
     if (response.statusCode !== 200) {
       response.resume()
       disconnected()
@@ -286,8 +313,22 @@ function ensureTerminalEvents() {
     })
   })
 
+  terminalEventsRequest = request
   request.once('error', () => {
     disconnected()
+  })
+}
+
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeunload', () => {
+    if (terminalEventsReconnectTimer !== null) {
+      clearTimeout(terminalEventsReconnectTimer)
+      terminalEventsReconnectTimer = null
+    }
+    terminalEventsConnectionId += 1
+    terminalEventsConnected = false
+    terminalEventsRequest?.destroy()
+    terminalEventsRequest = null
   })
 }
 
@@ -346,12 +387,22 @@ contextBridge.exposeInMainWorld('gogoagent', {
       requestJson<{ project: import('@gogoagent/shared').Project }>(`/workstreams/${encodeURIComponent(id)}/state`, { method: 'PATCH', body: state }),
     getDocument: (id: string) =>
       requestJson<WorkstreamDocument>(`/workstreams/${encodeURIComponent(id)}/document`),
+    listReadableFiles: async (id: string) => {
+      const response = await requestJson<{ files: WorkstreamReadableFile[] }>(`/workstreams/${encodeURIComponent(id)}/readable-files`)
+      return response.files
+    },
     readTextFile: (id: string, filePath: string, terminalId?: string) =>
       requestJson<WorkstreamTextFile>(`/workstreams/${encodeURIComponent(id)}/read-file`, { method: 'POST', body: { path: filePath, terminalId } }),
     draftDocument: (id: string) =>
       requestJson<WorkstreamDocument>(`/workstreams/${encodeURIComponent(id)}/document/draft`, { method: 'POST' }),
     saveDocument: (id: string, document: WorkstreamDocument) =>
       requestJson<WorkstreamDocument>(`/workstreams/${encodeURIComponent(id)}/document`, { method: 'PATCH', body: document }),
+    dismissPendingDocumentDraft: (id: string) =>
+      requestJson<WorkstreamDocument>(`/workstreams/${encodeURIComponent(id)}/document/pending/dismiss`, { method: 'POST' }),
+    getAutoDocumentSettings: () =>
+      requestJson<AutoDocumentSettings>('/settings/auto-document'),
+    setAutoDocumentEnabled: (enabled: boolean) =>
+      requestJson<AutoDocumentSettings>('/settings/auto-document', { method: 'PATCH', body: { enabled } }),
     askOverview: (id: string, input: { question: string; mode: 'answer' | 'rewrite'; section?: keyof WorkstreamDocumentSections; history: Array<{ role: 'user' | 'assistant'; text: string }> }) =>
       requestJson<WorkstreamChatResponse>(`/workstreams/${encodeURIComponent(id)}/overview/chat`, { method: 'POST', body: input }),
     listInvestigations: (id: string) =>
@@ -382,10 +433,6 @@ contextBridge.exposeInMainWorld('gogoagent', {
     },
     readLog: (id: string, maxBytes?: number) =>
       requestJson<TerminalLogReplay>(`${terminalPath(id, 'log')}${maxBytes === undefined ? '' : `?maxBytes=${encodeURIComponent(String(maxBytes))}`}`),
-    getDecision: (id: string) =>
-      requestJson<TerminalDecision>(terminalPath(id, 'decision')),
-    respondChoice: (id: string, value: string, decisionId: string) =>
-      requestJson<{ receipt: TerminalDecisionReceipt | null }>(terminalPath(id, 'respond'), { method: 'POST', body: { text: value, submit: true, choice: true, decisionId } }),
     write: (id: string, data: string) =>
       requestJson<void>(terminalPath(id, 'write'), { method: 'POST', body: { data } }),
     resize: (id: string, cols: number, rows: number) =>

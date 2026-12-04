@@ -22,8 +22,8 @@ import {
   parseTranscript,
 } from './lib/parseTranscript.js'
 import { parseCodexTranscript } from './lib/parseCodexTranscript.js'
-import { loadAgyConversationSessions } from './lib/agyConversations.js'
-import { readWorkstreamTextFile } from './lib/workstreamFiles.js'
+import { loadAgyConversationSessions, loadAgyWorkspaceResume } from './lib/agyConversations.js'
+import { extractTerminalMarkdownPaths, listWorkstreamReadableFiles, readWorkstreamTextFile } from './lib/workstreamFiles.js'
 import { decisionPromptFromLog, decisionQuestion } from './lib/decisionPrompt.js'
 import { getAllAutoTitles } from './lib/autoTitleStore.js'
 import { getAllRefined, getRefinedForSession } from './lib/refineCache.js'
@@ -38,6 +38,7 @@ import {
   killTerminal,
   readTerminalLog,
   resizeTerminal,
+  shutdownAllTerminals,
   terminalRecords,
   writeTerminal,
   type CreateTerminalInput,
@@ -63,7 +64,22 @@ import {
 import { getAllOverrides, setProjectTitle, setSessionTitle } from './lib/titleStore.js'
 import { migrateLegacyClauderatorState } from './lib/legacyClauderatorMigration.js'
 import { applyWorkstreamStates, setWorkstreamState } from './lib/workstreamState.js'
-import { askWorkstreamDocument, DocumentConflictError, draftWorkstreamDocument, getWorkstreamDocument, saveWorkstreamDocument } from './lib/workstreamDocuments.js'
+import {
+  askWorkstreamDocument,
+  dismissPendingAutoDraft,
+  DocumentConflictError,
+  draftWorkstreamDocument,
+  getWorkstreamDocument,
+  saveWorkstreamDocument,
+} from './lib/workstreamDocuments.js'
+import {
+  flushAutoDocumentStore,
+  getAutoDocumentSettings,
+  recordLiveWorkstreamActivity,
+  resetWorkstreamAutoDocumentLedger,
+  runAutoDocumentPass,
+  setAutoDocumentEnabled,
+} from './lib/workstreamAutoDocument.js'
 import { addInvestigation, getInvestigation, listInvestigations, markInvestigationStarted, removeInvestigation } from './lib/linkedInvestigations.js'
 import { applyWorkstreamViews, getWorkstreamViewRevision, markWorkstreamViewed } from './lib/workstreamViews.js'
 import { getMobileGatewayStatus, startMobileGateway, stopMobileGateway, stopMobileGatewayOnExit } from './lib/mobileGateway.js'
@@ -142,26 +158,24 @@ function setRendererCorsHeaders(req: http.IncomingMessage, res: http.ServerRespo
   }
 }
 
-function makeTranscriptCacheContext(
+function makeTranscriptCacheContextForSession(
+  sessionId: string,
   historyIndex: Awaited<ReturnType<typeof loadHistoryIndex>>,
   sessionMeta: Awaited<ReturnType<typeof loadSessionMeta>>,
   todoCounts: Awaited<ReturnType<typeof loadTodoCounts>>,
 ) {
-  const historyParts = [...historyIndex.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([sessionId, entries]) => {
-      const latest = entries.at(-1)
-      return ['history', sessionId, entries.length, latest?.timestamp ?? '', latest?.display ?? '', latest?.project ?? ''].join('\t')
-    })
-  const sessionParts = [...sessionMeta.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([sessionId, meta]) =>
-      ['session', sessionId, meta.pid ?? '', meta.cwd ?? '', meta.startedAt ?? ''].join('\t'),
-    )
-  const todoParts = [...todoCounts.entries()]
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([sessionId, count]) => ['todo', sessionId, count].join('\t'))
-  return stableId('transcript-context', [...historyParts, ...sessionParts, ...todoParts].join('\n'))
+  const entries = historyIndex.get(sessionId)
+  const latest = entries?.at(-1)
+  const historyPart = entries
+    ? ['history', sessionId, entries.length, latest?.timestamp ?? '', latest?.display ?? '', latest?.project ?? ''].join('\t')
+    : ''
+  const meta = sessionMeta.get(sessionId)
+  const sessionPart = meta
+    ? ['session', sessionId, meta.pid ?? '', meta.cwd ?? '', meta.startedAt ?? ''].join('\t')
+    : ''
+  const todoCount = todoCounts.get(sessionId)
+  const todoPart = todoCount !== undefined ? ['todo', sessionId, todoCount].join('\t') : ''
+  return stableId('transcript-context-v2', [historyPart, sessionPart, todoPart].join('\n'))
 }
 
 // Wraps the lib discovery helpers with runStep instrumentation so /debug/state
@@ -187,38 +201,59 @@ async function loadTranscripts(): Promise<{ results: TranscriptParseResult[]; fi
   )
   setCount('transcriptFiles', transcriptFiles.length)
 
-  const cacheContext = makeTranscriptCacheContext(historyIndex, sessionMeta, todoCounts)
   let cacheHits = 0
   let cacheMisses = 0
   const results = await runStep(
     'parseTranscripts',
     async () => {
-      const parsed = await Promise.all(
-        transcriptFiles.map(async (filePath) => {
-          try {
-            const stamp = await stampTranscript(filePath, cacheContext)
-            const cached = await getCachedTranscript(stamp)
-            if (cached) {
-              cacheHits += 1
-              return cached
-            }
+      const parsed: Array<TranscriptParseResult | null> = []
+      for (let start = 0; start < transcriptFiles.length; start += 16) {
+        const batch = await Promise.all(
+          transcriptFiles.slice(start, start + 16).map(async (filePath) => {
+            try {
+              const sessionKey = path.basename(filePath, '.jsonl')
+              const cacheContext = makeTranscriptCacheContextForSession(sessionKey, historyIndex, sessionMeta, todoCounts)
+              const stamp = await stampTranscript(filePath, cacheContext)
+              const cached = await getCachedTranscript(stamp)
+              if (cached) {
+                if (cached.session.id === sessionKey) {
+                  cacheHits += 1
+                  return cached
+                }
+                const actualContext = makeTranscriptCacheContextForSession(cached.session.id, historyIndex, sessionMeta, todoCounts)
+                const actualStamp = await stampTranscript(filePath, actualContext)
+                const actualCached = await getCachedTranscript(actualStamp)
+                if (actualCached) {
+                  cacheHits += 1
+                  return actualCached
+                }
+              }
 
-            cacheMisses += 1
-            const result = await parseTranscript(
-              filePath,
-              historyIndex,
-              sessionMeta,
-              todoCounts,
-              parseTranscriptDeps,
-            )
-            if (result) await putCachedTranscript(stamp, result)
-            return result
-          } catch (error) {
-            recordError('parseTranscript', error instanceof Error ? error.message : String(error), filePath)
-            return null
-          }
-        }),
-      )
+              cacheMisses += 1
+              const result = await parseTranscript(
+                filePath,
+                historyIndex,
+                sessionMeta,
+                todoCounts,
+                parseTranscriptDeps,
+              )
+              if (result) {
+                await putCachedTranscript(stamp, result)
+                if (result.session.id !== sessionKey) {
+                  const actualContext = makeTranscriptCacheContextForSession(result.session.id, historyIndex, sessionMeta, todoCounts)
+                  const actualStamp = await stampTranscript(filePath, actualContext)
+                  await putCachedTranscript(actualStamp, result)
+                }
+              }
+              return result
+            } catch (error) {
+              recordError('parseTranscript', error instanceof Error ? error.message : String(error), filePath)
+              return null
+            }
+          }),
+        )
+        parsed.push(...batch)
+      }
       return parsed.filter((result): result is TranscriptParseResult => result !== null)
     },
     (value) => ({ count: value.length, detail: `${cacheHits} cached, ${cacheMisses} parsed` }),
@@ -295,6 +330,7 @@ function findNativeTranscriptForTerminal(
   nativeResults: TranscriptParseResult[],
   usedNativeSessionIds: Set<string>,
   workstreamIdByNativeSessionId: Map<string, string>,
+  options: { allowAgyOverlapFallback?: boolean } = {},
 ) {
   const resumeSessionId = terminalResult.terminalResumeSessionId?.trim()
   if (resumeSessionId) {
@@ -323,21 +359,42 @@ function findNativeTranscriptForTerminal(
   const terminalStarted = Date.parse(terminalResult.session.startedAt)
   const terminalCwd = normalizedPathKey(terminalResult.session.cwd)
   if (!Number.isFinite(terminalStarted)) return undefined
+  const liveTerminal = terminalRecords().find((record) => `terminal-${record.id}` === terminalResult.session.id)
+  const terminalLastActivity = Date.parse(liveTerminal?.lastActivityAt ?? terminalResult.session.updatedAt)
 
-  return nativeResults
+  const sameWorkspace = nativeResults
     .filter((candidate) => !usedNativeSessionIds.has(candidate.session.id))
     .filter((candidate) => candidate.session.projectId === terminalResult.session.projectId)
     .filter((candidate) => normalizedPathKey(candidate.session.cwd) === terminalCwd)
+  const nearLaunch = sameWorkspace
     .map((candidate) => ({ candidate, deltaMs: Date.parse(candidate.session.startedAt) - terminalStarted }))
     .filter(({ deltaMs }) => (
       Number.isFinite(deltaMs)
       && deltaMs >= 0
       && deltaMs <= 30 * 60 * 1000
+      && (terminalResult.session.agentKind !== 'agy'
+        || (Number.isFinite(terminalLastActivity) && terminalStarted + deltaMs <= terminalLastActivity + 25_000))
       // A launch that already exited cannot own a conversation started minutes later.
       && (!terminalResult.terminalEndedAt
         || Date.parse(terminalResult.terminalEndedAt) + 10_000 >= terminalStarted + deltaMs)
     ))
     .sort((a, b) => a.deltaMs - b.deltaMs)[0]?.candidate
+  if (nearLaunch) return nearLaunch
+
+  // AGY metadata records the last update as both startedAt and updatedAt. A
+  // long-running terminal can therefore begin hours before its conversation
+  // appears to begin. Attach it only in the fallback pass when one AGY
+  // conversation in this workspace was updated during the terminal's activity.
+  if (!options.allowAgyOverlapFallback || terminalResult.session.agentKind !== 'agy') return undefined
+  if (!Number.isFinite(terminalLastActivity)) return undefined
+  const overlapping = sameWorkspace.filter((candidate) => {
+    if (candidate.session.agentKind !== 'agy' || !candidate.session.metadataOnly) return false
+    const updatedAt = Date.parse(candidate.session.updatedAt)
+    return Number.isFinite(updatedAt)
+      && updatedAt >= terminalStarted
+      && updatedAt <= terminalLastActivity + 25_000
+  })
+  return overlapping.length === 1 ? overlapping[0] : undefined
 }
 
 function attachTerminalWorkstreamsToNativeTranscripts(
@@ -348,6 +405,18 @@ function attachTerminalWorkstreamsToNativeTranscripts(
   const workstreamIdByNativeSessionId = new Map<string, string>()
   const workstreamTitleByNativeSessionId = new Map<string, string>()
   const keptTerminalSessions: TranscriptParseResult[] = []
+  const unmatchedAgyTerminals: TranscriptParseResult[] = []
+
+  const recordMatch = (terminalResult: TranscriptParseResult, nativeResult: TranscriptParseResult) => {
+    if (!terminalResult.session.workstreamId) return
+    workstreamIdByNativeSessionId.set(nativeResult.session.id, terminalResult.session.workstreamId)
+    const terminalTitle = terminalResult.session.title
+      .replace(/^(?:claude|codex|antigravity|agy|shell) terminal:\s*/i, '')
+      .replace(/^(?:claude|codex|antigravity|agy|shell)\s*[·:]\s*/i, '')
+      .trim()
+    if (terminalTitle) workstreamTitleByNativeSessionId.set(nativeResult.session.id, terminalTitle)
+    usedNativeSessionIds.add(nativeResult.session.id)
+  }
 
   for (const terminalResult of terminalSessions) {
     if (!isAgentTerminalLog(terminalResult) || !terminalResult.session.workstreamId) {
@@ -360,19 +429,30 @@ function attachTerminalWorkstreamsToNativeTranscripts(
       nativeSessions.filter((candidate) => candidate.session.agentKind === terminalResult.session.agentKind),
       usedNativeSessionIds,
       workstreamIdByNativeSessionId,
+      { allowAgyOverlapFallback: false },
+    )
+    if (!nativeResult) {
+      if (terminalResult.session.agentKind === 'agy') unmatchedAgyTerminals.push(terminalResult)
+      else keptTerminalSessions.push(terminalResult)
+      continue
+    }
+
+    recordMatch(terminalResult, nativeResult)
+  }
+
+  for (const terminalResult of unmatchedAgyTerminals) {
+    const nativeResult = findNativeTranscriptForTerminal(
+      terminalResult,
+      nativeSessions.filter((candidate) => candidate.session.agentKind === 'agy'),
+      usedNativeSessionIds,
+      workstreamIdByNativeSessionId,
+      { allowAgyOverlapFallback: true },
     )
     if (!nativeResult) {
       keptTerminalSessions.push(terminalResult)
       continue
     }
-
-    workstreamIdByNativeSessionId.set(nativeResult.session.id, terminalResult.session.workstreamId)
-    const terminalTitle = terminalResult.session.title
-      .replace(/^(?:claude|codex|antigravity|agy|shell) terminal:\s*/i, '')
-      .replace(/^(?:claude|codex|antigravity|agy|shell)\s*[·:]\s*/i, '')
-      .trim()
-    if (terminalTitle) workstreamTitleByNativeSessionId.set(nativeResult.session.id, terminalTitle)
-    usedNativeSessionIds.add(nativeResult.session.id)
+    recordMatch(terminalResult, nativeResult)
   }
 
   const attachedNativeSessions = nativeSessions.map((result) => {
@@ -497,12 +577,26 @@ async function applyTerminalWorkstreams(snapshot: SidecarSnapshot) {
   snapshot.workstreams.sort((a, b) => b.lastUpdatedAt.localeCompare(a.lastUpdatedAt))
 }
 
+const terminalWorkstreamById = new Map<string, string>()
+
 addTerminalEventListener((event) => {
+  if (event.type === 'created' && event.payload.workstreamId) {
+    terminalWorkstreamById.set(event.payload.id, event.payload.workstreamId)
+  }
   if (event.type === 'data' && event.payload.data) {
     const receipt = decisionReceipts.get(event.payload.id)
     if (receipt && !receipt.outputAt) receipt.outputAt = new Date().toISOString()
+    const workstreamId = terminalWorkstreamById.get(event.payload.id)
+      ?? terminalRecords().find((record) => record.id === event.payload.id)?.workstreamId
+    if (workstreamId) {
+      terminalWorkstreamById.set(event.payload.id, workstreamId)
+      recordLiveWorkstreamActivity({ workstreamId, rawOutput: event.payload.data })
+    }
   }
-  if (event.type === 'closed') decisionReceipts.delete(event.payload.id)
+  if (event.type === 'closed') {
+    decisionReceipts.delete(event.payload.id)
+    terminalWorkstreamById.delete(event.payload.id)
+  }
   if (event.type === 'exit' || event.type === 'closed' || (event.type === 'data' && event.payload.needsInputChanged)) {
     snapshotCache = null
   }
@@ -909,31 +1003,57 @@ async function completeDirectoryInput(input: string) {
   return { input, completions }
 }
 
+class HttpRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
+  }
+}
+
 async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown> | null> {
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const buf = chunk as Buffer
     total += buf.length
-    if (total > 1_000_000) throw new Error('Request body too large')
+    if (total > 1_000_000) throw new HttpRequestError(413, 'Request body too large')
     chunks.push(buf)
   }
   if (chunks.length === 0) return null
   const text = Buffer.concat(chunks).toString('utf8').trim()
   if (!text) return null
-  return JSON.parse(text) as Record<string, unknown>
+  try {
+    const parsed = JSON.parse(text) as unknown
+    if (parsed !== null && (typeof parsed !== 'object' || Array.isArray(parsed))) {
+      throw new HttpRequestError(400, 'Request body must be a JSON object')
+    }
+    return parsed as Record<string, unknown> | null
+  } catch (error) {
+    if (error instanceof HttpRequestError) throw error
+    throw new HttpRequestError(400, 'Invalid JSON body')
+  }
 }
 
+const activeSseResponses = new Set<http.ServerResponse>()
+const resumingSessions = new Set<string>()
+
 const server = http.createServer(async (req, res) => {
+  try {
   if (!req.url) {
     res.writeHead(400)
     res.end('Missing URL')
     return
   }
-  const url = new URL(req.url, `http://127.0.0.1:${port}`)
+  let url: URL
+  try {
+    url = new URL(req.url, `http://127.0.0.1:${port}`)
+  } catch {
+    res.writeHead(400, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: 'Invalid URL' }))
+    return
+  }
 
-  setRendererCorsHeaders(req, res)
   if (req.method === 'OPTIONS') {
+    setRendererCorsHeaders(req, res)
     res.writeHead(204)
     res.end()
     return
@@ -943,15 +1063,24 @@ const server = http.createServer(async (req, res) => {
     // Launchers may probe health without a token. If a caller does provide a
     // token, reject stale credentials so a restarted renderer can re-read the
     // new per-run token instead of appearing healthy with a dead bridge.
-    if (typeof req.headers.authorization === 'string' && !requestIsAuthorized(req, url)) {
+    const authorized = requestIsAuthorized(req, url)
+    if (typeof req.headers.authorization === 'string' && !authorized) {
+      setRendererCorsHeaders(req, res)
       res.writeHead(401, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Unauthorized' }))
       return
     }
+    if (authorized) setRendererCorsHeaders(req, res)
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ ok: true, service: 'gogoagent-sidecar', lastActivity: getLastActivity(), workstreamViewRevision: getWorkstreamViewRevision() }))
+    res.end(JSON.stringify(
+      authorized
+        ? { ok: true, service: 'gogoagent-sidecar', lastActivity: getLastActivity(), workstreamViewRevision: getWorkstreamViewRevision() }
+        : { ok: true, service: 'gogoagent-sidecar' },
+    ))
     return
   }
+
+  setRendererCorsHeaders(req, res)
 
   if (!requestIsAuthorized(req, url)) {
     res.writeHead(401, { 'content-type': 'application/json' })
@@ -1063,11 +1192,30 @@ const server = http.createServer(async (req, res) => {
       connection: 'keep-alive',
     })
     res.write(': connected\n\n')
+    activeSseResponses.add(res)
+    let cleaned = false
+    const cleanup = () => {
+      if (cleaned) return
+      cleaned = true
+      remove()
+      activeSseResponses.delete(res)
+    }
     const remove = addTerminalEventListener((event) => {
-      res.write(`event: ${event.type}\n`)
-      res.write(`data: ${JSON.stringify(event.payload)}\n\n`)
+      if (res.destroyed || res.writableEnded || res.writableLength > 2 * 1024 * 1024) {
+        cleanup()
+        if (!res.destroyed) res.destroy()
+        return
+      }
+      try {
+        res.write(`event: ${event.type}\n`)
+        res.write(`data: ${JSON.stringify(event.payload)}\n\n`)
+      } catch {
+        cleanup()
+      }
     })
-    req.on('close', remove)
+    req.on('close', cleanup)
+    res.on('close', cleanup)
+    res.on('error', cleanup)
     return
   }
 
@@ -1097,6 +1245,7 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(201, { 'content-type': 'application/json' })
         res.end(JSON.stringify(terminal))
       } catch (error) {
+        if (error instanceof HttpRequestError || error instanceof URIError) throw error
         res.writeHead(500, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: 'Failed to create terminal', detail: error instanceof Error ? error.message : String(error) }))
       }
@@ -1135,7 +1284,13 @@ const server = http.createServer(async (req, res) => {
 
       if (action === 'write' && req.method === 'POST') {
         const body = await readJsonBody(req)
-        const interactionRecorded = writeTerminal(id, typeof body?.data === 'string' ? body.data : '')
+        const writeData = typeof body?.data === 'string' ? body.data : ''
+        const interactionRecorded = writeTerminal(id, writeData)
+        if (writeData) {
+          const workstreamId = terminalWorkstreamById.get(id)
+            ?? terminalRecords().find((record) => record.id === id)?.workstreamId
+          if (workstreamId) recordLiveWorkstreamActivity({ workstreamId, isUserInput: true })
+        }
         if (interactionRecorded) {
           snapshotCache = null
           recordActivity('Saved terminal interaction to workstream')
@@ -1146,13 +1301,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       if (action === 'respond' && req.method === 'POST') {
+        const body = await readJsonBody(req)
         const terminal = terminalRecords().find((record) => record.id === id)
         if (!terminal || terminal.status !== 'running' || terminal.kind === 'shell') {
           res.writeHead(409, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ error: 'Terminal is not accepting agent feedback' }))
           return
         }
-        const body = await readJsonBody(req)
         const rawText = typeof body?.text === 'string' ? body.text : ''
         const text = rawText
           .replace(/\r\n/g, '\n')
@@ -1167,11 +1322,12 @@ const server = http.createServer(async (req, res) => {
         }
         const submit = body?.submit !== false
         const isQuickChoice = body?.choice === true && /^(?:[1-9]\d?|y|n)$/i.test(text)
+        const normalizedChoice = isQuickChoice ? text.toLowerCase() : text
         const decisionId = typeof body?.decisionId === 'string' ? body.decisionId : undefined
         let reviewedChoice: { value: string; label: string } | undefined
         if (body?.choice === true && decisionId) {
           const current = decisionPromptFromLog(readTerminalLog(id, 12_000).data)
-          reviewedChoice = current.choices.find((choice) => choice.value === text)
+          reviewedChoice = current.choices.find((choice) => choice.value.toLowerCase() === normalizedChoice)
           if (!terminal.needsInput || current.id !== decisionId || !reviewedChoice) {
             res.writeHead(409, { 'content-type': 'application/json' })
             res.end(JSON.stringify({ error: 'Approval prompt changed. Review the current terminal output before choosing.' }))
@@ -1179,11 +1335,11 @@ const server = http.createServer(async (req, res) => {
           }
         }
         const input = isQuickChoice
-          ? `${text}${submit ? '\r' : ''}`
+          ? `${normalizedChoice}${submit ? '\r' : ''}`
           : `\x1b[200~${text}\x1b[201~${submit ? '\r' : ''}`
         const previousReceipt = decisionReceipts.get(id)
         if (reviewedChoice && submit && decisionId) decisionReceipts.set(id, {
-          choiceValue: text,
+          choiceValue: normalizedChoice,
           choiceLabel: reviewedChoice.label,
           promptId: decisionId,
           sentAt: new Date().toISOString(),
@@ -1195,6 +1351,7 @@ const server = http.createServer(async (req, res) => {
           throw error
         }
         if (interactionRecorded) snapshotCache = null
+        if (terminal.workstreamId) recordLiveWorkstreamActivity({ workstreamId: terminal.workstreamId, isUserInput: true })
         recordActivity(`Sent reviewed feedback to ${terminalKindLabel(terminal.kind)}`)
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, submitted: submit, receipt: decisionReceipts.get(id) ? { ...decisionReceipts.get(id), terminalStatus: terminal.status } : null }))
@@ -1225,6 +1382,7 @@ const server = http.createServer(async (req, res) => {
         return
       }
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: `Failed to ${action} terminal`, detail: error instanceof Error ? error.message : String(error) }))
       return
@@ -1253,6 +1411,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(202, { 'content-type': 'application/json' })
       res.end(JSON.stringify(status))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Failed to start workstream label job', detail: error instanceof Error ? error.message : String(error) }))
     }
@@ -1306,6 +1465,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ project }))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Failed to rename workstream', detail: error instanceof Error ? error.message : String(error) }))
     }
@@ -1337,8 +1497,73 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ project }))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Failed to update workstream state', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
+  const readableFilesMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/readable-files$/)
+  if (readableFilesMatch && req.method === 'GET') {
+    try {
+      const workstreamId = decodeURIComponent(readableFilesMatch[1])
+      const generation = await buildSnapshotGeneration()
+      const project = generation.snapshot.workstreams.find((entry) => entry.id === workstreamId)
+      if (!project) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Workstream not found' }))
+        return
+      }
+      const workstreamTerminals = terminalRecords().filter((record) => record.workstreamId === workstreamId)
+      const agySessions = generation.snapshot.sessions.filter((session) =>
+        project.sessionIds.includes(session.id) && session.agentKind === 'agy')
+      const brainBase = path.resolve(agyCacheDir, '..', 'brain')
+      const agyConversationIds = [...new Set([
+        ...workstreamTerminals
+          .filter((record) => record.kind === 'agy' && record.resumeSessionId)
+          .map((record) => record.resumeSessionId!),
+        ...agySessions.map((session) => session.id).filter((id) => !id.startsWith('terminal-')),
+      ].filter((id) => id !== '.' && id !== '..' && /^[A-Za-z0-9._-]+$/.test(id)))]
+      const agyBrainRoots = agyConversationIds.map((id) => path.join(brainBase, id))
+      const fallbackAgyBrainRoot = agyBrainRoots.length === 0 && (workstreamTerminals.some((record) => record.kind === 'agy') || agySessions.length > 0)
+        ? brainBase
+        : undefined
+      const sessionSet = new Set(project.sessionIds)
+      const transcriptFiles = generation.snapshot.workLocations
+        .filter((location) => (
+          (location.evidence === 'touched' || location.evidence === 'inspected')
+          && location.sessionIds.some((id) => sessionSet.has(id))
+        ))
+        .map((location) => ({
+          path: location.path,
+          evidence: location.evidence as 'touched' | 'inspected',
+          lastActivityAt: location.lastActivityAt,
+        }))
+      const terminalMentions: Array<{ rawPath: string; cwd: string }> = []
+      for (const record of workstreamTerminals) {
+        try {
+          const replay = readTerminalLog(record.id, 32_768)
+          for (const rawPath of extractTerminalMarkdownPaths(replay.data)) {
+            terminalMentions.push({ rawPath, cwd: record.cwd })
+          }
+        } catch {
+          // Ignore unreadable terminal logs.
+        }
+      }
+      const files = await listWorkstreamReadableFiles({
+        workstreamRoot: project.repoRoot,
+        agyBrainRoot: fallbackAgyBrainRoot,
+        agyBrainRoots,
+        transcriptFiles,
+        terminalMentions,
+      })
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ files }))
+    } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Could not list workstream files', detail: error instanceof Error ? error.message : String(error) }))
     }
     return
   }
@@ -1362,24 +1587,70 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Terminal not found in this workstream' }))
         return
       }
-      const hasAgy = terminal?.kind === 'agy' || generation.snapshot.sessions.some((session) =>
+      const agySessions = generation.snapshot.sessions.filter((session) =>
         project.sessionIds.includes(session.id) && session.agentKind === 'agy')
+      const brainBase = path.resolve(agyCacheDir, '..', 'brain')
+      const agyTerminalCandidates = terminalId ? [] : terminalRecords().filter((record) =>
+        record.workstreamId === workstreamId && record.kind === 'agy' && record.status === 'running')
+      const agyTerminal = terminal?.kind === 'agy' ? terminal
+        : agyTerminalCandidates.length === 1 ? agyTerminalCandidates[0] : undefined
+      const workspaceResume = agyTerminal
+        ? await loadAgyWorkspaceResume(agyCacheDir, agyTerminal.cwd)
+        : null
+      const mapUpdatedAt = Date.parse(workspaceResume?.updatedAt ?? '')
+      const currentAgyConversationId = agyTerminal && workspaceResume
+        && mapUpdatedAt >= Date.parse(agyTerminal.startedAt)
+        && mapUpdatedAt <= Date.parse(agyTerminal.lastActivityAt ?? agyTerminal.startedAt) + 25_000
+        ? workspaceResume.id : undefined
+      const agyConversationIds = [...new Set([
+        ...(terminal?.kind === 'agy' && terminal.resumeSessionId ? [terminal.resumeSessionId] : []),
+        ...agySessions.map((session) => session.id).filter((id) => !id.startsWith('terminal-')),
+        ...(currentAgyConversationId ? [currentAgyConversationId] : []),
+      ].filter((id) => id !== '.' && id !== '..' && /^[A-Za-z0-9._-]+$/.test(id)))]
+      const agyBrainRoots = agyConversationIds.map((id) => path.join(brainBase, id))
       const file = await readWorkstreamTextFile({
         selectedPath: typeof body?.path === 'string' ? body.path : '',
         workstreamRoot: project.repoRoot,
         terminalCwd: terminal?.cwd,
-        agyBrainRoot: hasAgy ? path.resolve(agyCacheDir, '..', 'brain') : undefined,
+        agyBrainRoots,
       })
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(file))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(400, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Could not read this text file', detail: error instanceof Error ? error.message : String(error) }))
     }
     return
   }
 
-  const documentMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/document(?:\/(draft))?$/)
+  if (url.pathname === '/settings/auto-document' && (req.method === 'GET' || req.method === 'PATCH')) {
+    try {
+      if (req.method === 'GET') {
+        const settings = await getAutoDocumentSettings()
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(settings))
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body || typeof body.enabled !== 'boolean') {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'enabled must be a boolean' }))
+        return
+      }
+      const settings = await setAutoDocumentEnabled(body.enabled)
+      recordActivity(`${settings.enabled ? 'Enabled' : 'Disabled'} automatic working document updates`)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(settings))
+    } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Could not update auto-document settings', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
+  const documentMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/document(?:\/(draft|pending\/dismiss))?$/)
   if (documentMatch && (req.method === 'GET' || req.method === 'PATCH' || req.method === 'POST')) {
     try {
       const workstreamId = decodeURIComponent(documentMatch[1])
@@ -1400,6 +1671,14 @@ const server = http.createServer(async (req, res) => {
         const draft = await draftWorkstreamDocument({ project, sessionResults: generation.sessionResults, current })
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify(draft))
+        return
+      }
+      if (req.method === 'POST' && documentMatch[2] === 'pending/dismiss') {
+        const document = await dismissPendingAutoDraft(workstreamId)
+        await resetWorkstreamAutoDocumentLedger(workstreamId, current.pendingAutoDraft?.evidenceThrough ?? document.evidenceThrough)
+        recordActivity(`Dismissed auto-draft for ${project.name}`)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(document))
         return
       }
       if (req.method === 'PATCH' && !documentMatch[2]) {
@@ -1423,6 +1702,7 @@ const server = http.createServer(async (req, res) => {
           sourceSessionIds,
           typeof body.evidenceThrough === 'string' ? body.evidenceThrough : undefined,
         )
+        await resetWorkstreamAutoDocumentLedger(workstreamId, document.evidenceThrough)
         recordActivity(`Updated working document for ${project.name}`)
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify(document))
@@ -1431,6 +1711,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(405, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Method not allowed' }))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       const conflict = error instanceof DocumentConflictError
       res.writeHead(conflict ? 409 : 500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: conflict ? error.message : 'Could not update working document', detail: conflict ? undefined : error instanceof Error ? error.message : String(error) }))
@@ -1472,6 +1753,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(answer))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Could not answer workstream question', detail: error instanceof Error ? error.message : String(error) }))
     }
@@ -1555,6 +1837,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(405, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Method not allowed' }))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Could not update linked investigation', detail: error instanceof Error ? error.message : String(error) }))
     }
@@ -1613,35 +1896,40 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Repository state changed. Review it again before continuing.' }))
       return
     }
-    if (terminalRecords().some((terminal) => terminal.status === 'running' && terminal.resumeSessionId === session.id)) {
+    if (resumingSessions.has(session.id) || terminalRecords().some((terminal) => terminal.status === 'running' && terminal.resumeSessionId === session.id)) {
       res.writeHead(409, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'This session is already running.' }))
       return
     }
+    resumingSessions.add(session.id)
     try {
-      if (!(await stat(session.cwd)).isDirectory()) throw new Error('Missing session directory')
-    } catch {
-      res.writeHead(409, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'The session directory is no longer available.' }))
-      return
-    }
-    try {
-      const kind = session.agentKind === 'codex' ? 'codex' : session.agentKind === 'agy' ? 'agy' : 'claude'
-      const terminal = createTerminal({
-        kind,
-        cwd: session.cwd,
-        workstreamId,
-        gitBranch: detail.project.branch,
-        resumeSessionId: session.id,
-        title: `${terminalKindLabel(kind)} · ${detail.project.name}`,
-      })
-      snapshotCache = null
-      recordActivity(`Resumed ${terminalKindLabel(kind)} in ${detail.project.name}`)
-      res.writeHead(201, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ terminal }))
-    } catch (error) {
-      res.writeHead(500, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'Failed to resume session', detail: error instanceof Error ? error.message : String(error) }))
+      try {
+        if (!(await stat(session.cwd)).isDirectory()) throw new Error('Missing session directory')
+      } catch {
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'The session directory is no longer available.' }))
+        return
+      }
+      try {
+        const kind = session.agentKind === 'codex' ? 'codex' : session.agentKind === 'agy' ? 'agy' : 'claude'
+        const terminal = createTerminal({
+          kind,
+          cwd: session.cwd,
+          workstreamId,
+          gitBranch: detail.project.branch,
+          resumeSessionId: session.id,
+          title: `${terminalKindLabel(kind)} · ${detail.project.name}`,
+        })
+        snapshotCache = null
+        recordActivity(`Resumed ${terminalKindLabel(kind)} in ${detail.project.name}`)
+        res.writeHead(201, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ terminal }))
+      } catch (error) {
+        res.writeHead(500, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Failed to resume session', detail: error instanceof Error ? error.message : String(error) }))
+      }
+    } finally {
+      resumingSessions.delete(session.id)
     }
     return
   }
@@ -1669,6 +1957,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ project }))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Failed to archive workstream', detail: error instanceof Error ? error.message : String(error) }))
     }
@@ -1698,6 +1987,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ project }))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Failed to restore workstream', detail: error instanceof Error ? error.message : String(error) }))
     }
@@ -1732,6 +2022,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(202, { 'content-type': 'application/json' })
       res.end(JSON.stringify(status))
     } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Failed to start refine job', detail: error instanceof Error ? error.message : String(error) }))
     }
@@ -1849,6 +2140,7 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, projectId, title: title?.trim() || null }))
       } catch (error) {
+        if (error instanceof HttpRequestError || error instanceof URIError) throw error
         res.writeHead(500, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: 'Failed to update project title', detail: error instanceof Error ? error.message : String(error) }))
       }
@@ -1883,6 +2175,7 @@ const server = http.createServer(async (req, res) => {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, sessionId, title: title?.trim() || null }))
       } catch (error) {
+        if (error instanceof HttpRequestError || error instanceof URIError) throw error
         res.writeHead(500, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: 'Failed to update session title', detail: error instanceof Error ? error.message : String(error) }))
       }
@@ -1906,7 +2199,45 @@ const server = http.createServer(async (req, res) => {
 
   res.writeHead(404, { 'content-type': 'application/json' })
   res.end(JSON.stringify({ error: 'Not found' }))
+  } catch (error) {
+    if (res.headersSent) {
+      if (!res.writableEnded) res.end()
+      return
+    }
+    if (error instanceof HttpRequestError) {
+      res.writeHead(error.status, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: error.message }))
+      return
+    }
+    if (error instanceof URIError) {
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Invalid URL encoding' }))
+      return
+    }
+    recordError('http', error instanceof Error ? error.message : String(error))
+    res.writeHead(500, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ error: 'Internal sidecar error', detail: error instanceof Error ? error.message : String(error) }))
+  }
 })
+
+const AUTO_DOCUMENT_TICK_MS = 5 * 60 * 1000
+let autoDocumentTimer: NodeJS.Timeout | null = null
+
+async function runScheduledAutoDocumentTick() {
+  if (shuttingDown) return
+  try {
+    const settings = await getAutoDocumentSettings()
+    if (!settings.enabled) return
+    const generation = await buildSnapshotGeneration()
+    await runAutoDocumentPass({
+      workstreams: generation.snapshot.workstreams,
+      sessionResults: generation.sessionResults,
+      onActivity: recordActivity,
+    })
+  } catch (error) {
+    recordError('autoDocument', error instanceof Error ? error.message : String(error))
+  }
+}
 
 async function startServer() {
   try {
@@ -1933,6 +2264,10 @@ async function startServer() {
     server.close(() => process.exit(1))
     return
   }
+  autoDocumentTimer = setInterval(() => {
+    void runScheduledAutoDocumentTick()
+  }, AUTO_DOCUMENT_TICK_MS)
+  autoDocumentTimer.unref()
   console.log(`[gogoagent/sidecar] listening on http://127.0.0.1:${port}`)
   })
 }
@@ -1944,13 +2279,31 @@ function shutdown(signal: NodeJS.Signals) {
   if (shuttingDown) return
   shuttingDown = true
   console.log(`[gogoagent/sidecar] received ${signal}, shutting down`)
+  if (autoDocumentTimer) {
+    clearInterval(autoDocumentTimer)
+    autoDocumentTimer = null
+  }
+  void flushAutoDocumentStore()
   stopMobileGatewayOnExit()
+  shutdownAllTerminals()
+  for (const sse of [...activeSseResponses]) {
+    try {
+      sse.end()
+    } catch {
+      // Ignore already-closed SSE sockets.
+    }
+  }
+  activeSseResponses.clear()
+  const removeToken = unlink(authTokenPath).catch(() => undefined)
   server.close(() => {
-    void unlink(authTokenPath).catch(() => undefined).finally(() => process.exit(0))
+    void removeToken.finally(() => process.exit(0))
   })
+  server.closeAllConnections?.()
   // If keep-alive connections prevent server.close from completing, force
   // exit after a short grace period so we always release the port.
-  setTimeout(() => process.exit(0), 1500).unref()
+  setTimeout(() => {
+    void removeToken.finally(() => process.exit(0))
+  }, 1500).unref()
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'))
 process.on('SIGINT', () => shutdown('SIGINT'))

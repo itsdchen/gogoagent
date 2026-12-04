@@ -4,6 +4,59 @@ function escapeHtml(text: string) {
   })[character] ?? character)
 }
 
+function slugifyHeading(text: string) {
+  return text
+    .toLowerCase()
+    .replace(/[`*_~[\]()]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'section'
+}
+
+function parseMarkdownLink(text: string, start: number): { label: string; target: string; end: number } | null {
+  if (text[start] !== '[') return null
+  let bracketDepth = 0
+  let labelEnd = -1
+  for (let index = start; index < text.length; index += 1) {
+    const ch = text[index]
+    if (ch === '`') {
+      const closeTick = text.indexOf('`', index + 1)
+      if (closeTick === -1) break
+      index = closeTick
+      continue
+    }
+    if (ch === '[') bracketDepth += 1
+    else if (ch === ']') {
+      bracketDepth -= 1
+      if (bracketDepth === 0) {
+        labelEnd = index
+        break
+      }
+    }
+  }
+  if (labelEnd <= start + 1 || text[labelEnd + 1] !== '(') return null
+  let parenDepth = 0
+  let targetEnd = -1
+  for (let index = labelEnd + 1; index < text.length; index += 1) {
+    const ch = text[index]
+    if (ch === '(') parenDepth += 1
+    else if (ch === ')') {
+      parenDepth -= 1
+      if (parenDepth === 0) {
+        targetEnd = index
+        break
+      }
+    }
+  }
+  if (targetEnd <= labelEnd + 2) return null
+  const label = text.slice(start + 1, labelEnd)
+  const rawTarget = text.slice(labelEnd + 2, targetEnd).trim()
+    .replace(/\s+(?:"[^"]*"|'[^']*')\s*$/, '')
+    .replace(/^<(.+)>$/, '$1')
+    .trim()
+  if (!rawTarget) return null
+  return { label, target: rawTarget, end: targetEnd + 1 }
+}
+
 function inline(text: string, depth = 0): string {
   if (depth > 8) return escapeHtml(text)
   let result = ''
@@ -17,6 +70,25 @@ function inline(text: string, depth = 0): string {
         continue
       }
     }
+    if (marker === '[') {
+      const link = parseMarkdownLink(text, index)
+      if (link) {
+        const renderedLabel = inline(link.label, depth + 1)
+        const normalizedTarget = link.target.replace(/[\u0000-\u0020]+/g, '')
+        if (/^(?:javascript|data|vbscript):/i.test(normalizedTarget)) {
+          result += renderedLabel
+        } else if (link.target.startsWith('#')) {
+          const anchor = `reader-heading-${slugifyHeading(link.target.slice(1))}`
+          result += `<a class="reader-anchor-link" href="#${escapeHtml(anchor)}">${renderedLabel}</a>`
+        } else if (/^(?:https?:|mailto:)/i.test(normalizedTarget)) {
+          result += `<span class="reader-external-link" title="${escapeHtml(link.target)}">${renderedLabel}</span>`
+        } else {
+          result += `<button type="button" class="reader-file-link" data-reader-href="${escapeHtml(link.target)}" title="Open ${escapeHtml(link.target)} in Reader">${renderedLabel}</button>`
+        }
+        index = link.end
+        continue
+      }
+    }
     if (text.startsWith('**', index)) {
       const end = text.indexOf('**', index + 2)
       if (end > index + 2) {
@@ -26,7 +98,27 @@ function inline(text: string, depth = 0): string {
       }
     }
     if (marker === '*' || marker === '_') {
-      const end = text.indexOf(marker, index + 1)
+      const prevChar = index > 0 ? text[index - 1] : ''
+      const afterOpen = index + 1 < text.length ? text[index + 1] : ''
+      if (marker === '_' && (/[A-Za-z0-9_]/.test(prevChar) || afterOpen === '_')) {
+        result += escapeHtml(marker)
+        index += 1
+        continue
+      }
+      let searchFrom = index + 1
+      let end = -1
+      while (searchFrom < text.length) {
+        const candidate = text.indexOf(marker, searchFrom)
+        if (candidate === -1) break
+        const beforeClose = candidate > 0 ? text[candidate - 1] : ''
+        const nextChar = candidate + 1 < text.length ? text[candidate + 1] : ''
+        if (marker === '_' && (/[A-Za-z0-9_]/.test(nextChar) || beforeClose === '_')) {
+          searchFrom = candidate + 1
+          continue
+        }
+        end = candidate
+        break
+      }
       if (end > index + 1) {
         result += `<em>${inline(text.slice(index + 1, end), depth + 1)}</em>`
         index = end + 1
@@ -56,6 +148,7 @@ function isBlockStart(lines: string[], index: number) {
 export function renderMarkdownReader(source: string): string {
   const lines = source.replace(/\r\n?/g, '\n').split('\n')
   const blocks: string[] = []
+  const headingSlugCounts = new Map<string, number>()
   for (let index = 0; index < lines.length;) {
     const line = lines[index]
     if (!line.trim()) { index += 1; continue }
@@ -67,13 +160,28 @@ export function renderMarkdownReader(source: string): string {
       index += 1
       while (index < lines.length && !new RegExp(`^\\s*${marker}{${width},}\\s*$`).test(lines[index])) code.push(lines[index++])
       if (index < lines.length) index += 1
-      blocks.push(`<pre><code>${escapeHtml(code.join('\n'))}</code></pre>`)
+      blocks.push(`<div class="reader-code-block"><button type="button" class="secondary-button small-button reader-code-copy" data-copy-code aria-label="Copy code block">Copy</button><pre><code>${escapeHtml(code.join('\n'))}</code></pre></div>`)
       continue
     }
     const heading = line.match(/^\s*(#{1,6})\s+(.+?)\s*#*\s*$/)
     if (heading) {
       const level = heading[1].length
-      blocks.push(`<h${level}>${inline(heading[2])}</h${level}>`)
+      const rawHeading = heading[2]
+      const renderedHeading = inline(rawHeading)
+      if (level === 1) {
+        blocks.push(`<h1>${renderedHeading}</h1>`)
+      } else {
+        const baseSlug = slugifyHeading(rawHeading)
+        const count = (headingSlugCounts.get(baseSlug) ?? 0) + 1
+        headingSlugCounts.set(baseSlug, count)
+        const id = count === 1 ? `reader-heading-${baseSlug}` : `reader-heading-${baseSlug}-${count}`
+        if (level === 2 || level === 3) {
+          const plainHeading = rawHeading.replace(/[`*_~]/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').trim()
+          blocks.push(`<div class="reader-heading-row" data-section-level="${level}"><h${level} id="${escapeHtml(id)}" data-section-heading="${escapeHtml(plainHeading)}">${renderedHeading}</h${level}><button type="button" class="secondary-button small-button reader-section-action" data-reader-section-action title="Work on this section with an agent">Ask / branch</button></div>`)
+        } else {
+          blocks.push(`<h${level} id="${escapeHtml(id)}">${renderedHeading}</h${level}>`)
+        }
+      }
       index += 1
       continue
     }

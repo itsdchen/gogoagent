@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sidecarModule = path.join(root, 'services/sidecar/dist/services/sidecar/src/lib/workstreamFiles.js')
 const rendererModule = path.join(root, 'apps/desktop/dist/renderer/markdownReader.js')
-const { readWorkstreamTextFile } = await import(pathToFileURL(sidecarModule).href)
+const { extractTerminalMarkdownPaths, listWorkstreamReadableFiles, readWorkstreamTextFile } = await import(pathToFileURL(sidecarModule).href)
 const { renderMarkdownReader } = await import(pathToFileURL(rendererModule).href)
 const base = await mkdtemp(path.join(os.tmpdir(), 'gogoagent-reader-'))
 
@@ -38,11 +39,61 @@ try {
   await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: 'invalid.txt' }), /UTF-8/)
   await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: 'huge.txt' }), /too large/)
 
-  const html = renderMarkdownReader('# Plan\n\n| Step | State |\n|---|---|\n| Read | Done |\n\n<script>alert(1)</script>')
+  const html = renderMarkdownReader([
+    '# Plan',
+    '',
+    '## Architecture',
+    '',
+    'See [notes](./notes.md) and [bad](javascript:alert(1)) and [section](#architecture).',
+    '',
+    '```bash',
+    'echo hi',
+    '```',
+    '',
+    '| Step | State |',
+    '|---|---|',
+    '| Read | Done |',
+    '',
+    '<script>alert(1)</script>',
+  ].join('\n'))
   assert.match(html, /<h1>Plan<\/h1>/)
+  assert.match(html, /data-reader-href="\.\/notes\.md"/)
+  assert.match(html, /href="#reader-heading-architecture"/)
+  assert.match(html, /data-copy-code/)
+  assert.match(html, /data-reader-section-action/)
+  assert.doesNotMatch(html, /javascript:/)
   assert.match(html, /<table>/)
   assert.doesNotMatch(html, /<script>/)
   assert.match(html, /&lt;script&gt;/)
+
+  // Readable-file indexing: AGY docs, git untracked/modified files, transcript files, and terminal mentions.
+  execFileSync('git', ['init', '-q'], { cwd: workstreamRoot })
+  await writeFile(path.join(workstreamRoot, 'agent-notes.md'), '# Agent Notes\n')
+  await writeFile(path.join(workstreamRoot, 'code.ts'), 'export const x = 1\n')
+  await writeFile(path.join(agyBrainRoot, 'walkthrough.md'), '# Walkthrough\n')
+  await writeFile(path.join(agyBrainRoot, 'walkthrough.md.metadata.json'), '{}')
+  await writeFile(path.join(agyBrainRoot, 'walkthrough.md.resolved'), '# old\n')
+  const mentioned = extractTerminalMarkdownPaths('\x1b[32mWrote docs: agent-notes.md and file:///tmp/nope.md\x1b[0m')
+  assert.ok(mentioned.includes('agent-notes.md'))
+
+  const listed = await listWorkstreamReadableFiles({
+    workstreamRoot,
+    agyBrainRoots: [agyBrainRoot],
+    transcriptFiles: [
+      { path: path.join(workstreamRoot, 'code.ts'), evidence: 'touched' },
+      { path: privateFile, evidence: 'touched' },
+    ],
+    terminalMentions: mentioned.map((rawPath) => ({ rawPath, cwd: workstreamRoot })),
+  })
+  const names = listed.map((file) => file.name)
+  assert.ok(names.includes('walkthrough.md'), 'expected AGY markdown doc')
+  assert.ok(names.includes('agent-notes.md'), 'expected git untracked markdown doc')
+  assert.ok(names.includes('code.ts'), 'expected transcript-touched text file')
+  assert.ok(!names.includes('private.txt'), 'must exclude files outside allowed roots')
+  assert.ok(!names.includes('walkthrough.md.metadata.json'), 'must skip AGY metadata sidecar files')
+  assert.ok(!names.includes('walkthrough.md.resolved'), 'must skip AGY resolved backups')
+  assert.ok(names.indexOf('walkthrough.md') < names.indexOf('code.ts'), 'markdown docs should sort ahead of plain code files')
+
   process.stdout.write('Workstream file reader smoke passed.\n')
 } finally {
   await rm(base, { recursive: true, force: true })

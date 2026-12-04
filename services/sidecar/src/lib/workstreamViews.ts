@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { Project, WorkstreamView } from '@gogoagent/shared'
@@ -6,6 +6,7 @@ import type { Project, WorkstreamView } from '@gogoagent/shared'
 const directory = process.env.GOGOAGENT_STATE_DIR ?? path.join(os.homedir(), '.gogoagent', 'state')
 const file = path.join(directory, 'workstream-views.json')
 let views: Record<string, WorkstreamView> | null = null
+let loadPromise: Promise<Record<string, WorkstreamView>> | null = null
 let writes = Promise.resolve()
 let revision = 0
 
@@ -15,18 +16,29 @@ export function getWorkstreamViewRevision() {
 
 async function load() {
   if (views) return views
-  try {
-    const parsed = JSON.parse(await readFile(file, 'utf8')) as { entries?: Record<string, WorkstreamView> }
-    views = {}
-    for (const [id, entry] of Object.entries(parsed.entries ?? {})) {
-      if (entry && typeof entry.viewedAt === 'string' && Number.isFinite(Date.parse(entry.viewedAt))) {
-        views[id] = { viewedAt: entry.viewedAt, terminalId: typeof entry.terminalId === 'string' ? entry.terminalId : undefined }
+  if (loadPromise) return loadPromise
+  loadPromise = (async () => {
+    try {
+      const parsed = JSON.parse(await readFile(file, 'utf8')) as { entries?: Record<string, WorkstreamView> }
+      const loaded: Record<string, WorkstreamView> = {}
+      for (const [id, entry] of Object.entries(parsed.entries ?? {})) {
+        if (entry && typeof entry.viewedAt === 'string' && Number.isFinite(Date.parse(entry.viewedAt))) {
+          loaded[id] = { viewedAt: entry.viewedAt, terminalId: typeof entry.terminalId === 'string' ? entry.terminalId : undefined }
+        }
       }
+      views = loaded
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        console.error(`[gogoagent/sidecar] failed to read ${file}: ${error instanceof Error ? error.message : String(error)}`)
+        await copyFile(file, `${file}.corrupt.${Date.now()}`).catch(() => undefined)
+      }
+      views = {}
     }
-  } catch {
-    views = {}
-  }
-  return views
+    return views
+  })().finally(() => {
+    loadPromise = null
+  })
+  return loadPromise
 }
 
 export async function applyWorkstreamViews(workstreams: Project[]) {

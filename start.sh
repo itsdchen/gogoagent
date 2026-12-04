@@ -133,10 +133,11 @@ require_node_pty_binary() {
       const { createRequire } = require("node:module")
       const path = require("node:path")
       const pty = createRequire(path.join(process.cwd(), "services/sidecar/package.json"))("node-pty")
-      const child = pty.spawn(process.env.SHELL || "/bin/bash", ["-lc", "exit 0"], {
+      const child = pty.spawn("/bin/sh", ["-c", "exit 0"], {
         name: "xterm-256color", cwd: process.cwd(), cols: 80, rows: 24, env: process.env,
       })
-      child.onExit(({ exitCode }) => process.exit(exitCode))
+      const timer = setTimeout(() => { try { child.kill() } catch {} process.exit(1) }, 5000)
+      child.onExit(({ exitCode }) => { clearTimeout(timer); process.exit(exitCode) })
     ' >/dev/null 2>&1; then
       return
     fi
@@ -144,17 +145,18 @@ require_node_pty_binary() {
   fi
 
   info "Rebuilding node-pty from source for ${platform}-${arch}..."
-  npm_config_build_from_source=true corepack pnpm --filter @gogoagent/sidecar rebuild node-pty --pending \
+  npm_config_build_from_source=true corepack pnpm --filter @gogoagent/sidecar rebuild node-pty \
     || fail "node-pty could not be built. On macOS, install Xcode Command Line Tools; on Linux, install standard C/C++ build tools and Python. Then rerun ./start.sh."
 
   node -e '
     const { createRequire } = require("node:module")
     const path = require("node:path")
     const pty = createRequire(path.join(process.cwd(), "services/sidecar/package.json"))("node-pty")
-    const child = pty.spawn(process.env.SHELL || "/bin/bash", ["-lc", "exit 0"], {
+    const child = pty.spawn("/bin/sh", ["-c", "exit 0"], {
       name: "xterm-256color", cwd: process.cwd(), cols: 80, rows: 24, env: process.env,
     })
-    child.onExit(({ exitCode }) => process.exit(exitCode))
+    const timer = setTimeout(() => { try { child.kill() } catch {} process.exit(1) }, 5000)
+    child.onExit(({ exitCode }) => { clearTimeout(timer); process.exit(exitCode) })
   ' >/dev/null 2>&1 \
     || fail "node-pty finished rebuilding, but it still cannot start a shell on this system."
 }

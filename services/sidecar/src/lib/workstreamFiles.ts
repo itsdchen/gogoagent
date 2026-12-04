@@ -1,13 +1,222 @@
-import { readFile, realpath, stat } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { constants as fsConstants } from 'node:fs'
+import { open, readdir, realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { WorkstreamTextFile } from '@gogoagent/shared'
+import { promisify } from 'node:util'
+import type { WorkstreamReadableFile, WorkstreamReadableFileSource, WorkstreamTextFile } from '@gogoagent/shared'
 
+const execFileAsync = promisify(execFile)
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
+const MARKDOWN_EXT = /\.(?:md|markdown|mdown)$/i
+const BINARY_EXT = /\.(?:png|jpe?g|gif|webp|ico|bmp|svgz|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|wasm|node|so|dylib|dll|exe|bin|dmg|pkg|deb|rpm|ttf|otf|woff2?|eot|mp3|mp4|mov|avi|mkv|wav|flac|ogg|pyc|pyo|class|o|a|sqlite|db)$/i
+const IGNORED_FILE_NAMES = new Set(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'Cargo.lock', 'composer.lock'])
+const SOURCE_PRIORITY: Record<WorkstreamReadableFileSource, number> = {
+  agy_doc: 5,
+  git_untracked: 4,
+  git_modified: 3,
+  agent_written: 2,
+  terminal_mention: 1,
+  agent_read: 0,
+}
 
 function within(root: string, candidate: string) {
   const relative = path.relative(root, candidate)
   return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative))
+}
+
+function isMarkdownPath(filePath: string) {
+  return MARKDOWN_EXT.test(filePath)
+}
+
+function expandUserPath(rawPath: string) {
+  const trimmed = rawPath.trim()
+  if (trimmed.startsWith('file://')) {
+    try {
+      const parsed = new URL(trimmed)
+      if (parsed.protocol === 'file:') return decodeURIComponent(parsed.pathname)
+    } catch {
+      // Fall through to raw path handling.
+    }
+  }
+  if (trimmed === '~') return os.homedir()
+  if (trimmed.startsWith('~/')) return path.join(os.homedir(), trimmed.slice(2))
+  return trimmed
+}
+
+function isIgnoredReadableCandidate(filePath: string) {
+  const normalized = filePath.replace(/\\/g, '/')
+  if (normalized.includes('/node_modules/') || normalized.includes('/.git/')) return true
+  const base = path.basename(filePath)
+  if (IGNORED_FILE_NAMES.has(base)) return true
+  if (BINARY_EXT.test(base)) return true
+  return false
+}
+
+export function extractTerminalMarkdownPaths(rawLog: string): string[] {
+  const clean = rawLog
+    .slice(-32_768)
+    .replace(/\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1bP[\s\S]*?\x1b\\/g, '')
+    .replace(/\x1b\[\d*C/g, ' ')
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
+  const found: string[] = []
+  const seen = new Set<string>()
+  const pattern = /(?:file:\/\/\/[^\s"'`<>()[\]]+|(?:~\/|\/|\.\.?\/)?[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)*\.(?:md|markdown|mdown))\b/gi
+  for (const match of clean.matchAll(pattern)) {
+    const candidate = match[0].replace(/[.,;:!?]+$/, '')
+    if (!candidate || seen.has(candidate)) continue
+    seen.add(candidate)
+    found.push(candidate)
+    if (found.length >= 40) break
+  }
+  return found
+}
+
+async function listGitWorkingTreeCandidates(workstreamRoot: string): Promise<Array<{ rawPath: string; source: WorkstreamReadableFileSource }>> {
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['-C', workstreamRoot, 'status', '--porcelain=v1', '-z', '-uall'],
+      { timeout: 2500, maxBuffer: 512 * 1024 },
+    )
+    if (!stdout) return []
+    const entries = stdout.split('\0')
+    const results: Array<{ rawPath: string; source: WorkstreamReadableFileSource }> = []
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index]
+      if (!entry || entry.length < 4) continue
+      const xy = entry.slice(0, 2)
+      let filePath = entry.slice(3)
+      if (xy.includes('R') || xy.includes('C')) {
+        // With -z, renames emit the new path first followed by the original path.
+        index += 1
+      }
+      if (xy[0] === 'D' || xy[1] === 'D') continue
+      if (!filePath || filePath.endsWith('/')) continue
+      results.push({
+        rawPath: path.resolve(workstreamRoot, filePath),
+        source: xy === '??' ? 'git_untracked' : 'git_modified',
+      })
+    }
+    // Keep markdown files first if the repo has many dirty files.
+    results.sort((a, b) => Number(isMarkdownPath(b.rawPath)) - Number(isMarkdownPath(a.rawPath)))
+    return results.slice(0, 80)
+  } catch {
+    return []
+  }
+}
+
+async function listAgyDocCandidates(agyBrainRoots: string[]): Promise<Array<{ rawPath: string; source: WorkstreamReadableFileSource }>> {
+  const candidates: Array<{ rawPath: string; source: WorkstreamReadableFileSource }> = []
+  await Promise.all(agyBrainRoots.map(async (root) => {
+    try {
+      const entries = await readdir(root, { withFileTypes: true })
+      for (const entry of entries) {
+        if (!entry.isFile()) continue
+        const name = entry.name
+        if (name.startsWith('.')) continue
+        if (/\.metadata\.json$/i.test(name) || /\.resolved(?:\.\d+)?$/i.test(name)) continue
+        if (!MARKDOWN_EXT.test(name) && !/\.txt$/i.test(name)) continue
+        candidates.push({ rawPath: path.join(root, name), source: 'agy_doc' })
+      }
+    } catch {
+      // Ignore missing or unreadable brain directories.
+    }
+  }))
+  return candidates
+}
+
+export async function listWorkstreamReadableFiles(input: {
+  workstreamRoot: string
+  agyBrainRoot?: string
+  agyBrainRoots?: string[]
+  transcriptFiles?: Array<{ path: string; evidence: 'touched' | 'inspected'; lastActivityAt?: string }>
+  terminalMentions?: Array<{ rawPath: string; cwd: string }>
+  limit?: number
+}): Promise<WorkstreamReadableFile[]> {
+  const scopedAgyRoots = input.agyBrainRoots ?? []
+  const roots = [input.workstreamRoot, input.agyBrainRoot, ...scopedAgyRoots].filter((root): root is string => Boolean(root))
+  const [realWorkstreamRoot, allowedRoots, gitCandidates, agyCandidates] = await Promise.all([
+    realpath(input.workstreamRoot).catch(() => path.resolve(input.workstreamRoot)),
+    Promise.all(roots.map(async (root) => realpath(root).catch(() => null))),
+    listGitWorkingTreeCandidates(input.workstreamRoot),
+    listAgyDocCandidates(scopedAgyRoots),
+  ])
+  const validRoots = allowedRoots.filter((root): root is string => Boolean(root))
+  if (!validRoots.length) return []
+
+  const rawCandidates: Array<{ candidatePath: string; source: WorkstreamReadableFileSource }> = []
+  for (const item of agyCandidates) rawCandidates.push({ candidatePath: item.rawPath, source: item.source })
+  for (const item of gitCandidates) rawCandidates.push({ candidatePath: item.rawPath, source: item.source })
+  for (const item of input.transcriptFiles ?? []) {
+    if (!item.path) continue
+    if (item.evidence === 'inspected' && !isMarkdownPath(item.path)) continue
+    rawCandidates.push({
+      candidatePath: path.resolve(input.workstreamRoot, expandUserPath(item.path)),
+      source: item.evidence === 'touched' ? 'agent_written' : 'agent_read',
+    })
+  }
+  for (const mention of input.terminalMentions ?? []) {
+    const expanded = expandUserPath(mention.rawPath)
+    if (!expanded || expanded.includes('\0')) continue
+    rawCandidates.push({
+      candidatePath: path.resolve(mention.cwd || input.workstreamRoot, expanded),
+      source: 'terminal_mention',
+    })
+  }
+
+  const dedupedByInput = new Map<string, WorkstreamReadableFileSource>()
+  for (const { candidatePath, source } of rawCandidates) {
+    if (isIgnoredReadableCandidate(candidatePath)) continue
+    const existing = dedupedByInput.get(candidatePath)
+    if (!existing || SOURCE_PRIORITY[source] > SOURCE_PRIORITY[existing]) {
+      dedupedByInput.set(candidatePath, source)
+    }
+  }
+
+  const resolvedMap = new Map<string, WorkstreamReadableFile>()
+  const entries = [...dedupedByInput.entries()].slice(0, 140)
+  for (let start = 0; start < entries.length; start += 24) {
+    await Promise.all(entries.slice(start, start + 24).map(async ([candidatePath, source]) => {
+      try {
+        const resolved = await realpath(candidatePath)
+        if (!validRoots.some((root) => within(root, resolved))) return
+        if (isIgnoredReadableCandidate(resolved)) return
+        const info = await stat(resolved)
+        if (!info.isFile() || info.size <= 0 || info.size > MAX_TEXT_FILE_BYTES) return
+        const name = path.basename(resolved)
+        const displayPath = within(realWorkstreamRoot, resolved)
+          ? (path.relative(realWorkstreamRoot, resolved) || name)
+          : name
+        const next: WorkstreamReadableFile = {
+          path: resolved,
+          displayPath,
+          name,
+          kind: isMarkdownPath(resolved) ? 'markdown' : 'text',
+          source,
+          size: info.size,
+          modifiedAt: info.mtime.toISOString(),
+        }
+        const existing = resolvedMap.get(resolved)
+        if (!existing || SOURCE_PRIORITY[next.source] > SOURCE_PRIORITY[existing.source]) {
+          resolvedMap.set(resolved, next)
+        }
+      } catch {
+        // Ignore missing, deleted, or inaccessible paths.
+      }
+    }))
+  }
+
+  const limit = Math.max(1, Math.min(input.limit ?? 24, 60))
+  return [...resolvedMap.values()]
+    .sort((left, right) => (
+      Number(right.kind === 'markdown') - Number(left.kind === 'markdown')
+      || right.modifiedAt.localeCompare(left.modifiedAt)
+      || SOURCE_PRIORITY[right.source] - SOURCE_PRIORITY[left.source]
+      || left.displayPath.localeCompare(right.displayPath)
+    ))
+    .slice(0, limit)
 }
 
 export async function readWorkstreamTextFile(input: {
@@ -15,23 +224,40 @@ export async function readWorkstreamTextFile(input: {
   workstreamRoot: string
   terminalCwd?: string
   agyBrainRoot?: string
+  agyBrainRoots?: string[]
 }): Promise<WorkstreamTextFile> {
   const selected = input.selectedPath.trim()
   if (!selected || selected.length > 4096 || selected.includes('\0')) throw new Error('Choose a file path to read.')
-  const expanded = selected === '~' ? os.homedir()
-    : selected.startsWith('~/') ? path.join(os.homedir(), selected.slice(2))
-      : selected
+  const expanded = expandUserPath(selected)
   const candidate = path.resolve(input.terminalCwd ?? input.workstreamRoot, expanded)
-  const roots = [input.workstreamRoot, input.agyBrainRoot].filter((root): root is string => Boolean(root))
+  const roots = [input.workstreamRoot, input.agyBrainRoot, ...(input.agyBrainRoots ?? [])].filter((root): root is string => Boolean(root))
   const allowedRoots = await Promise.all(roots.map(async (root) => realpath(root).catch(() => null)))
   const resolved = await realpath(candidate).catch(() => { throw new Error('File not found. Check the path.') })
   if (!allowedRoots.some((root) => root && within(root, resolved))) {
     throw new Error('This file is outside the workstream and its agent documents.')
   }
-  const info = await stat(resolved)
-  if (!info.isFile()) throw new Error('The selected path is not a file.')
-  if (info.size > MAX_TEXT_FILE_BYTES) throw new Error('This text file is too large to read here (2 MB limit).')
-  const bytes = await readFile(resolved)
+  const handle = await open(
+    resolved,
+    fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+  )
+  let info
+  let bytes: Buffer
+  try {
+    info = await handle.stat()
+    if (!info.isFile()) throw new Error('The selected path is not a file.')
+    if (info.size > MAX_TEXT_FILE_BYTES) throw new Error('This text file is too large to read here (2 MB limit).')
+    const buffer = Buffer.allocUnsafe(MAX_TEXT_FILE_BYTES + 1)
+    let offset = 0
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    if (offset > MAX_TEXT_FILE_BYTES) throw new Error('This text file is too large to read here (2 MB limit).')
+    bytes = buffer.subarray(0, offset)
+  } finally {
+    await handle.close()
+  }
   if (bytes.includes(0)) throw new Error('This file appears to be binary.')
   let content: string
   try {
@@ -43,7 +269,7 @@ export async function readWorkstreamTextFile(input: {
     path: resolved,
     content,
     kind: /\.(?:md|markdown|mdown)$/i.test(resolved) ? 'markdown' : 'text',
-    size: info.size,
+    size: bytes.length,
     modifiedAt: info.mtime.toISOString(),
   }
 }

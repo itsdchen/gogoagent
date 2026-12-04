@@ -163,19 +163,59 @@ export interface WorkstreamDocumentSections {
   nextSteps: string
 }
 
+export interface WorkstreamDocumentPendingDraft {
+  generatedAt: string
+  evidenceThrough?: string
+  sections: WorkstreamDocumentSections
+  sourceSessionIds: string[]
+  activeMinutes?: number
+  outputBytes?: number
+}
+
 export interface WorkstreamDocument {
   workstreamId: string
   revision: number
   updatedAt?: string
   evidenceThrough?: string
+  updatedBy?: 'manual' | 'auto'
+  hasManualEdits?: boolean
   sections: WorkstreamDocumentSections
   sourceSessionIds: string[]
+  pendingAutoDraft?: WorkstreamDocumentPendingDraft
+}
+
+export interface AutoDocumentSettings {
+  enabled: boolean
+  minActiveMinutes: number
+  minOutputBytes: number
+  idleGapMinutes: number
+  runningWorkstreamId?: string | null
+  lastRunAt?: string
+  lastError?: string
 }
 
 export interface WorkstreamTextFile {
   path: string
   content: string
   kind: 'markdown' | 'text'
+  size: number
+  modifiedAt: string
+}
+
+export type WorkstreamReadableFileSource =
+  | 'agy_doc'
+  | 'git_untracked'
+  | 'git_modified'
+  | 'agent_written'
+  | 'agent_read'
+  | 'terminal_mention'
+
+export interface WorkstreamReadableFile {
+  path: string
+  displayPath: string
+  name: string
+  kind: 'markdown' | 'text'
+  source: WorkstreamReadableFileSource
   size: number
   modifiedAt: string
 }

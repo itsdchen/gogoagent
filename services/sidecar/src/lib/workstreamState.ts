@@ -1,4 +1,4 @@
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { Project, WorkstreamState } from '@gogoagent/shared'
@@ -14,36 +14,47 @@ interface StateFile {
 }
 
 let memory: StateFile | null = null
+let loadPromise: Promise<StateFile> | null = null
 let persistQueue = Promise.resolve()
 
 async function load(): Promise<StateFile> {
   if (memory) return memory
-  try {
-    const parsed = JSON.parse(await readFile(STATE_FILE, 'utf8')) as Partial<StateFile>
-    const entries: Record<string, WorkstreamState> = {}
-    if (parsed.entries && typeof parsed.entries === 'object') {
-      for (const [id, raw] of Object.entries(parsed.entries)) {
-        if (!raw || typeof raw !== 'object') continue
-        const state = raw as Partial<WorkstreamState>
-        entries[id] = {
-          workstreamId: id,
-          goal: cleanField(state.goal),
-          currentState: cleanField(state.currentState),
-          blocker: cleanField(state.blocker),
-          nextAction: cleanField(state.nextAction),
-          lastVerification: cleanField(state.lastVerification),
-          updatedAt: typeof state.updatedAt === 'string' ? state.updatedAt : undefined,
+  if (loadPromise) return loadPromise
+  loadPromise = (async () => {
+    try {
+      const parsed = JSON.parse(await readFile(STATE_FILE, 'utf8')) as Partial<StateFile>
+      const entries: Record<string, WorkstreamState> = {}
+      if (parsed.entries && typeof parsed.entries === 'object') {
+        for (const [id, raw] of Object.entries(parsed.entries)) {
+          if (!raw || typeof raw !== 'object') continue
+          const state = raw as Partial<WorkstreamState>
+          entries[id] = {
+            workstreamId: id,
+            goal: cleanField(state.goal),
+            currentState: cleanField(state.currentState),
+            blocker: cleanField(state.blocker),
+            nextAction: cleanField(state.nextAction),
+            lastVerification: cleanField(state.lastVerification),
+            updatedAt: typeof state.updatedAt === 'string' ? state.updatedAt : undefined,
+          }
         }
       }
+      memory = {
+        version: parsed.version ?? 'v1',
+        entries,
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        console.error(`[gogoagent/sidecar] failed to read ${STATE_FILE}: ${error instanceof Error ? error.message : String(error)}`)
+        await copyFile(STATE_FILE, `${STATE_FILE}.corrupt.${Date.now()}`).catch(() => undefined)
+      }
+      memory = { version: 'v1', entries: {} }
     }
-    memory = {
-      version: parsed.version ?? 'v1',
-      entries,
-    }
-  } catch {
-    memory = { version: 'v1', entries: {} }
-  }
-  return memory
+    return memory
+  })().finally(() => {
+    loadPromise = null
+  })
+  return loadPromise
 }
 
 async function persist() {

@@ -72,7 +72,18 @@ const ACTIVITY_METADATA_WRITE_INTERVAL_MS = 15_000
 const NEEDS_INPUT_CONTEXT_CHARS = 6000
 
 function emit(event: TerminalEvent) {
-  for (const listener of terminalListeners) listener(event)
+  for (const listener of [...terminalListeners]) {
+    try {
+      listener(event)
+    } catch {
+      // Isolate failing listeners so one broken subscriber never aborts PTY handling.
+    }
+  }
+}
+
+function clampTerminalDimension(value: number | undefined, fallback: number) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  return Math.max(1, Math.min(500, Math.round(value)))
 }
 
 export function addTerminalEventListener(listener: (event: TerminalEvent) => void) {
@@ -368,8 +379,8 @@ export function createTerminal(input: CreateTerminalInput) {
   const ptyProcess = pty.spawn(command, args, {
     name: 'xterm-256color',
     cwd,
-    cols: input.cols ?? 100,
-    rows: input.rows ?? 28,
+    cols: clampTerminalDimension(input.cols, 100),
+    rows: clampTerminalDimension(input.rows, 28),
     env: {
       ...process.env,
       TERM: 'xterm-256color',
@@ -405,6 +416,7 @@ export function createTerminal(input: CreateTerminalInput) {
   terminalSessions.set(id, session)
 
   ptyProcess.onData((data) => {
+    if (session.closed) return
     appendTerminalLog(session, data)
     const lastActivityAt = markTerminalActivity(session)
     session.recentVisibleOutput = appendNeedsInputContext(session.recentVisibleOutput, data)
@@ -437,15 +449,21 @@ export function readTerminalLog(id: string, maxBytes: number | undefined): Termi
   const start = Math.max(0, stat.size - replayBytes)
   const length = stat.size - start
   const buffer = Buffer.alloc(length)
+  let bytesRead = 0
   const fd = fs.openSync(session.record.logPath, 'r')
   try {
-    fs.readSync(fd, buffer, 0, length, start)
+    bytesRead = fs.readSync(fd, buffer, 0, length, start)
   } finally {
     fs.closeSync(fd)
   }
 
+  let sliceStart = 0
+  if (start > 0) {
+    while (sliceStart < bytesRead && (buffer[sliceStart] & 0xc0) === 0x80) sliceStart += 1
+  }
+
   return {
-    data: buffer.toString('utf8'),
+    data: buffer.subarray(sliceStart, bytesRead).toString('utf8'),
     bytes: stat.size,
     truncated: start > 0,
     logPath: session.record.logPath,
@@ -454,10 +472,10 @@ export function readTerminalLog(id: string, maxBytes: number | undefined): Termi
 
 export function writeTerminal(id: string, data: string) {
   const session = terminalSessions.get(id)
-  if (!session) return false
+  if (!session || session.closed || session.record.status !== 'running') return false
   const inputDetail = terminalInputBreadcrumbDetail(data)
   if (data) {
-    markTerminalActivity(session, inputDetail.meaningful || inputDetail.submitted || inputDetail.ctrlC || inputDetail.ctrlD)
+    markTerminalActivity(session, inputDetail.submitted || inputDetail.ctrlC || inputDetail.ctrlD)
   }
   const shouldBreadcrumbWrite = inputDetail.submitted
     || inputDetail.escape
@@ -485,12 +503,14 @@ export function writeTerminal(id: string, data: string) {
 }
 
 export function resizeTerminal(id: string, cols: number, rows: number) {
-  terminalSessions.get(id)?.ptyProcess.resize(cols, rows)
+  const session = terminalSessions.get(id)
+  if (!session || session.closed || session.record.status !== 'running') return
+  session.ptyProcess.resize(clampTerminalDimension(cols, 100), clampTerminalDimension(rows, 28))
 }
 
 export function killTerminal(id: string) {
   const session = terminalSessions.get(id)
-  if (!session) return
+  if (!session || session.record.status !== 'running') return
   recordTerminalBreadcrumb(session.record, 'kill_requested')
   session.ptyProcess.kill()
 }
@@ -504,4 +524,19 @@ export function closeTerminal(id: string) {
   finalizeTerminalSession(session, undefined, false)
   terminalSessions.delete(id)
   emit({ type: 'closed', payload: { id } })
+}
+
+export function shutdownAllTerminals() {
+  for (const [id, session] of [...terminalSessions.entries()]) {
+    session.closed = true
+    if (session.record.status === 'running') {
+      try {
+        session.ptyProcess.kill()
+      } catch {
+        // Process may already have exited.
+      }
+    }
+    finalizeTerminalSession(session, undefined, false)
+    terminalSessions.delete(id)
+  }
 }

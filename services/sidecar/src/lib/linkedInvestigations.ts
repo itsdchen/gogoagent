@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import type { LinkedInvestigation } from '@gogoagent/shared'
@@ -7,17 +7,30 @@ import type { LinkedInvestigation } from '@gogoagent/shared'
 const directory = process.env.GOGOAGENT_STATE_DIR ?? path.join(os.homedir(), '.gogoagent', 'state')
 const file = path.join(directory, 'linked-investigations.json')
 let entries: LinkedInvestigation[] | null = null
+let loadPromise: Promise<LinkedInvestigation[]> | null = null
 let writes = Promise.resolve()
 
 async function load() {
   if (entries) return entries
-  try {
-    const parsed = JSON.parse(await readFile(file, 'utf8')) as { entries?: LinkedInvestigation[] }
-    entries = Array.isArray(parsed.entries) ? parsed.entries.filter((item) =>
-      item && typeof item.id === 'string' && typeof item.parentWorkstreamId === 'string'
-      && typeof item.title === 'string' && typeof item.question === 'string') : []
-  } catch { entries = [] }
-  return entries
+  if (loadPromise) return loadPromise
+  loadPromise = (async () => {
+    try {
+      const parsed = JSON.parse(await readFile(file, 'utf8')) as { entries?: LinkedInvestigation[] }
+      entries = Array.isArray(parsed.entries) ? parsed.entries.filter((item) =>
+        item && typeof item.id === 'string' && typeof item.parentWorkstreamId === 'string'
+        && typeof item.title === 'string' && typeof item.question === 'string') : []
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        console.error(`[gogoagent/sidecar] failed to read ${file}: ${error instanceof Error ? error.message : String(error)}`)
+        await copyFile(file, `${file}.corrupt.${Date.now()}`).catch(() => undefined)
+      }
+      entries = []
+    }
+    return entries
+  })().finally(() => {
+    loadPromise = null
+  })
+  return loadPromise
 }
 
 async function persist() {

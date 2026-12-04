@@ -12,9 +12,13 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const cliId = '11111111-2222-4333-8444-555555555555'
 const appId = '66666666-7777-4888-8999-000000000000'
 const mapOnlyId = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'
+const currentId = '12345678-1234-4234-8234-123456789abc'
+const unrelatedId = 'abcdefab-cdef-4def-8def-abcdefabcdef'
+const laterId = 'fedcba98-7654-4321-8765-abcdefabcdef'
 const testHome = await mkdtemp(path.join(os.tmpdir(), 'gogoagent-agy-sessions-'))
 const workdir = path.join(testHome, 'demo-repo')
 const mapOnlyWorkdir = path.join(testHome, 'map-only-repo')
+const idleWorkdir = path.join(testHome, 'idle-repo')
 const cacheDir = path.join(testHome, '.gemini', 'antigravity-cli', 'cache')
 const binDir = path.join(testHome, 'bin')
 let sidecar
@@ -54,6 +58,7 @@ async function stop(child) {
 try {
   await mkdir(path.join(workdir, '.git'), { recursive: true })
   await mkdir(path.join(mapOnlyWorkdir, '.git'), { recursive: true })
+  await mkdir(path.join(idleWorkdir, '.git'), { recursive: true })
   await mkdir(cacheDir, { recursive: true })
   await mkdir(binDir)
   const summary = (id, appDataDir) => ({
@@ -81,8 +86,16 @@ try {
     startedAt: '2026-11-14T11:00:00.000Z', lastActivityAt: '2026-11-14T11:10:00.000Z',
     endedAt: '2026-11-14T11:20:00.000Z', logPath,
   }))
+  const lateLogPath = path.join(terminalLogDir, 'late-metadata.ansi.log')
+  await writeFile(lateLogPath, 'Antigravity CLI session\r\n')
+  await writeFile(path.join(terminalLogDir, 'late-metadata.json'), JSON.stringify({
+    id: 'term-late-metadata', kind: 'agy', title: 'Antigravity · Build race', cwd: workdir,
+    workstreamId: 'terminal-workstream-term-late-metadata', status: 'exited', userInteracted: true,
+    startedAt: '2026-11-14T11:00:00.000Z', lastActivityAt: '2026-11-14T12:05:00.000Z',
+    endedAt: '2026-11-14T12:05:00.000Z', logPath: lateLogPath,
+  }))
   const fakeAgy = path.join(binDir, 'agy')
-  await writeFile(fakeAgy, '#!/bin/sh\nprintf "%s\\n" "$@" > "$GOGOAGENT_TEST_AGY_ARGS"\nsleep 5\n')
+  await writeFile(fakeAgy, '#!/bin/sh\nprintf "%s\\n" "$@" > "$GOGOAGENT_TEST_AGY_ARGS"\nsleep 30\n')
   await chmod(fakeAgy, 0o755)
 
   const port = await freePort()
@@ -95,6 +108,7 @@ try {
       GOGOAGENT_AGY_CACHE_DIR: cacheDir,
       GOGOAGENT_TEST_AGY_ARGS: path.join(testHome, 'agy-args.txt'),
       GOGOAGENT_PORT: String(port),
+      GOGOAGENT_SNAPSHOT_CACHE_MS: '60000',
     },
     stdio: 'ignore',
   })
@@ -128,6 +142,8 @@ try {
   assert(mapOnlyReview.sessions.some((entry) => entry.id === mapOnlyId))
   const workstream = snapshot.workstreams.find((entry) => entry.sessionIds.includes(cliId))
   assert(workstream)
+  assert.equal(workstream.id, 'terminal-workstream-term-late-metadata',
+    'AGY metadata updated after terminal launch should attach to its terminal workstream')
   const review = await request(`/workstreams/${encodeURIComponent(workstream.id)}/continuation`)
   assert.deepEqual(review.sessions.map((entry) => entry.id), [cliId])
   const resumed = await request(`/workstreams/${encodeURIComponent(workstream.id)}/continuation`, {
@@ -145,7 +161,62 @@ try {
     await new Promise((resolve) => setTimeout(resolve, 50))
   }
   assert.equal((await readFile(path.join(testHome, 'agy-args.txt'), 'utf8')).trim(), `--conversation\n${cliId}`)
-  console.log('Antigravity sessions smoke test passed: metadata and resume-map discovery, terminal attachment, App filtering, reviewed phone resume, and agy --conversation launch.')
+
+  // The workspace resume map can identify the live conversation before the
+  // next snapshot has indexed it. Reader should admit that folder alone.
+  await request('/snapshot')
+  const brainBase = path.join(testHome, '.gemini', 'antigravity-cli', 'brain')
+  const currentDoc = path.join(brainBase, currentId, 'plan.md')
+  const unrelatedDoc = path.join(brainBase, unrelatedId, 'private.md')
+  await mkdir(path.dirname(currentDoc), { recursive: true })
+  await mkdir(path.dirname(unrelatedDoc), { recursive: true })
+  await writeFile(currentDoc, '# Current plan\n')
+  await writeFile(unrelatedDoc, '# Unrelated\n')
+  await writeFile(resumeMapPath, JSON.stringify({ [workdir]: currentId, [mapOnlyWorkdir]: mapOnlyId }))
+  const readerRoute = `/workstreams/${encodeURIComponent(workstream.id)}/read-file`
+  const readerInput = (selectedPath) => ({
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ path: selectedPath, terminalId: resumed.terminal.id }),
+  })
+  const currentRead = await request(readerRoute, readerInput(currentDoc))
+  assert.equal(currentRead.content, '# Current plan\n')
+  const unrelatedRead = await fetch(`http://127.0.0.1:${port}${readerRoute}`, {
+    ...readerInput(unrelatedDoc),
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+  })
+  assert.equal(unrelatedRead.status, 400, 'Reader must not admit another AGY conversation folder')
+
+  // A running but idle AGY terminal must not claim a conversation whose
+  // metadata appears later in the same workspace.
+  const idleTerminal = await request('/terminals', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ kind: 'agy', cwd: idleWorkdir, title: 'Antigravity · Idle' }),
+  })
+  await request(`/terminals/${encodeURIComponent(idleTerminal.id)}/write`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ data: 'hello\r' }),
+  })
+  const laterSummary = {
+    ID: laterId, Title: 'Later conversation',
+    UpdatedAt: new Date(Date.now() + 60_000).toISOString(),
+    WorkspaceURIs: [pathToFileURL(idleWorkdir).href],
+    AppDataDir: path.join(testHome, '.gemini', 'antigravity-cli'),
+    Cloud: false,
+  }
+  const metadataPath = path.join(cacheDir, 'conversation_metadata.json')
+  const metadata = JSON.parse(await readFile(metadataPath, 'utf8'))
+  metadata.conversations[laterId] = { summary: laterSummary }
+  await writeFile(metadataPath, JSON.stringify(metadata))
+  await request('/debug/rescan', { method: 'POST' })
+  const afterRescan = await request('/snapshot')
+  const idleWorkstream = afterRescan.workstreams.find((entry) => entry.id === idleTerminal.workstreamId)
+  assert(idleWorkstream, 'Idle AGY terminal should remain a workstream')
+  assert.equal(idleWorkstream.sessionIds.includes(laterId), false,
+    'A later AGY conversation must not attach to an idle terminal')
+  console.log('Antigravity sessions smoke test passed: discovery, terminal attachment, scoped Reader access, idle-terminal bounds, and agy --conversation launch.')
 } finally {
   await stop(sidecar)
   await rm(testHome, { recursive: true, force: true })

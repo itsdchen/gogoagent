@@ -23,8 +23,9 @@ export function decisionQuestion(prompt: DecisionPrompt): string | undefined {
 
 function visibleText(data: string) {
   return data
-    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\)/g, '')
     .replace(/\x1bP[\s\S]*?\x1b\\/g, '')
+    .replace(/\x1b\[\d*C/g, ' ')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\r(?!\n)/g, '\n')
     .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
@@ -43,7 +44,10 @@ export function decisionPromptFromLog(data: string): DecisionPrompt {
   }
   let choices: DecisionChoice[] = []
   const trailing = tail.slice(lastChoiceIndex + 1)
-  const hasTrailingPrompt = trailing.every((line) => /^(?:[›❯>](?:\s|$)|(?:enter|select|pick|press)\s+(?:a\s+)?(?:choice|option|number)\b)/i.test(line))
+  const hasTrailingPrompt = trailing.every((line) => (
+    /^(?:[›❯>](?:\s|$)|(?:enter|select|pick|press)\s+(?:a\s+)?(?:choice|option|number)\b)/i.test(line)
+    || /\b(?:esc\s+to\s+cancel|tab\s+to\s+amend|enter\s+to\s+(?:select|confirm)|arrow\s+keys?\s+to\s+navigate|ctrl\+e\s+to\s+explain)\b/i.test(line)
+  ))
   if (lastChoiceIndex >= 0 && trailing.length <= 2 && hasTrailingPrompt) {
     const found: DecisionChoice[] = []
     for (let index = lastChoiceIndex; index >= 0; index--) {
@@ -55,7 +59,7 @@ export function decisionPromptFromLog(data: string): DecisionPrompt {
       choices = found
     }
   }
-  if (/\[(?:y\/n|yes\/no)\]|\((?:y\/n|yes\/no)\)|\byes\s*\/\s*no\b/i.test(tail.slice(-2).join('\n'))) {
+  if (choices.length === 0 && /\[(?:y\/n|yes\/no)\]|\((?:y\/n|yes\/no)\)|\byes\s*\/\s*no\b/i.test(tail.slice(-2).join('\n'))) {
     choices = [{ value: 'y', label: 'Yes' }, { value: 'n', label: 'No' }]
   }
   const signature = JSON.stringify({ excerpt, choices })

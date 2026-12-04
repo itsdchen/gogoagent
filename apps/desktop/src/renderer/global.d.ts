@@ -47,6 +47,30 @@ declare global {
     dispose: () => void
   }
 
+  interface TerminalLinkRange {
+    start: { x: number; y: number }
+    end: { x: number; y: number }
+  }
+
+  interface TerminalLink {
+    range: TerminalLinkRange
+    text: string
+    decorations?: { pointerCursor: boolean; underline: boolean }
+    activate: (event: MouseEvent, text: string) => void
+    hover?: (event: MouseEvent, text: string) => void
+    leave?: (event: MouseEvent, text: string) => void
+  }
+
+  interface TerminalLinkProvider {
+    provideLinks: (bufferLineNumber: number, callback: (links: TerminalLink[] | undefined) => void) => void
+  }
+
+  interface TerminalBufferLine {
+    readonly isWrapped: boolean
+    readonly length: number
+    translateToString: (trimRight?: boolean, startColumn?: number, endColumn?: number) => string
+  }
+
   interface Window {
     Terminal: new (options?: Record<string, unknown>) => {
       open: (element: HTMLElement) => void
@@ -54,6 +78,13 @@ declare global {
       paste?: (data: string) => void
       onData: (callback: (data: string) => void) => { dispose: () => void }
       attachCustomKeyEventHandler?: (handler: (event: KeyboardEvent) => boolean) => void
+      registerLinkProvider?: (provider: TerminalLinkProvider) => { dispose: () => void }
+      buffer?: {
+        active: {
+          readonly length: number
+          getLine: (y: number) => TerminalBufferLine | undefined
+        }
+      }
       focus: () => void
       resize: (cols: number, rows: number) => void
       scrollToBottom?: () => void
@@ -61,6 +92,7 @@ declare global {
       getSelection?: () => string
       clearSelection?: () => void
       clear: () => void
+      dispose?: () => void
       cols: number
       rows: number
       loadAddon?: (addon: FitAddonInstance) => void
@@ -112,9 +144,13 @@ declare global {
           state: Partial<Omit<import('@gogoagent/shared').WorkstreamState, 'workstreamId' | 'updatedAt'>>,
         ) => Promise<{ project: import('@gogoagent/shared').Project }>
         getDocument: (id: string) => Promise<import('@gogoagent/shared').WorkstreamDocument>
+        listReadableFiles: (id: string) => Promise<import('@gogoagent/shared').WorkstreamReadableFile[]>
         readTextFile: (id: string, filePath: string, terminalId?: string) => Promise<import('@gogoagent/shared').WorkstreamTextFile>
         draftDocument: (id: string) => Promise<import('@gogoagent/shared').WorkstreamDocument>
         saveDocument: (id: string, document: import('@gogoagent/shared').WorkstreamDocument) => Promise<import('@gogoagent/shared').WorkstreamDocument>
+        dismissPendingDocumentDraft: (id: string) => Promise<import('@gogoagent/shared').WorkstreamDocument>
+        getAutoDocumentSettings: () => Promise<import('@gogoagent/shared').AutoDocumentSettings>
+        setAutoDocumentEnabled: (enabled: boolean) => Promise<import('@gogoagent/shared').AutoDocumentSettings>
         askOverview: (id: string, input: {
           question: string
           mode: 'answer' | 'rewrite'
@@ -145,8 +181,6 @@ declare global {
         }) => Promise<TerminalSessionRecord>
         list: () => Promise<TerminalSessionRecord[]>
         readLog: (id: string, maxBytes?: number) => Promise<TerminalLogReplay>
-        getDecision: (id: string) => Promise<import('@gogoagent/shared').TerminalDecision>
-        respondChoice: (id: string, value: string, decisionId: string) => Promise<{ receipt: import('@gogoagent/shared').TerminalDecisionReceipt | null }>
         write: (id: string, data: string) => Promise<void>
         resize: (id: string, cols: number, rows: number) => Promise<void>
         kill: (id: string) => Promise<void>

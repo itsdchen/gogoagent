@@ -262,7 +262,7 @@ export async function buildSnapshotModel(sessionResults: TranscriptParseResult[]
         evidence,
         sessionIds: [session.id],
         projectIds: [session.projectId],
-        clusterIds,
+        clusterIds: [...clusterIds],
         firstActivityAt: artifactFirst,
         lastActivityAt: artifactLast,
         count,

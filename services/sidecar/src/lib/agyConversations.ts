@@ -38,6 +38,21 @@ async function readJson(filePath: string): Promise<unknown> {
   return JSON.parse(await readFile(filePath, 'utf8')) as unknown
 }
 
+export async function loadAgyWorkspaceResume(cacheDir: string, cwd: string) {
+  const resumeMapPath = path.join(cacheDir, 'last_conversations.json')
+  try {
+    const resumeMap = object(await readJson(resumeMapPath))
+    const entry = Object.entries(resumeMap ?? {}).find(([workspace]) => (
+      path.isAbsolute(workspace) && path.resolve(workspace) === path.resolve(cwd)
+    ))
+    const id = entry?.[1]
+    if (typeof id !== 'string' || !CONVERSATION_ID.test(id)) return null
+    return { id, updatedAt: (await stat(resumeMapPath)).mtime.toISOString() }
+  } catch {
+    return null
+  }
+}
+
 // The CLI's metadata cache describes conversations but does not contain their
 // complete transcript. App conversations can appear in this same cache; only
 // CLI conversations (or IDs in the CLI's workspace resume map) are resumable.

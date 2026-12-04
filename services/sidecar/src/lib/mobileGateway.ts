@@ -49,12 +49,22 @@ export function getMobileGatewayStatus(): MobileGatewayStatus {
   return { ...status, connections: status.connections.map((connection) => ({ ...connection })) }
 }
 
+let stopEpoch = 0
+
+function isProcessAlive(child: ChildProcess | null): child is ChildProcess {
+  return Boolean(child && child.exitCode === null && child.signalCode === null)
+}
+
 export function startMobileGateway(): Promise<MobileGatewayStatus> {
-  if (gateway?.exitCode === null && status.running) return Promise.resolve(getMobileGatewayStatus())
+  if (isProcessAlive(gateway) && status.running) return Promise.resolve(getMobileGatewayStatus())
   if (starting) return starting
 
+  const startEpoch = stopEpoch
   starting = (async () => {
     const entry = await mobileEntryPath()
+    if (startEpoch !== stopEpoch) {
+      throw new Error('Phone access start was cancelled.')
+    }
     return new Promise<MobileGatewayStatus>((resolve, reject) => {
       const child = spawn(process.execPath, [entry], {
         cwd: path.dirname(entry),
@@ -76,7 +86,11 @@ export function startMobileGateway(): Promise<MobileGatewayStatus> {
       const timer = setTimeout(() => {
         if (settled) return
         settled = true
+        if (gateway === child) gateway = null
         child.kill('SIGTERM')
+        setTimeout(() => {
+          if (isProcessAlive(child)) child.kill('SIGKILL')
+        }, 1500).unref()
         reject(new Error('Phone access did not become ready in time.'))
       }, 12_000)
 
@@ -111,24 +125,31 @@ export function startMobileGateway(): Promise<MobileGatewayStatus> {
       child.stderr?.setEncoding('utf8')
       child.stderr?.on('data', (chunk: string) => { errors = `${errors}${chunk}`.slice(-4000) })
       child.once('error', (error) => {
+        if (gateway === child) {
+          gateway = null
+          status = { running: false, connections: [], error: error.message }
+        }
         if (settled) return
         settled = true
         clearTimeout(timer)
         reject(error)
       })
-      child.once('exit', (code) => {
+      child.once('exit', (code, signal) => {
         if (gateway === child) {
           gateway = null
+          const failed = (code !== null && code !== 0) || Boolean(signal)
+          const exitDetail = signal ? `signal ${signal}` : `code ${code ?? 'unknown'}`
           status = {
             running: false,
             connections: [],
-            ...(code && code !== 0 ? { error: errors.trim() || `Phone gateway exited with code ${code}.` } : {}),
+            ...(failed ? { error: errors.trim() || `Phone gateway exited with ${exitDetail}.` } : {}),
           }
         }
         if (!settled) {
           settled = true
           clearTimeout(timer)
-          reject(new Error(errors.trim() || `Phone gateway exited before it was ready (${code ?? 'unknown'}).`))
+          const exitDetail = signal ? `signal ${signal}` : `${code ?? 'unknown'}`
+          reject(new Error(errors.trim() || `Phone gateway exited before it was ready (${exitDetail}).`))
         }
       })
     })
@@ -137,20 +158,31 @@ export function startMobileGateway(): Promise<MobileGatewayStatus> {
 }
 
 export async function stopMobileGateway(): Promise<MobileGatewayStatus> {
-  if (starting) await starting.catch(() => undefined)
-  const child = gateway
+  stopEpoch += 1
+  const killChild = async (child: ChildProcess | null) => {
+    if (!isProcessAlive(child)) return
+    child.kill('SIGTERM')
+    await Promise.race([
+      new Promise<void>((resolve) => child.once('exit', () => resolve())),
+      new Promise<void>((resolve) => setTimeout(resolve, 1500)),
+    ])
+    if (isProcessAlive(child)) child.kill('SIGKILL')
+  }
+  const initialChild = gateway
   gateway = null
   status = { running: false, connections: [] }
-  if (!child || child.exitCode !== null) return getMobileGatewayStatus()
-  child.kill('SIGTERM')
-  await Promise.race([
-    new Promise<void>((resolve) => child.once('exit', () => resolve())),
-    new Promise<void>((resolve) => setTimeout(resolve, 1500)),
-  ])
-  if (child.exitCode === null) child.kill('SIGKILL')
+  await killChild(initialChild)
+  if (starting) await starting.catch(() => undefined)
+  if (gateway) {
+    const lateChild = gateway
+    gateway = null
+    status = { running: false, connections: [] }
+    await killChild(lateChild)
+  }
   return getMobileGatewayStatus()
 }
 
 export function stopMobileGatewayOnExit() {
-  gateway?.kill('SIGTERM')
+  stopEpoch += 1
+  if (isProcessAlive(gateway)) gateway.kill('SIGTERM')
 }

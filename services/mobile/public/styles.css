@@ -641,6 +641,10 @@ body.working {
   background: #080d18;
 }
 
+body.keyboard-open .workspace {
+  padding-bottom: 0;
+}
+
 .workspace-header,
 .terminal-heading,
 .sheet-heading,
@@ -738,7 +742,7 @@ body.working {
 .decision-heading h3 { margin: 0; font-size: 14px; }
 .decision-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--warning); }
 .decision-label { margin: 0.35rem 0 0.1rem; color: #f6d88e; font-weight: 750; }
-.decision-prompt { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 4.1em; overflow: hidden; }
+.decision-prompt { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 5.5em; overflow-y: auto; }
 .decision-context { display: grid; gap: 0.1rem; margin-top: 0.3rem; }
 .decision-context p { display: flex; gap: 0.45rem; margin: 0; min-width: 0; }
 .decision-context strong { flex: 0 0 7.5rem; color: #f6d88e; }
@@ -754,11 +758,11 @@ body.working {
 }
 .receipt-heading { display: flex; justify-content: space-between; gap: 0.5rem; color: var(--accent); }
 .decision-receipt p { margin: 0.15rem 0; overflow-wrap: anywhere; }
-.decision-receipt button { min-height: 40px; margin-top: 0.15rem; padding: 0.25rem 0.55rem; font-size: 12px; }
+.decision-receipt button { min-height: 44px; margin-top: 0.15rem; padding: 0.25rem 0.55rem; font-size: 12px; }
 @media (max-height: 500px) {
-  .decision-card { max-height: 106px; padding: 0.3rem 0.5rem; }
+  .decision-card { max-height: 118px; padding: 0.3rem 0.5rem; }
   .decision-label, .decision-note, .decision-context p:nth-child(2) { display: none; }
-  .decision-prompt { max-height: 1.4em; white-space: nowrap; text-overflow: ellipsis; }
+  .decision-prompt { max-height: 2.8em; overflow-y: auto; }
   .decision-context { margin-top: 0.12rem; }
   .decision-context strong { flex-basis: 3rem; }
   .workspace .quick-choices { padding-top: 0.18rem; }
@@ -821,8 +825,8 @@ body.working {
 
 .workspace .choice-buttons {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.4rem;
-  overflow-x: auto;
 }
 
 .workspace .choice-button {
@@ -977,7 +981,7 @@ body.working {
 }
 
 @media (min-width: 42rem) {
-  .choice-buttons {
+  .choice-buttons:not(.workspace .choice-buttons) {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }

@@ -10,7 +10,23 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const stateDir = await mkdtemp(path.join(os.tmpdir(), 'gogoagent-document-'))
 process.env.GOGOAGENT_STATE_DIR = stateDir
 const modulePath = path.join(root, 'services', 'sidecar', 'dist', 'services', 'sidecar', 'src', 'lib', 'workstreamDocuments.js')
-const { askWorkstreamDocument, DocumentConflictError, draftWorkstreamDocument, getWorkstreamDocument, saveWorkstreamDocument } = await import(pathToFileURL(modulePath).href)
+const {
+  askWorkstreamDocument,
+  dismissPendingAutoDraft,
+  DocumentConflictError,
+  draftWorkstreamDocument,
+  getWorkstreamDocument,
+  saveWorkstreamDocument,
+} = await import(pathToFileURL(modulePath).href)
+const autoPath = path.join(root, 'services', 'sidecar', 'dist', 'services', 'sidecar', 'src', 'lib', 'workstreamAutoDocument.js')
+const {
+  applyActivitySample,
+  isWorkstreamReadyForAutoDocument,
+  measureVisibleTerminalBytes,
+  recordLiveWorkstreamActivity,
+  runAutoDocumentPass,
+  setAutoDocumentEnabled,
+} = await import(pathToFileURL(autoPath).href)
 const linksPath = path.join(root, 'services', 'sidecar', 'dist', 'services', 'sidecar', 'src', 'lib', 'linkedInvestigations.js')
 const { addInvestigation, listInvestigations, markInvestigationStarted, removeInvestigation } = await import(pathToFileURL(linksPath).href)
 
@@ -97,7 +113,150 @@ try {
     saveWorkstreamDocument(project.id, current.revision, draft.sections, [], draft.evidenceThrough),
     DocumentConflictError,
   )
-  console.log('Working document smoke test passed: structured draft, read-only chat, linked investigations, explicit save, and revision conflict.')
+
+  // Terminal-log excerpt fallback (e.g. AGY / shell sessions without user/assistant transcript turns).
+  const terminalOnlyProject = {
+    id: 'workstream-terminal-only',
+    name: 'AGY terminal stream',
+    repoRoot: '/tmp/demo',
+    sessionIds: ['terminal-agy-1'],
+    lastUpdatedAt: '2026-11-26T12:00:00.000Z',
+  }
+  const terminalDraft = await draftWorkstreamDocument({
+    project: terminalOnlyProject,
+    current: await getWorkstreamDocument(terminalOnlyProject.id),
+    sessionResults: [{
+      session: { id: 'terminal-agy-1', title: 'Antigravity terminal', updatedAt: '2026-11-26T12:00:00.000Z' },
+      messages: [{ role: 'terminal', text: 'Refactored auth middleware and verified 14 passing tests.' }],
+    }],
+    runner: async ({ prompt }) => {
+      assert.match(prompt, /terminal: Refactored auth middleware/)
+      return JSON.stringify({
+        sections: {
+          overview: 'Auth middleware refactor [1]',
+          currentStatus: '14 tests passing [1]',
+          findings: '',
+          decisions: '',
+          openQuestions: '',
+          nextSteps: '',
+        },
+      })
+    },
+  })
+  assert.equal(terminalDraft.sections.currentStatus, '14 tests passing [1]')
+
+  // Active-time anti-burst check: a 3-minute burst of 30 KB followed by 57 minutes idle MUST NOT trigger.
+  const idleGapMs = 10 * 60 * 1000
+  const config = { minActiveMs: 60 * 60 * 1000, minOutputBytes: 18_000, idleGapMs }
+  const burstLedger = { activeMs: 0, outputBytes: 0, lastEventAtMs: 0 }
+  const baseMs = Date.parse('2026-11-26T10:00:00.000Z')
+  applyActivitySample(burstLedger, baseMs, 15_000, idleGapMs)
+  applyActivitySample(burstLedger, baseMs + 3 * 60_000, 15_000, idleGapMs)
+  applyActivitySample(burstLedger, baseMs + 60 * 60_000, 500, idleGapMs) // 57-minute idle gap excluded
+  assert.equal(burstLedger.activeMs, 3 * 60_000, 'idle gap > 10m must not count toward active time')
+  assert.equal(isWorkstreamReadyForAutoDocument(burstLedger, config), false)
+  assert.equal(measureVisibleTerminalBytes('\x1b[32m⠋\x1b[0m'), 0, 'spinner redraws must be ignored')
+
+  // Volume check: 65 active minutes with only 2 KB output MUST NOT trigger.
+  const quietLedger = { activeMs: 0, outputBytes: 0, lastEventAtMs: 0 }
+  for (let min = 0; min <= 65; min += 5) {
+    applyActivitySample(quietLedger, baseMs + min * 60_000, 150, idleGapMs)
+  }
+  assert.equal(quietLedger.activeMs, 65 * 60_000)
+  assert.equal(isWorkstreamReadyForAutoDocument(quietLedger, config), false)
+
+  // Hybrid auto-save for untouched doc, then staged review once manually edited.
+  const autoProject = {
+    id: 'workstream-auto-demo',
+    name: 'Long-running refactor',
+    repoRoot: '/tmp/demo',
+    sessionIds: ['terminal-auto-1'],
+    lastUpdatedAt: '2026-11-26T11:10:00.000Z',
+  }
+  const autoSessions = [{
+    session: { id: 'terminal-auto-1', title: 'Refactor terminal', updatedAt: '2026-11-26T11:10:00.000Z' },
+    messages: [{ role: 'terminal', text: 'Completed storage migration and passed all integration tests.' }],
+  }]
+  const bigChunk = 'Completed integration test pass with zero failures.\n'.repeat(40)
+  for (let min = 0; min <= 65; min += 5) {
+    recordLiveWorkstreamActivity({
+      workstreamId: autoProject.id,
+      rawOutput: bigChunk,
+      atMs: baseMs + min * 60_000,
+    })
+  }
+  const fakeAutoRunner = async () => JSON.stringify({
+    sections: {
+      overview: 'Storage migration [1]',
+      currentStatus: 'Migration completed and integration tests pass [1]',
+      findings: 'Legacy rows migrated cleanly [1]',
+      decisions: '',
+      openQuestions: '',
+      nextSteps: 'Roll out to desktop [1]',
+    },
+  })
+  // Respect global toggle when disabled.
+  await setAutoDocumentEnabled(false)
+  const skipped = await runAutoDocumentPass({
+    workstreams: [autoProject],
+    sessionResults: autoSessions,
+    nowMs: baseMs + 66 * 60_000,
+    runner: fakeAutoRunner,
+  })
+  assert.equal(skipped.outcome, 'skipped')
+  await setAutoDocumentEnabled(true)
+
+  // Untouched doc auto-saves directly.
+  const firstAuto = await runAutoDocumentPass({
+    workstreams: [autoProject],
+    sessionResults: autoSessions,
+    nowMs: baseMs + 66 * 60_000,
+    runner: fakeAutoRunner,
+  })
+  assert.equal(firstAuto.outcome, 'saved')
+  const autoSavedDoc = await getWorkstreamDocument(autoProject.id)
+  assert.equal(autoSavedDoc.revision, 1)
+  assert.equal(autoSavedDoc.updatedBy, 'auto')
+  assert.equal(autoSavedDoc.hasManualEdits, false)
+  assert.equal(autoSavedDoc.pendingAutoDraft, undefined)
+
+  // Once user manually saves, future auto-drafts stage a review banner instead of overwriting.
+  const manuallyEdited = await saveWorkstreamDocument(
+    autoProject.id,
+    autoSavedDoc.revision,
+    { ...autoSavedDoc.sections, decisions: 'User manual note: keep v1 fallback.' },
+    autoSavedDoc.sourceSessionIds,
+    autoSavedDoc.evidenceThrough,
+  )
+  assert.equal(manuallyEdited.updatedBy, 'manual')
+  assert.equal(manuallyEdited.hasManualEdits, true)
+  const secondBaseMs = baseMs + 120 * 60_000
+  for (let min = 0; min <= 65; min += 5) {
+    recordLiveWorkstreamActivity({
+      workstreamId: autoProject.id,
+      rawOutput: bigChunk,
+      atMs: secondBaseMs + min * 60_000,
+    })
+  }
+  const stagedAuto = await runAutoDocumentPass({
+    workstreams: [autoProject],
+    sessionResults: autoSessions,
+    nowMs: secondBaseMs + 66 * 60_000,
+    runner: async () => JSON.stringify({
+      sections: { ...manuallyEdited.sections, currentStatus: 'Desktop rollout finished [1]' },
+    }),
+  })
+  assert.equal(stagedAuto.outcome, 'staged')
+  const withPending = await getWorkstreamDocument(autoProject.id)
+  assert.equal(withPending.revision, manuallyEdited.revision, 'staged auto-draft must not overwrite manual doc')
+  assert.equal(withPending.sections.decisions, 'User manual note: keep v1 fallback.')
+  assert.equal(withPending.pendingAutoDraft?.sections.currentStatus, 'Desktop rollout finished [1]')
+
+  const afterDismiss = await dismissPendingAutoDraft(autoProject.id)
+  assert.equal(afterDismiss.pendingAutoDraft, undefined)
+  assert.equal(afterDismiss.revision, manuallyEdited.revision)
+
+  console.log('Working document smoke test passed: structured draft, read-only chat, linked investigations, explicit save, revision conflict, terminal excerpts, and active-time hybrid auto-document.')
 } finally {
   await rm(stateDir, { recursive: true, force: true })
 }

@@ -29,6 +29,7 @@ let pairingToken = randomBytes(32).toString('base64url')
 let pairingTokenExpiresAt = Date.now() + PAIR_LINK_LIFETIME_MS
 const sessions = new Map<string, number>()
 const pairingAttempts = new Map<string, { attempts: number; startedAt: number }>()
+const pairingInFlight = new Map<string, number>()
 let controlConnections: Array<{ url: string; label: string }> = []
 
 const staticAssets = new Map([
@@ -42,6 +43,12 @@ const staticAssets = new Map([
 class SidecarRequestError extends Error {
   constructor(readonly status: number, readonly payload: unknown) {
     super(`Sidecar request returned ${status}`)
+  }
+}
+
+class ClientRequestError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message)
   }
 }
 
@@ -80,11 +87,20 @@ async function readJsonBody(req: http.IncomingMessage) {
   for await (const chunk of req) {
     const buffer = chunk as Buffer
     bytes += buffer.length
-    if (bytes > 32 * 1024) throw new Error('Request body is too large')
+    if (bytes > 32 * 1024) throw new ClientRequestError(413, 'Request body is too large')
     chunks.push(buffer)
   }
   if (!chunks.length) return {} as Record<string, unknown>
-  return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    throw new ClientRequestError(400, 'Invalid JSON body')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new ClientRequestError(400, 'Request body must be a JSON object')
+  }
+  return parsed as Record<string, unknown>
 }
 
 function cookies(req: http.IncomingMessage) {
@@ -92,7 +108,13 @@ function cookies(req: http.IncomingMessage) {
   for (const item of (req.headers.cookie ?? '').split(';')) {
     const separator = item.indexOf('=')
     if (separator < 0) continue
-    values.set(item.slice(0, separator).trim(), decodeURIComponent(item.slice(separator + 1).trim()))
+    const key = item.slice(0, separator).trim()
+    const rawValue = item.slice(separator + 1).trim()
+    try {
+      values.set(key, decodeURIComponent(rawValue))
+    } catch {
+      values.set(key, rawValue)
+    }
   }
   return values
 }
@@ -114,9 +136,15 @@ function cookieHeader(token: string, maxAge = SESSION_MAX_AGE_SECONDS) {
 
 function requestHasSameOrigin(req: http.IncomingMessage) {
   const origin = req.headers.origin
-  if (!origin) return true
+  if (!origin) {
+    const fetchSite = req.headers['sec-fetch-site']
+    if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') return false
+    return true
+  }
   try {
-    return new URL(origin).host === req.headers.host
+    const parsed = new URL(origin)
+    if (secureCookie && parsed.protocol !== 'https:') return false
+    return parsed.host === req.headers.host
   } catch {
     return false
   }
@@ -154,22 +182,58 @@ function emitControlState() {
   })}`)
 }
 
+let pairingRotationTimer: ReturnType<typeof setTimeout> | null = null
+
+function schedulePairingTokenRotation() {
+  if (pairingRotationTimer) clearTimeout(pairingRotationTimer)
+  pairingRotationTimer = setTimeout(rotatePairingToken, PAIR_LINK_LIFETIME_MS)
+  pairingRotationTimer.unref()
+}
+
 function rotatePairingToken() {
+  pruneSessions()
   pairingToken = randomBytes(32).toString('base64url')
   pairingTokenExpiresAt = Date.now() + PAIR_LINK_LIFETIME_MS
   emitControlState()
+  schedulePairingTokenRotation()
+}
+
+function prunePairingAttempts(now = Date.now()) {
+  for (const [key, entry] of pairingAttempts) {
+    if (now - entry.startedAt > PAIR_WINDOW_MS) pairingAttempts.delete(key)
+  }
 }
 
 function pairingAllowed(req: http.IncomingMessage) {
   const key = req.socket.remoteAddress ?? 'unknown'
   const now = Date.now()
+  prunePairingAttempts(now)
+  const current = pairingAttempts.get(key)
+  const failed = current && now - current.startedAt <= PAIR_WINDOW_MS ? current.attempts : 0
+  const inFlight = pairingInFlight.get(key) ?? 0
+  return failed + inFlight < PAIR_ATTEMPT_LIMIT
+}
+
+function beginPairingAttempt(req: http.IncomingMessage) {
+  const key = req.socket.remoteAddress ?? 'unknown'
+  if (!pairingAllowed(req)) return null
+  pairingInFlight.set(key, (pairingInFlight.get(key) ?? 0) + 1)
+  return () => {
+    const remaining = (pairingInFlight.get(key) ?? 1) - 1
+    if (remaining <= 0) pairingInFlight.delete(key)
+    else pairingInFlight.set(key, remaining)
+  }
+}
+
+function recordPairingFailure(req: http.IncomingMessage) {
+  const key = req.socket.remoteAddress ?? 'unknown'
+  const now = Date.now()
   const current = pairingAttempts.get(key)
   if (!current || now - current.startedAt > PAIR_WINDOW_MS) {
     pairingAttempts.set(key, { attempts: 1, startedAt: now })
-    return true
+  } else {
+    current.attempts += 1
   }
-  current.attempts += 1
-  return current.attempts <= PAIR_ATTEMPT_LIMIT
 }
 
 async function sidecarJson(pathName: string, init: { method?: 'GET' | 'POST' | 'PATCH'; body?: unknown } = {}) {
@@ -182,6 +246,7 @@ async function sidecarJson(pathName: string, init: { method?: 'GET' | 'POST' | '
       ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
     },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    signal: AbortSignal.timeout(10_000),
   })
   const text = await response.text()
   let payload: unknown
@@ -232,23 +297,31 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       sendJson(res, 403, { error: 'Origin rejected' })
       return
     }
-    if (!pairingAllowed(req)) {
+    const releasePairingSlot = beginPairingAttempt(req)
+    if (!releasePairingSlot) {
       sendJson(res, 429, { error: 'Too many pairing attempts. Try again later.' })
       return
     }
-    const body = await readJsonBody(req)
-    const rawCandidate = typeof body.code === 'string' ? body.code.trim() : ''
-    const tokenPairing = pairingTokensMatch(rawCandidate)
-    const codePairing = codesMatch(rawCandidate.replace(/\D/g, ''))
-    if (!tokenPairing && !codePairing) {
-      sendJson(res, 401, { error: 'Pairing code is incorrect.' })
-      return
+    try {
+      const body = await readJsonBody(req)
+      const rawCandidate = typeof body.code === 'string' ? body.code.trim() : ''
+      const tokenPairing = pairingTokensMatch(rawCandidate)
+      const codePairing = /^[\d\s-]+$/.test(rawCandidate) && codesMatch(rawCandidate.replace(/\D/g, ''))
+      if (!tokenPairing && !codePairing) {
+        recordPairingFailure(req)
+        sendJson(res, 401, { error: 'Pairing code is incorrect.' })
+        return
+      }
+      const previousSession = cookies(req).get(SESSION_COOKIE)
+      if (previousSession) sessions.delete(previousSession)
+      const session = randomBytes(32).toString('base64url')
+      sessions.set(session, Date.now() + SESSION_MAX_AGE_SECONDS * 1000)
+      sendJson(res, 200, { paired: true }, { 'set-cookie': cookieHeader(session) })
+      if (tokenPairing) rotatePairingToken()
+      else emitControlState()
+    } finally {
+      releasePairingSlot()
     }
-    const session = randomBytes(32).toString('base64url')
-    sessions.set(session, Date.now() + SESSION_MAX_AGE_SECONDS * 1000)
-    sendJson(res, 200, { paired: true }, { 'set-cookie': cookieHeader(session) })
-    if (tokenPairing) rotatePairingToken()
-    else emitControlState()
     return
   }
 
@@ -368,8 +441,14 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 400, { error: 'Missing URL' })
     return
   }
-  const url = new URL(req.url, `http://${req.headers.host ?? `${mobileHost}:${mobilePort}`}`)
   try {
+    let url: URL
+    try {
+      url = new URL(req.url, 'http://localhost')
+    } catch {
+      sendJson(res, 400, { error: 'Invalid URL' })
+      return
+    }
     if (url.pathname.startsWith('/api/')) {
       await handleApi(req, res, url)
       return
@@ -377,11 +456,24 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && await serveAsset(url.pathname, res)) return
     sendJson(res, 404, { error: 'Not found' })
   } catch (error) {
+    if (error instanceof ClientRequestError) {
+      sendJson(res, error.status, { error: error.message })
+      return
+    }
+    if (error instanceof URIError) {
+      sendJson(res, 400, { error: 'Invalid request path encoding' })
+      return
+    }
     if (error instanceof SidecarRequestError) {
+      if (error.status === 401 || error.status === 403) {
+        sendJson(res, 503, { error: 'Sidecar authentication unavailable. Try again shortly.' })
+        return
+      }
       sendJson(res, error.status, error.payload)
       return
     }
-    sendJson(res, 500, { error: error instanceof Error ? error.message : String(error) })
+    console.error(`[gogoagent/mobile] request failed: ${error instanceof Error ? error.message : String(error)}`)
+    if (!res.headersSent) sendJson(res, 500, { error: 'Internal gateway error' })
   }
 })
 
@@ -398,6 +490,17 @@ function displayConnections(boundPort: number) {
     : [{ url: `http://127.0.0.1:${boundPort}`, label: 'This computer only' }]
 }
 
+server.on('error', (error: NodeJS.ErrnoException) => {
+  if (error.code === 'EADDRINUSE') {
+    console.error(`[gogoagent/mobile] port ${mobilePort} is already in use`)
+  } else if (error.code === 'EACCES') {
+    console.error(`[gogoagent/mobile] permission denied binding ${mobileHost}:${mobilePort}`)
+  } else {
+    console.error(`[gogoagent/mobile] server error: ${error.message}`)
+  }
+  process.exit(1)
+})
+
 server.listen(mobilePort, mobileHost, () => {
   const address = server.address()
   const boundPort = address && typeof address !== 'string' ? address.port : mobilePort
@@ -412,7 +515,7 @@ server.listen(mobilePort, mobileHost, () => {
   }
 })
 
-setInterval(rotatePairingToken, PAIR_LINK_LIFETIME_MS).unref()
+schedulePairingTokenRotation()
 
 if (Number.isInteger(parentPid) && parentPid > 0) {
   setInterval(() => {

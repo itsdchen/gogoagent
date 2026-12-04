@@ -231,7 +231,7 @@
                 <span class="button-icon" data-icon="copy" aria-hidden="true"></span>
                 <span class="button-label">Copy context</span>
               </button>
-              <button id="new-claude-button" type="button" title="Start Claude Code from this directory.">
+              <button id="new-claude-button" class="secondary-button" type="button" title="Start Claude Code from this directory.">
                 <span class="button-icon" data-icon="bot" aria-hidden="true"></span>
                 <span class="button-label">Claude</span>
               </button>
@@ -252,6 +252,7 @@
 
           <nav id="workstream-view-tabs" class="workstream-view-tabs project-only" aria-label="Workstream views">
             <button type="button" class="workstream-view-tab" data-view="overview" aria-pressed="true">Overview</button>
+            <button type="button" class="workstream-view-tab" data-view="reader" aria-pressed="false">Reader</button>
             <button type="button" class="workstream-view-tab" data-view="activity" aria-pressed="false">Activity</button>
             <button type="button" class="workstream-view-tab" data-view="terminal" aria-pressed="false">Terminal</button>
             <button id="overview-chat-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="overview-chat-card">Ask this workstream</button>
@@ -268,6 +269,7 @@
                 <div class="document-file-actions">
                   <button id="reading-list-toggle" class="document-file-link" type="button" aria-expanded="false" aria-controls="reading-list-card">Files to read <span id="reading-list-count">(0)</span></button>
                   <button id="read-file-by-path" class="document-file-link" type="button">Open file by path</button>
+                  <button id="document-auto-toggle" class="document-file-link" type="button" aria-pressed="true" title="Automatically draft highlights after 60 minutes of active work and ~6 screens of output. Auto-saves untouched docs; stages a review banner if you have edited it.">Auto-update: On</button>
                 </div>
               </div>
               <div class="button-row">
@@ -280,6 +282,7 @@
             <div id="reading-list-card" class="reading-list-panel hidden">
               <div id="reading-list" class="reading-list"></div>
             </div>
+            <div id="document-pending-banner" class="document-pending-banner hidden" role="region" aria-label="Pending auto-draft review"></div>
             <p id="document-status" class="meta" role="status" aria-live="polite"></p>
             <div id="document-article" class="workstream-document-article"></div>
             <form id="document-form" class="workstream-document-form hidden"></form>
@@ -400,21 +403,6 @@
                 <p id="terminal-help" class="meta"></p>
               </div>
             </div>
-            <section id="desktop-decision-card" class="desktop-decision-card hidden" aria-labelledby="desktop-decision-title">
-              <div class="desktop-decision-heading"><span class="desktop-decision-dot" aria-hidden="true"></span><strong id="desktop-decision-title">Waiting for your decision</strong></div>
-              <div class="desktop-decision-grid">
-                <div><span class="desktop-decision-label">Agent prompt</span><pre id="desktop-decision-prompt"></pre></div>
-                <div><span class="desktop-decision-label">Workstream context</span><p id="desktop-decision-context"></p><small>Context describes the workstream. Check the prompt for why this specific action needs approval.</small></div>
-              </div>
-              <div id="desktop-decision-choices" class="desktop-decision-choices"></div>
-              <p id="desktop-decision-status" role="status" aria-live="polite"></p>
-            </section>
-            <section id="desktop-decision-receipt" class="desktop-decision-receipt hidden" aria-labelledby="desktop-receipt-title">
-              <div><strong id="desktop-receipt-title">Last choice sent</strong><span id="desktop-receipt-time"></span></div>
-              <p id="desktop-receipt-choice"></p>
-              <p id="desktop-receipt-status"></p>
-              <button id="desktop-receipt-output" class="secondary-button" type="button">View latest output ↓</button>
-            </section>
             <div id="terminal-tabs" class="terminal-tabs"></div>
             <div id="terminal-empty" class="terminal-empty">
               <p>No terminal running.</p>
@@ -423,6 +411,10 @@
             <div id="terminal-actions" class="terminal-actions hidden">
               <span id="terminal-status" class="meta">—</span>
               <div class="button-row">
+                <button id="terminal-quick-read-button" class="secondary-button hidden" type="button" title="Open the most recently updated Markdown document in Reader.">
+                  <span class="button-icon" data-icon="book-open" aria-hidden="true"></span>
+                  <span class="button-label">Read doc</span>
+                </button>
                 <button id="terminal-copy-context-button" class="secondary-button" type="button" title="Copy a resume-context prompt for this workstream.">
                   <span class="button-icon" data-icon="copy" aria-hidden="true"></span>
                   <span class="button-label">Copy context</span>
@@ -440,6 +432,45 @@
                   <span class="button-label">Close</span>
                 </button>
               </div>
+            </div>
+          </section>
+
+          <section id="file-reader-view" class="file-reader-view project-only reader-view" aria-labelledby="file-reader-title">
+            <div class="file-reader-header">
+              <div>
+                <p class="eyebrow">Read-only workspace file</p>
+                <h2 id="file-reader-title">Reader</h2>
+              </div>
+              <button id="file-reader-path-toggle" class="secondary-button hidden" type="button" aria-expanded="true" aria-controls="file-reader-form">Open another file</button>
+            </div>
+            <form id="file-reader-form" class="file-reader-form">
+              <label for="file-reader-path">File path</label>
+              <div class="file-reader-path-row">
+                <input id="file-reader-path" type="text" autocomplete="off" spellcheck="false" placeholder="Relative or full file path" required />
+                <button type="submit">Open</button>
+              </div>
+            </form>
+            <details id="reader-recent-files" class="reader-recent-files hidden" open>
+              <summary>
+                <span>Recent agent docs &amp; files <span id="reader-recent-count">(0)</span></span>
+                <button id="reader-recent-refresh" class="secondary-button small-button" type="button">Refresh list</button>
+              </summary>
+              <div id="reader-recent-list" class="reader-recent-list"></div>
+            </details>
+            <details id="reader-saved-files" class="reader-saved-files hidden">
+              <summary>Files to read <span id="reader-saved-count">(0)</span></summary>
+              <div id="reader-saved-list" class="reading-list"></div>
+            </details>
+            <p id="file-reader-status" class="meta" role="status" aria-live="polite"></p>
+            <div class="file-reader-toolbar">
+              <span id="file-reader-meta" class="meta">Read-only</span>
+              <div class="button-row">
+                <button id="file-reader-refresh" class="secondary-button hidden" type="button">Refresh</button>
+                <button id="file-reader-keep" class="secondary-button hidden" type="button">Add to Files to read</button>
+              </div>
+            </div>
+            <div id="file-reader-content" class="file-reader-content" tabindex="0" role="region" aria-label="File contents">
+              <p class="reader-empty">Choose a recent doc above, open a file by path, or Ctrl/Cmd+Click a file path in a workstream terminal.</p>
             </div>
           </section>
 
@@ -520,29 +551,6 @@
       <button id="terminal-context-copy" type="button" role="menuitem">Copy selection</button>
     </div>
 
-    <dialog id="file-reader-dialog" class="file-reader-dialog" aria-labelledby="file-reader-title">
-      <div class="file-reader-header">
-        <div>
-          <p class="eyebrow">Read-only workspace file</p>
-          <h2 id="file-reader-title">Open a file</h2>
-        </div>
-        <button id="file-reader-close" class="secondary-button" type="button">Close</button>
-      </div>
-      <form id="file-reader-form" class="file-reader-form">
-        <label for="file-reader-path">File path</label>
-        <div class="file-reader-path-row">
-          <input id="file-reader-path" type="text" autocomplete="off" spellcheck="false" />
-          <button type="submit">Open</button>
-        </div>
-      </form>
-      <p id="file-reader-status" class="meta" role="status" aria-live="polite"></p>
-      <div class="file-reader-toolbar">
-        <span id="file-reader-meta" class="meta"></span>
-        <button id="file-reader-keep" class="secondary-button hidden" type="button">Keep in Overview</button>
-      </div>
-      <div id="file-reader-content" class="file-reader-content"></div>
-    </dialog>
-
     <dialog id="keyboard-help-dialog" class="keyboard-help-dialog" aria-labelledby="keyboard-help-title">
       <div class="keyboard-help-header">
         <div>
@@ -575,7 +583,9 @@
             <div><dt>Copy selected terminal text</dt><dd><kbd>Ctrl/Cmd+C</kbd></dd></div>
             <div><dt>Paste into a terminal</dt><dd><kbd>Ctrl/Cmd+V</kbd></dd></div>
             <div><dt>Send a workstream question</dt><dd><kbd>Ctrl/Cmd+Enter</kbd> in the question box</dd></div>
+            <div><dt>Open a terminal file path in Reader</dt><dd><kbd>Ctrl/Cmd+Click</kbd> a path in a terminal</dd></div>
             <div><dt>Open a typed file path</dt><dd><kbd>Enter</kbd> in the reader</dd></div>
+            <div><dt>Scroll a file in Reader</dt><dd><kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Page Up</kbd> <kbd>Page Down</kbd>, <kbd>Home</kbd> <kbd>End</kbd></dd></div>
             <div><dt>Choose a directory suggestion</dt><dd><kbd>↑</kbd> <kbd>↓</kbd>, then <kbd>Tab</kbd></dd></div>
             <div><dt>Start from the directory field</dt><dd><kbd>Enter</kbd></dd></div>
             <div><dt>Save or cancel a name edit</dt><dd><kbd>Enter</kbd> or <kbd>Esc</kbd></dd></div>
@@ -741,6 +751,14 @@
         <p class="meta">Runs the local Codex CLI after new workstreams are discovered. Off by default. Manual names are never overwritten.</p>
       </section>
       <section class="settings-section">
+        <p class="label">Working documents</p>
+        <label class="settings-checkbox">
+          <input id="automatic-working-document" type="checkbox" checked />
+          <span><strong>Automatically update working documents</strong></span>
+        </label>
+        <p class="meta">After ~60 minutes of active work and ~6 screens of new output on a workstream, runs the local Codex CLI to summarize highlights. Auto-saves untouched docs and stages a review banner if you have edited the article manually.</p>
+      </section>
+      <section class="settings-section">
         <p class="label">Memory sharing</p>
         <label class="settings-checkbox">
           <input id="context-claude-to-codex" type="checkbox" />
@@ -822,6 +840,53 @@
         <button id="investigation-start-cancel" class="secondary-button" type="button">Cancel</button>
         <button id="investigation-start-confirm" type="button">Start linked workstream</button>
       </div>
+    </dialog>
+
+    <div id="reader-selection-bar" class="reader-selection-bar hidden" role="toolbar" aria-label="Selected passage actions">
+      <button id="reader-selection-send" class="secondary-button small-button" type="button">Send to agent</button>
+      <button id="reader-selection-branch" class="small-button" type="button">Spawn linked agent</button>
+      <button id="reader-selection-ask" class="secondary-button small-button" type="button">Ask read-only</button>
+    </div>
+
+    <dialog id="reader-action-dialog" class="reader-action-dialog" aria-labelledby="reader-action-title">
+      <div class="reader-action-header">
+        <div>
+          <p id="reader-action-eyebrow" class="eyebrow">Work with agent</p>
+          <h2 id="reader-action-title">Spawn linked agent</h2>
+        </div>
+        <button id="reader-action-cancel" class="secondary-button" type="button">Cancel</button>
+      </div>
+      <p id="reader-action-source" class="meta"></p>
+      <blockquote id="reader-action-excerpt" class="reader-action-excerpt"></blockquote>
+      <form id="reader-action-form" class="reader-action-form">
+        <div id="reader-action-mode-row" class="segmented-control reader-action-mode-row" role="radiogroup" aria-label="Action destination">
+          <label><input type="radio" name="reader-action-mode" value="branch" checked /><span>Spawn linked agent</span></label>
+          <label><input type="radio" name="reader-action-mode" value="send" /><span id="reader-action-send-label">Send to running agent</span></label>
+        </div>
+        <label id="reader-action-title-row">
+          Linked workstream title
+          <input id="reader-action-stream-title" type="text" maxlength="120" placeholder="Short title for the child workstream" />
+        </label>
+        <label id="reader-action-agent-row">
+          Agent
+          <select id="reader-action-agent">
+            <option value="claude">Claude</option>
+            <option value="codex">Codex</option>
+            <option value="agy">Antigravity (AGY)</option>
+          </select>
+        </label>
+        <label>
+          Question or instruction
+          <textarea id="reader-action-prompt" rows="4" maxlength="1600" placeholder="Ask a question, request a revision, or tell the agent what to work through…"></textarea>
+        </label>
+        <p id="reader-action-warning" class="meta"></p>
+        <p id="reader-action-status" class="meta" role="status" aria-live="polite"></p>
+        <div class="button-row reader-action-buttons">
+          <button id="reader-action-ask-readonly" class="secondary-button" type="button">Ask read-only</button>
+          <button id="reader-action-queue" class="secondary-button" type="button">Queue for later</button>
+          <button id="reader-action-submit" type="submit">Start linked agent</button>
+        </div>
+      </form>
     </dialog>
 
     <script src="./vendor/xterm.js"></script>

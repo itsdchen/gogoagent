@@ -29,25 +29,30 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
 - Open **Overview** with a readable reference article first, followed by a
   catch-up summary. The article has a table of contents and source links. An
   empty article stays compact until you draft or edit it. Agent handoff notes
-  are collapsed below the article and show only fields you saved. Use the separate chat to ask
-  about the workstream or review a proposed edit beside the current text.
-  Activity and Terminal have their own tabs.
+  are collapsed below the article and show only fields you saved. Use the
+  separate chat to ask about the workstream or review a proposed edit beside
+  the current text. Reader, Activity, and Terminal have their own tabs.
 - Select a file path in a workstream terminal, then right-click and choose
-  **Open selected file in reader**. Markdown is shown as an article; other
-  UTF-8 text files are shown plainly. The reader is read-only and can keep
-  useful files through **Files to read** beside the Working document heading.
-  **Open file by path** works when a path is hard to select. The list stays on
-  this desktop. The reader can read files in the workstream directory and AGY
-  document files for AGY workstreams.
+  **Open selected file in reader**. This opens the workstream's Reader tab.
+  Markdown is shown as an article; other UTF-8 text files are shown plainly.
+  The reader is read-only. Keep useful files in **Files to read**, available in
+  Reader and beside the Working document heading in Overview.
+  **Open file by path** works when a path is hard to select; **Open another file**
+  reveals the path field while reading. Use the arrow keys,
+  Page Up/Down, Home, or End while reading. The Reader remembers the last file
+  opened in each workstream while the app is running. Use **Refresh** when an
+  agent changes the open file. The saved list stays on this desktop.
+  The reader can read files in the workstream directory and AGY document files
+  for AGY workstreams.
 - Press Ctrl/Cmd+Shift+P to search workstreams. Press Ctrl/Cmd+Shift+L to
-  switch between Overview, Activity, Terminal, and terminals in the current
-  workstream. Both shortcuts work while a terminal has focus. In either picker,
+  switch between Overview, Reader, Activity, Terminal, and terminals in the
+  current workstream. Both shortcuts work while a terminal has focus. In either picker,
   use arrow keys and Enter. Overview and running agents appear first in the
   current workstream picker; workstreams with agents needing input or running
   are prioritized among unpinned workstreams. In the workstream picker, Alt+P
   pins or unpins the selected workstream, and Alt+↑/↓ changes pinned order.
   Pinned sidebar cards also have arrow buttons. Press F1 for shortcut help.
-  The order is saved on this desktop.
+  The order and each workstream's last open tab are saved on this desktop.
 - Catch up from a short **Since your last visit** list of current attention,
   saved updates, and recent source-linked activity. Subtle color markers identify
   each kind of item; Activity holds the longer history.

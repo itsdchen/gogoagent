@@ -27,7 +27,7 @@
             inputmode="numeric"
             autocomplete="one-time-code"
             pattern="[0-9]{6}"
-            maxlength="6"
+            maxlength="16"
             placeholder="000000"
             required
           />
@@ -160,15 +160,15 @@
             <dl id="state-summary" class="state-summary"></dl>
             <form id="state-form" class="state-form" hidden>
               <label for="state-goal">Goal</label>
-              <textarea id="state-goal" name="goal" rows="2"></textarea>
+              <textarea id="state-goal" name="goal" rows="2" maxlength="1200"></textarea>
               <label for="state-current">Current state</label>
-              <textarea id="state-current" name="current" rows="3"></textarea>
+              <textarea id="state-current" name="current" rows="3" maxlength="1200"></textarea>
               <label for="state-blocker">Blocker or question</label>
-              <textarea id="state-blocker" name="blocker" rows="2"></textarea>
+              <textarea id="state-blocker" name="blocker" rows="2" maxlength="1200"></textarea>
               <label for="state-next">Next step</label>
-              <textarea id="state-next" name="next" rows="2"></textarea>
+              <textarea id="state-next" name="next" rows="2" maxlength="1200"></textarea>
               <label for="state-verification">Last verification</label>
-              <textarea id="state-verification" name="verification" rows="2"></textarea>
+              <textarea id="state-verification" name="verification" rows="2" maxlength="1200"></textarea>
               <div class="button-row">
                 <button class="primary" type="submit">Save state</button>
                 <button id="cancel-state-button" class="secondary" type="button">Cancel</button>

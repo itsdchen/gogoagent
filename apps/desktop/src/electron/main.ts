@@ -2,7 +2,7 @@ import { BrowserWindow, Menu, app, dialog, ipcMain, type Event as ElectronEvent,
 import { createHash } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -167,6 +167,19 @@ function createWindow() {
   })
 
   setWindowZoom(window, appZoomLevel)
+  const rendererPath = path.join(__dirname, '../renderer/index.html')
+  const allowedRendererUrl = pathToFileURL(rendererPath).href
+  window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  window.webContents.on('will-navigate', (event, navigationUrl) => {
+    try {
+      const target = new URL(navigationUrl)
+      if (`${target.protocol}//${target.host}${target.pathname}` !== allowedRendererUrl) {
+        event.preventDefault()
+      }
+    } catch {
+      event.preventDefault()
+    }
+  })
   window.webContents.on('before-input-event', (event, input) => {
     handleZoomShortcut(window, event, input)
   })
@@ -179,7 +192,7 @@ function createWindow() {
     })
   }
 
-  window.loadFile(path.join(__dirname, '../renderer/index.html'))
+  window.loadFile(rendererPath)
 }
 
 app.whenReady().then(() => {
