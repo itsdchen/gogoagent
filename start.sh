@@ -23,7 +23,8 @@ usage() {
 Usage:
   ./start.sh              Start the full dev app: desktop + sidecar.
   ./start.sh --frontend   Restart only Electron/frontend; requires an existing sidecar.
-  ./start.sh --remote HOST  Run Electron here, attached to HOST's sidecar over SSH.
+  ./start.sh --remote HOST [--ensure-sidecar] [--remote-dir PATH] [--port PORT]
+                          Run Electron here, attached to HOST's sidecar over SSH (auto-reconnects).
   ./start.sh --check      Install/repair dependencies and verify startup prerequisites.
 EOF
 }
@@ -274,13 +275,13 @@ fi
 cd "$ROOT_DIR"
 
 if [[ "$mode" == "remote" ]]; then
-  [[ $# -eq 1 ]] || fail "--remote needs one SSH host, such as user@server."
+  [[ $# -ge 1 ]] || fail "--remote needs an SSH host, such as user@server."
   require_node
   require_pnpm
   require_frontend_install
   require_electron_binary
   check_electron_sandbox
-  exec node scripts/remote-frontend.mjs "$1"
+  exec node scripts/remote-frontend.mjs "$@"
 fi
 
 preflight

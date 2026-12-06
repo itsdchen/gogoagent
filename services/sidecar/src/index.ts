@@ -82,6 +82,13 @@ import {
 } from './lib/workstreamAutoDocument.js'
 import { addInvestigation, getInvestigation, listInvestigations, markInvestigationStarted, removeInvestigation } from './lib/linkedInvestigations.js'
 import { applyWorkstreamViews, getWorkstreamViewRevision, markWorkstreamViewed } from './lib/workstreamViews.js'
+import { getWorkspaceUiState, patchWorkspaceUiState } from './lib/workspaceUiState.js'
+import {
+  applyHandoffWorkstreams,
+  buildWorkstreamHandoffBundle,
+  getHandoffRecord,
+  importWorkstreamHandoffBundle,
+} from './lib/workstreamHandoff.js'
 import { getMobileGatewayStatus, startMobileGateway, stopMobileGateway, stopMobileGatewayOnExit } from './lib/mobileGateway.js'
 import type {
   AttentionItem,
@@ -95,6 +102,7 @@ import type {
   WorkLocationRecord,
   WorkstreamState,
   WorkstreamDocumentSections,
+  WorkstreamHandoffBundle,
 } from '@gogoagent/shared'
 
 const execFileAsync = promisify(execFile)
@@ -632,6 +640,7 @@ async function buildSnapshotGeneration(force = false, allowStale = false): Promi
         (value) => ({ count: value.sessions.length }),
       )
       await applyTerminalWorkstreams(snapshot)
+      await applyHandoffWorkstreams(snapshot, projectIdForRoot)
       const overrides = await getAllOverrides()
       const autoTitles = await getAllAutoTitles()
       const storedWorkstreamLabelIds = await getStoredWorkstreamLabelIds()
@@ -1009,13 +1018,13 @@ class HttpRequestError extends Error {
   }
 }
 
-async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown> | null> {
+async function readJsonBody(req: http.IncomingMessage, maxBytes = 1_000_000): Promise<Record<string, unknown> | null> {
   const chunks: Buffer[] = []
   let total = 0
   for await (const chunk of req) {
     const buf = chunk as Buffer
     total += buf.length
-    if (total > 1_000_000) throw new HttpRequestError(413, 'Request body too large')
+    if (total > maxBytes) throw new HttpRequestError(413, 'Request body too large')
     chunks.push(buf)
   }
   if (chunks.length === 0) return null
@@ -1035,6 +1044,67 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
 
 const activeSseResponses = new Set<http.ServerResponse>()
 const resumingSessions = new Set<string>()
+
+const AGY_BRAIN_UUID_IN_PATH = /antigravity-cli\/brain\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|\\)/gi
+
+async function resolveWorkstreamAgyBrainRoots(args: {
+  project: Project
+  workstreamTerminals: ReturnType<typeof terminalRecords>
+  agySessions: SidecarSnapshot['sessions']
+  repoAgySessionIds: Set<string>
+  terminal?: ReturnType<typeof terminalRecords>[number]
+}) {
+  const { project, workstreamTerminals, agySessions, repoAgySessionIds, terminal } = args
+  const brainBase = path.resolve(agyCacheDir, '..', 'brain')
+  const agyTerminalCandidates = terminal ? [] : workstreamTerminals.filter((record) =>
+    record.kind === 'agy' && record.status === 'running')
+  const agyTerminal = terminal?.kind === 'agy' ? terminal
+    : agyTerminalCandidates.length === 1 ? agyTerminalCandidates[0] : undefined
+  const workspaceResume = agyTerminal
+    ? await loadAgyWorkspaceResume(agyCacheDir, agyTerminal.cwd)
+    : (workstreamTerminals.some((record) => record.kind === 'agy') || agySessions.length > 0)
+      ? await loadAgyWorkspaceResume(agyCacheDir, project.repoRoot)
+      : null
+  const mapUpdatedAt = Date.parse(workspaceResume?.updatedAt ?? '')
+  const currentAgyConversationId = agyTerminal && workspaceResume
+    ? (mapUpdatedAt >= Date.parse(agyTerminal.startedAt)
+      && mapUpdatedAt <= Date.parse(agyTerminal.lastActivityAt ?? agyTerminal.startedAt) + 25_000
+      ? workspaceResume.id
+      : undefined)
+    : (!agyTerminal && workspaceResume ? workspaceResume.id : undefined)
+
+  // Only accept brain UUIDs mentioned in AGY terminal logs if they correspond to a
+  // conversation already associated with this repository/workspace.
+  const allowedWorkspaceBrainIds = new Set<string>(repoAgySessionIds)
+  if (workspaceResume?.id) allowedWorkspaceBrainIds.add(workspaceResume.id)
+  const terminalMentionedBrainIds: string[] = []
+  for (const record of workstreamTerminals) {
+    if (record.kind !== 'agy') continue
+    try {
+      const replay = readTerminalLog(record.id, 65_536)
+      AGY_BRAIN_UUID_IN_PATH.lastIndex = 0
+      for (const match of replay.data.matchAll(AGY_BRAIN_UUID_IN_PATH)) {
+        if (match[1] && allowedWorkspaceBrainIds.has(match[1])) {
+          terminalMentionedBrainIds.push(match[1])
+        }
+      }
+    } catch {
+      // Ignore unreadable terminal logs.
+    }
+  }
+
+  const agyConversationIds = [...new Set([
+    ...(terminal?.kind === 'agy' && terminal.resumeSessionId ? [terminal.resumeSessionId] : []),
+    ...workstreamTerminals
+      .filter((record) => record.kind === 'agy' && record.resumeSessionId)
+      .map((record) => record.resumeSessionId!),
+    ...agySessions.map((session) => session.id).filter((id) => !id.startsWith('terminal-')),
+    ...(currentAgyConversationId ? [currentAgyConversationId] : []),
+    ...terminalMentionedBrainIds,
+  ].filter((id) => id !== '.' && id !== '..' && /^[A-Za-z0-9._-]+$/.test(id)))]
+  const agyBrainRoots = agyConversationIds.map((id) => path.join(brainBase, id))
+  return { agyBrainRoots }
+}
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -1504,6 +1574,78 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  const exportHandoffMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/export-handoff$/)
+  if (exportHandoffMatch && req.method === 'POST') {
+    try {
+      const workstreamId = decodeURIComponent(exportHandoffMatch[1])
+      const body = await readJsonBody(req)
+      const generation = await buildSnapshotGeneration()
+      const project = generation.snapshot.workstreams.find((entry) => entry.id === workstreamId)
+      if (!project) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Workstream not found' }))
+        return
+      }
+      const workstreamTerminals = terminalRecords().filter((record) => record.workstreamId === workstreamId)
+      const agySessions = generation.snapshot.sessions.filter((session) =>
+        project.sessionIds.includes(session.id) && session.agentKind === 'agy')
+      const repoAgySessionIds = new Set(generation.snapshot.sessions
+        .filter((session) => session.agentKind === 'agy' && session.projectId === project.repoId && !session.id.startsWith('terminal-'))
+        .map((session) => session.id))
+      const { agyBrainRoots } = await resolveWorkstreamAgyBrainRoots({
+        project,
+        workstreamTerminals,
+        agySessions,
+        repoAgySessionIds,
+      })
+      const existingHandoff = await getHandoffRecord(workstreamId)
+      const extraDocRoots = existingHandoff
+        ? [...agyBrainRoots, path.join(existingHandoff.handoffDir, 'docs')]
+        : agyBrainRoots
+      const bundle = await buildWorkstreamHandoffBundle({
+        project,
+        sessionResults: generation.sessionResults,
+        agyBrainRoots: extraDocRoots,
+        includeUncommittedPatch: body?.includeUncommittedPatch === true,
+      })
+      recordActivity(`Exported handoff bundle for ${project.name}`)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(bundle))
+    } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Could not export workstream handoff', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
+  if (url.pathname === '/workstreams/import-handoff' && req.method === 'POST') {
+    try {
+      const body = await readJsonBody(req, 10_000_000)
+      const bundle = body?.bundle as WorkstreamHandoffBundle | undefined
+      const targetRepoRoot = typeof body?.targetRepoRoot === 'string' ? body.targetRepoRoot : ''
+      if (!bundle || !targetRepoRoot.trim()) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'bundle and targetRepoRoot are required' }))
+        return
+      }
+      const imported = await importWorkstreamHandoffBundle({
+        bundle,
+        targetRepoRoot,
+        projectIdForRoot,
+      })
+      snapshotCache = null
+      recordActivity(`Imported workstream handoff: ${imported.name}`)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(imported))
+    } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Could not import workstream handoff', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
   const readableFilesMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/readable-files$/)
   if (readableFilesMatch && req.method === 'GET') {
     try {
@@ -1518,17 +1660,19 @@ const server = http.createServer(async (req, res) => {
       const workstreamTerminals = terminalRecords().filter((record) => record.workstreamId === workstreamId)
       const agySessions = generation.snapshot.sessions.filter((session) =>
         project.sessionIds.includes(session.id) && session.agentKind === 'agy')
-      const brainBase = path.resolve(agyCacheDir, '..', 'brain')
-      const agyConversationIds = [...new Set([
-        ...workstreamTerminals
-          .filter((record) => record.kind === 'agy' && record.resumeSessionId)
-          .map((record) => record.resumeSessionId!),
-        ...agySessions.map((session) => session.id).filter((id) => !id.startsWith('terminal-')),
-      ].filter((id) => id !== '.' && id !== '..' && /^[A-Za-z0-9._-]+$/.test(id)))]
-      const agyBrainRoots = agyConversationIds.map((id) => path.join(brainBase, id))
-      const fallbackAgyBrainRoot = agyBrainRoots.length === 0 && (workstreamTerminals.some((record) => record.kind === 'agy') || agySessions.length > 0)
-        ? brainBase
-        : undefined
+      const repoAgySessionIds = new Set(generation.snapshot.sessions
+        .filter((session) => session.agentKind === 'agy' && session.projectId === project.repoId && !session.id.startsWith('terminal-'))
+        .map((session) => session.id))
+      const { agyBrainRoots } = await resolveWorkstreamAgyBrainRoots({
+        project,
+        workstreamTerminals,
+        agySessions,
+        repoAgySessionIds,
+      })
+      const handoff = await getHandoffRecord(workstreamId)
+      const allExtraRoots = handoff
+        ? [handoff.handoffDir, path.join(handoff.handoffDir, 'docs'), path.join(handoff.handoffDir, 'transcripts'), ...agyBrainRoots]
+        : agyBrainRoots
       const sessionSet = new Set(project.sessionIds)
       const transcriptFiles = generation.snapshot.workLocations
         .filter((location) => (
@@ -1553,8 +1697,7 @@ const server = http.createServer(async (req, res) => {
       }
       const files = await listWorkstreamReadableFiles({
         workstreamRoot: project.repoRoot,
-        agyBrainRoot: fallbackAgyBrainRoot,
-        agyBrainRoots,
+        agyBrainRoots: allExtraRoots,
         transcriptFiles,
         terminalMentions,
       })
@@ -1587,32 +1730,28 @@ const server = http.createServer(async (req, res) => {
         res.end(JSON.stringify({ error: 'Terminal not found in this workstream' }))
         return
       }
+      const workstreamTerminals = terminalRecords().filter((record) => record.workstreamId === workstreamId)
       const agySessions = generation.snapshot.sessions.filter((session) =>
         project.sessionIds.includes(session.id) && session.agentKind === 'agy')
-      const brainBase = path.resolve(agyCacheDir, '..', 'brain')
-      const agyTerminalCandidates = terminalId ? [] : terminalRecords().filter((record) =>
-        record.workstreamId === workstreamId && record.kind === 'agy' && record.status === 'running')
-      const agyTerminal = terminal?.kind === 'agy' ? terminal
-        : agyTerminalCandidates.length === 1 ? agyTerminalCandidates[0] : undefined
-      const workspaceResume = agyTerminal
-        ? await loadAgyWorkspaceResume(agyCacheDir, agyTerminal.cwd)
-        : null
-      const mapUpdatedAt = Date.parse(workspaceResume?.updatedAt ?? '')
-      const currentAgyConversationId = agyTerminal && workspaceResume
-        && mapUpdatedAt >= Date.parse(agyTerminal.startedAt)
-        && mapUpdatedAt <= Date.parse(agyTerminal.lastActivityAt ?? agyTerminal.startedAt) + 25_000
-        ? workspaceResume.id : undefined
-      const agyConversationIds = [...new Set([
-        ...(terminal?.kind === 'agy' && terminal.resumeSessionId ? [terminal.resumeSessionId] : []),
-        ...agySessions.map((session) => session.id).filter((id) => !id.startsWith('terminal-')),
-        ...(currentAgyConversationId ? [currentAgyConversationId] : []),
-      ].filter((id) => id !== '.' && id !== '..' && /^[A-Za-z0-9._-]+$/.test(id)))]
-      const agyBrainRoots = agyConversationIds.map((id) => path.join(brainBase, id))
+      const repoAgySessionIds = new Set(generation.snapshot.sessions
+        .filter((session) => session.agentKind === 'agy' && session.projectId === project.repoId && !session.id.startsWith('terminal-'))
+        .map((session) => session.id))
+      const { agyBrainRoots } = await resolveWorkstreamAgyBrainRoots({
+        project,
+        workstreamTerminals,
+        agySessions,
+        repoAgySessionIds,
+        terminal,
+      })
+      const handoff = await getHandoffRecord(workstreamId)
+      const allExtraRoots = handoff
+        ? [handoff.handoffDir, path.join(handoff.handoffDir, 'docs'), path.join(handoff.handoffDir, 'transcripts'), ...agyBrainRoots]
+        : agyBrainRoots
       const file = await readWorkstreamTextFile({
         selectedPath: typeof body?.path === 'string' ? body.path : '',
         workstreamRoot: project.repoRoot,
         terminalCwd: terminal?.cwd,
-        agyBrainRoots,
+        agyBrainRoots: allExtraRoots,
       })
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(file))
@@ -1620,6 +1759,31 @@ const server = http.createServer(async (req, res) => {
       if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(400, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Could not read this text file', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
+  if (url.pathname === '/workspace-ui-state' && (req.method === 'GET' || req.method === 'PATCH')) {
+    try {
+      if (req.method === 'GET') {
+        const uiState = await getWorkspaceUiState()
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(uiState))
+        return
+      }
+      const body = await readJsonBody(req)
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Workspace UI state patch must be a JSON object.' }))
+        return
+      }
+      const uiState = await patchWorkspaceUiState(body)
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify(uiState))
+    } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Could not update workspace UI state', detail: error instanceof Error ? error.message : String(error) }))
     }
     return
   }

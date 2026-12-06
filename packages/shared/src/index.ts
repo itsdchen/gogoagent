@@ -194,10 +194,95 @@ export interface AutoDocumentSettings {
   lastError?: string
 }
 
+export interface WorkspaceUiState {
+  version: 1
+  updatedAt?: string
+  pinnedWorkstreamIds: string[]
+  scratchpadByWorkstream: Record<string, string>
+  readingFilesByWorkstream: Record<string, string[]>
+  statusNotesByWorkstream: Record<string, string>
+}
+
+export interface WorkspaceUiStatePatch {
+  pinnedWorkstreamIds?: string[]
+  scratchpad?: { workstreamId: string; text: string }
+  readingFiles?: { workstreamId: string; paths: string[] }
+  statusNote?: { workstreamId: string; note: string }
+  migrate?: Partial<Pick<WorkspaceUiState, 'pinnedWorkstreamIds' | 'scratchpadByWorkstream' | 'readingFilesByWorkstream' | 'statusNotesByWorkstream'>>
+}
+
+export interface RemoteHostProfile {
+  id: string
+  label: string
+  target: string
+  port: number
+  remoteDir?: string
+  ensureSidecar?: boolean
+  lastOpenedAt?: string
+}
+
+export interface LocalConnectHint {
+  sshTarget: string
+  repoPath: string
+  port: number
+}
+
+export interface WorkstreamHandoffFile {
+  relativePath: string
+  content: string
+  kind: 'doc' | 'transcript' | 'patch'
+  originalPath?: string
+  title?: string
+}
+
+export interface WorkstreamHandoffBundle {
+  version: 1
+  exportedAt: string
+  sourceHost: string
+  workstream: {
+    id: string
+    name: string
+    sourceRepoRoot: string
+    branch?: string
+    gitRemote?: string
+    gitHead?: string
+    firstStartedAt: string
+    lastUpdatedAt: string
+    sessionCount: number
+  }
+  state?: Omit<WorkstreamState, 'workstreamId'>
+  document?: WorkstreamDocumentSections
+  scratchpad?: string
+  statusNote?: string
+  pinned?: boolean
+  readingFiles?: string[]
+  investigations?: Array<{ title: string; question: string; createdAt: string }>
+  files: WorkstreamHandoffFile[]
+}
+
+export interface WorkstreamHandoffImportResult {
+  workstreamId: string
+  handoffDir: string
+  handoffIndexPath: string
+  targetRepoRoot: string
+  filesWritten: number
+  hasUncommittedPatch: boolean
+  name: string
+}
+
+export interface HostSessionInfo {
+  mode: 'local' | 'remote'
+  label: string
+  target?: string
+  port: number
+  profiles: RemoteHostProfile[]
+  localConnectHint?: LocalConnectHint
+}
+
 export interface WorkstreamTextFile {
   path: string
   content: string
-  kind: 'markdown' | 'text'
+  kind: 'markdown' | 'html' | 'text'
   size: number
   modifiedAt: string
 }
@@ -214,7 +299,7 @@ export interface WorkstreamReadableFile {
   path: string
   displayPath: string
   name: string
-  kind: 'markdown' | 'text'
+  kind: 'markdown' | 'html' | 'text'
   source: WorkstreamReadableFileSource
   size: number
   modifiedAt: string
@@ -309,6 +394,10 @@ export interface Project {
   state?: WorkstreamState
   view?: WorkstreamView
   newSinceLastView?: boolean
+  handoffDir?: string
+  handoffSourceHost?: string
+  handoffImportedAt?: string
+  handoffHasPatch?: boolean
 }
 
 export interface ProjectDetail {

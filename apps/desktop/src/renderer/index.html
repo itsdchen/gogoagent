@@ -231,6 +231,10 @@
                 <span class="button-icon" data-icon="copy" aria-hidden="true"></span>
                 <span class="button-label">Copy context</span>
               </button>
+              <button id="header-send-remote-button" class="secondary-button project-only" type="button" title="Copy this workstream (Overview doc, notes, docs, transcripts, and optional git diff) to a saved remote host.">
+                <span class="button-icon" data-icon="send" aria-hidden="true"></span>
+                <span class="button-label">Send to remote</span>
+              </button>
               <button id="new-claude-button" class="secondary-button" type="button" title="Start Claude Code from this directory.">
                 <span class="button-icon" data-icon="bot" aria-hidden="true"></span>
                 <span class="button-label">Claude</span>
@@ -255,7 +259,10 @@
             <button type="button" class="workstream-view-tab" data-view="reader" aria-pressed="false">Reader</button>
             <button type="button" class="workstream-view-tab" data-view="activity" aria-pressed="false">Activity</button>
             <button type="button" class="workstream-view-tab" data-view="terminal" aria-pressed="false">Terminal</button>
-            <button id="overview-chat-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="overview-chat-card">Ask this workstream</button>
+            <div class="workstream-view-tab-actions">
+              <button id="reader-notes-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="reader-notes-panel" title="Toggle workstream scratchpad notes (Ctrl/Cmd+Shift+N).">Notes</button>
+              <button id="overview-chat-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="overview-chat-card">Ask this workstream</button>
+            </div>
           </nav>
 
           <div id="investigation-parent" class="project-only overview-view hidden"></div>
@@ -465,6 +472,8 @@
             <div class="file-reader-toolbar">
               <span id="file-reader-meta" class="meta">Read-only</span>
               <div class="button-row">
+                <button id="file-reader-html-mode" class="secondary-button hidden" type="button">View source</button>
+                <button id="file-reader-html-scripts" class="secondary-button hidden" type="button" aria-pressed="false" title="Allow JavaScript inside the isolated HTML preview (cannot access gogoagent, storage, or local files).">Enable scripts</button>
                 <button id="file-reader-refresh" class="secondary-button hidden" type="button">Refresh</button>
                 <button id="file-reader-keep" class="secondary-button hidden" type="button">Add to Files to read</button>
               </div>
@@ -532,6 +541,10 @@
     <footer class="app-footer">
       <span id="footer-stats" class="meta">—</span>
       <span id="footer-activity" class="meta footer-activity"></span>
+      <button id="hosts-toggle" class="link-button" type="button" title="Switch or open windows for local and remote SSH machines.">
+        <span class="button-icon" data-icon="terminal" aria-hidden="true"></span>
+        <span id="hosts-toggle-label" class="button-label">Host: Local</span>
+      </button>
       <button id="phone-toggle" class="link-button" type="button" title="Connect a phone browser to this gogoagent instance.">
         <span class="button-icon" data-icon="smartphone" aria-hidden="true"></span>
         <span class="button-label">Connect phone</span>
@@ -548,6 +561,7 @@
 
     <div id="terminal-context-menu" class="terminal-context-menu hidden" role="menu" aria-label="Terminal selection">
       <button id="terminal-context-open" type="button" role="menuitem">Open selected file in reader</button>
+      <button id="terminal-context-note" type="button" role="menuitem">Save selection to notes</button>
       <button id="terminal-context-copy" type="button" role="menuitem">Copy selection</button>
     </div>
 
@@ -565,6 +579,7 @@
           <dl>
             <div><dt>Choose a workstream</dt><dd><kbd>Ctrl/Cmd+Shift+P</kbd></dd></div>
             <div><dt>Choose a view or terminal in this workstream</dt><dd><kbd>Ctrl/Cmd+Shift+L</kbd></dd></div>
+            <div><dt>Toggle workstream scratchpad notes</dt><dd><kbd>Ctrl/Cmd+Shift+N</kbd></dd></div>
             <div><dt>Move through picker results</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
             <div><dt>Open a picker result</dt><dd><kbd>Enter</kbd></dd></div>
             <div><dt>Close a picker or dialog</dt><dd><kbd>Esc</kbd></dd></div>
@@ -780,6 +795,124 @@
       </section>
     </dialog>
 
+    <dialog id="hosts-dialog" class="settings-dialog hosts-dialog" aria-labelledby="hosts-dialog-title">
+      <form method="dialog" class="debug-dialog-header">
+        <div>
+          <p class="eyebrow">Cross-machine access</p>
+          <h2 id="hosts-dialog-title">Machines &amp; remote hosts</h2>
+        </div>
+        <button value="close" class="secondary-button" title="Close machines dialog.">
+          <span class="button-icon" data-icon="x" aria-hidden="true"></span>
+          <span class="button-label">Close</span>
+        </button>
+      </form>
+      <section class="settings-section">
+        <p class="label">This window</p>
+        <div class="hosts-current-row">
+          <p id="hosts-current-summary" class="meta">Local sidecar · port 43111</p>
+          <div class="button-row">
+            <button id="hosts-save-current" class="secondary-button small-button hidden" type="button">Save this host</button>
+            <button id="hosts-open-local" class="secondary-button small-button hidden" type="button">Open Local window</button>
+          </div>
+        </div>
+        <p class="meta">Pins, scratchpad notes, Files to read, working documents, and live terminals stay on the sidecar host and sync automatically across attached machines.</p>
+      </section>
+      <section class="settings-section">
+        <details id="hosts-guide" class="hosts-guide" open>
+          <summary id="hosts-guide-summary">How to connect from another machine</summary>
+          <ol class="hosts-guide-steps">
+            <li><strong>On the host machine (e.g. your desktop):</strong> start <code>./start.sh</code> once. Closing the desktop window leaves the sidecar and live terminals running.</li>
+            <li><strong>From your other machine (e.g. your laptop):</strong> run the command below, or save the host here once — after that, plain <code>./remote_start.sh</code> reconnects with zero flags.</li>
+          </ol>
+          <div class="hosts-command-row">
+            <code id="hosts-connect-command" class="hosts-connect-command">./remote_start.sh user@your-desktop</code>
+            <button id="hosts-copy-command" class="secondary-button small-button" type="button">Copy</button>
+          </div>
+          <p class="meta hosts-guide-tip">Using Tailscale or <code>~/.ssh/config</code>? Swap the hostname for your Tailscale name/IP or SSH alias. <code>./remote_start.sh</code> auto-starts the remote sidecar and auto-reconnects SSH.</p>
+        </details>
+      </section>
+      <section class="settings-section">
+        <p class="label">Saved remote hosts</p>
+        <div id="hosts-list" class="hosts-list"></div>
+      </section>
+      <section class="settings-section">
+        <p class="label">Add remote host (SSH)</p>
+        <form id="hosts-form" class="hosts-form">
+          <div class="hosts-form-grid">
+            <label>
+              Label (optional)
+              <input id="hosts-label-input" type="text" maxlength="80" placeholder="e.g. Linux desktop" />
+            </label>
+            <label>
+              SSH host
+              <input id="hosts-target-input" type="text" maxlength="160" placeholder="user@host or ~/.ssh/config alias" required />
+            </label>
+          </div>
+          <div class="hosts-form-grid">
+            <label>
+              Sidecar port
+              <input id="hosts-port-input" type="number" min="1" max="65535" value="43111" />
+            </label>
+            <label>
+              Remote repo path (optional)
+              <input id="hosts-dir-input" type="text" maxlength="512" placeholder="Auto-detected if blank (e.g. ~/gogoagent)" />
+            </label>
+          </div>
+          <label class="settings-checkbox">
+            <input id="hosts-ensure-input" type="checkbox" checked />
+            <span><strong>Auto-start remote sidecar if stopped</strong> (uses tmux or nohup, and auto-reconnects SSH)</span>
+          </label>
+          <div class="button-row">
+            <button id="hosts-save-button" type="submit">Save host</button>
+          </div>
+        </form>
+        <p id="hosts-status" class="meta" role="status" aria-live="polite"></p>
+      </section>
+    </dialog>
+
+    <dialog id="handoff-dialog" class="settings-dialog handoff-dialog" aria-labelledby="handoff-dialog-title">
+      <form method="dialog" class="debug-dialog-header">
+        <div>
+          <p class="eyebrow">Cross-machine handoff</p>
+          <h2 id="handoff-dialog-title">Send workstream to remote</h2>
+        </div>
+        <button value="close" class="secondary-button" title="Close handoff dialog.">
+          <span class="button-icon" data-icon="x" aria-hidden="true"></span>
+          <span class="button-label">Close</span>
+        </button>
+      </form>
+      <section class="settings-section">
+        <p class="label">What will be copied</p>
+        <p id="handoff-workstream-summary" class="meta">—</p>
+        <p class="meta">Copies Overview working document, Goal/State/Next action, Scratchpad notes, Files to read, linked AGY docs, and readable previous transcripts &amp; terminal logs into <code>~/.gogoagent/handoffs/</code> on the remote host so a fresh AGY, Claude, or Codex session can inspect the prior context and continue.</p>
+      </section>
+      <section class="settings-section">
+        <form id="handoff-form" class="hosts-form">
+          <div class="handoff-host-row">
+            <label>
+              Destination remote host
+              <select id="handoff-host-select" required></select>
+            </label>
+            <button id="handoff-manage-hosts" class="secondary-button small-button" type="button">Manage hosts…</button>
+          </div>
+          <label>
+            Target repository directory on remote
+            <input id="handoff-target-dir-input" type="text" maxlength="512" placeholder="e.g. ~/code/my-repo" required />
+          </label>
+          <label class="settings-checkbox">
+            <input id="handoff-include-patch" type="checkbox" />
+            <span><strong>Include uncommitted git diff as <code>uncommitted.patch</code></strong> (saved in the handoff folder for review/apply; never overwrites remote files automatically)</span>
+          </label>
+          <div class="button-row">
+            <button id="handoff-submit-button" type="submit">Send workstream</button>
+            <button id="handoff-open-remote-button" class="secondary-button hidden" type="button">Open remote window</button>
+          </div>
+        </form>
+        <p id="handoff-status" class="meta" role="status" aria-live="polite"></p>
+        <div id="handoff-result" class="handoff-result hidden"></div>
+      </section>
+    </dialog>
+
     <dialog id="transcript-dialog" class="transcript-dialog">
       <form method="dialog" class="transcript-dialog-header">
         <div>
@@ -842,7 +975,28 @@
       </div>
     </dialog>
 
+    <aside id="reader-notes-panel" class="reader-notes-panel hidden" aria-label="Workstream scratchpad notes">
+      <div class="reader-notes-header">
+        <div>
+          <p class="eyebrow">Workstream scratchpad · Ctrl/Cmd+Shift+N</p>
+          <h3>Notes</h3>
+        </div>
+        <button id="reader-notes-close" class="secondary-button small-button" type="button" aria-label="Hide scratchpad notes" title="Hide scratchpad (Esc or Ctrl/Cmd+Shift+N)">Hide</button>
+      </div>
+      <p id="reader-notes-meta" class="meta">Saved per workstream across all views. Clip passages from Reader or Terminal, then send open items together — or highlight a subset.</p>
+      <textarea id="reader-notes-input" class="reader-notes-input" placeholder="Jot follow-ups, questions, or clip snippets while reading or watching a terminal…" spellcheck="true"></textarea>
+      <div class="reader-notes-footer">
+        <span id="reader-notes-status" class="meta" role="status" aria-live="polite"></span>
+        <div class="button-row">
+          <button id="reader-notes-copy" class="secondary-button small-button" type="button" title="Copy notes to clipboard">Copy</button>
+          <button id="reader-notes-agent" class="small-button" type="button" title="Send unchecked notes (or the highlighted subset) as grouped feedback to an agent">Send notes</button>
+          <button id="reader-notes-clear" class="secondary-button small-button" type="button" title="Clear notes for this workstream">Clear</button>
+        </div>
+      </div>
+    </aside>
+
     <div id="reader-selection-bar" class="reader-selection-bar hidden" role="toolbar" aria-label="Selected passage actions">
+      <button id="reader-selection-note" class="secondary-button small-button" type="button">Save to notes</button>
       <button id="reader-selection-send" class="secondary-button small-button" type="button">Send to agent</button>
       <button id="reader-selection-branch" class="small-button" type="button">Spawn linked agent</button>
       <button id="reader-selection-ask" class="secondary-button small-button" type="button">Ask read-only</button>
@@ -882,6 +1036,7 @@
         <p id="reader-action-warning" class="meta"></p>
         <p id="reader-action-status" class="meta" role="status" aria-live="polite"></p>
         <div class="button-row reader-action-buttons">
+          <button id="reader-action-save-note" class="secondary-button" type="button">Save to notes</button>
           <button id="reader-action-ask-readonly" class="secondary-button" type="button">Ask read-only</button>
           <button id="reader-action-queue" class="secondary-button" type="button">Queue for later</button>
           <button id="reader-action-submit" type="submit">Start linked agent</button>

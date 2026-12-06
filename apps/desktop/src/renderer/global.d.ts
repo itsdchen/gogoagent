@@ -14,6 +14,7 @@ interface TerminalSessionRecord {
   status: 'running' | 'exited'
   userInteracted?: boolean
   needsInput?: boolean
+  bracketedPasteMode?: boolean
   exitCode?: number
   startedAt: string
   lastActivityAt?: string
@@ -134,6 +135,29 @@ declare global {
         getStatus: () => Promise<MobileGatewayStatus>
         start: () => Promise<MobileGatewayStatus>
         stop: () => Promise<MobileGatewayStatus>
+      }
+      workspaceUi: {
+        get: () => Promise<import('@gogoagent/shared').WorkspaceUiState>
+        patch: (patch: import('@gogoagent/shared').WorkspaceUiStatePatch) => Promise<import('@gogoagent/shared').WorkspaceUiState>
+      }
+      hosts: {
+        list: () => Promise<import('@gogoagent/shared').HostSessionInfo>
+        save: (input: {
+          id?: string
+          label?: string
+          target: string
+          port?: number
+          remoteDir?: string
+          ensureSidecar?: boolean
+        }) => Promise<import('@gogoagent/shared').HostSessionInfo>
+        remove: (id: string) => Promise<import('@gogoagent/shared').HostSessionInfo>
+        openWindow: (id: string) => Promise<{ ok: true }>
+        sendWorkstream: (input: {
+          workstreamId: string
+          hostId: string
+          targetRepoRoot: string
+          includeUncommittedPatch?: boolean
+        }) => Promise<import('@gogoagent/shared').WorkstreamHandoffImportResult>
       }
       workstreams: {
         rename: (id: string, name: string) => Promise<{ project: import('@gogoagent/shared').Project }>

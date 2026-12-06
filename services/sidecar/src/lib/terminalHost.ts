@@ -19,6 +19,7 @@ export interface TerminalSessionRecord {
   status: TerminalStatus
   userInteracted?: boolean
   needsInput?: boolean
+  bracketedPasteMode?: boolean
   exitCode?: number
   startedAt: string
   lastActivityAt?: string
@@ -418,6 +419,11 @@ export function createTerminal(input: CreateTerminalInput) {
   ptyProcess.onData((data) => {
     if (session.closed) return
     appendTerminalLog(session, data)
+    const lastEnablePaste = data.lastIndexOf('\x1b[?2004h')
+    const lastDisablePaste = data.lastIndexOf('\x1b[?2004l')
+    if (lastEnablePaste !== -1 || lastDisablePaste !== -1) {
+      record.bracketedPasteMode = lastEnablePaste > lastDisablePaste
+    }
     const lastActivityAt = markTerminalActivity(session)
     session.recentVisibleOutput = appendNeedsInputContext(session.recentVisibleOutput, data)
     const needsInput = inferNeedsInput(record, data, session.recentVisibleOutput)

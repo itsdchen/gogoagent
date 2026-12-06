@@ -4,7 +4,7 @@ import { get as httpGet } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import QRCode from 'qrcode'
-import type { AttentionItem, AutoDocumentSettings, DebugState, HealthResponse, LinkedInvestigation, MessageSearchResponse, RepositoryState, SessionDetail, SidecarSnapshot, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamReadableFile, WorkstreamState, WorkstreamTextFile } from '@gogoagent/shared'
+import type { AttentionItem, AutoDocumentSettings, DebugState, HealthResponse, HostSessionInfo, LinkedInvestigation, MessageSearchResponse, RemoteHostProfile, RepositoryState, SessionDetail, SidecarSnapshot, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamHandoffImportResult, WorkstreamReadableFile, WorkstreamState, WorkstreamTextFile, WorkspaceUiState, WorkspaceUiStatePatch } from '@gogoagent/shared'
 
 type TerminalKind = 'shell' | 'claude' | 'codex' | 'agy'
 
@@ -20,6 +20,7 @@ interface TerminalSessionRecord {
   status: 'running' | 'exited'
   userInteracted?: boolean
   needsInput?: boolean
+  bracketedPasteMode?: boolean
   exitCode?: number
   startedAt: string
   lastActivityAt?: string
@@ -62,6 +63,11 @@ interface MobileGatewayControl {
 const port = Number(process.env.GOGOAGENT_PORT ?? 43111)
 const baseUrl = `http://127.0.0.1:${port}`
 const SELECT_DIRECTORY_CHANNEL = 'gogoagent:select-directory'
+const HOSTS_LIST_CHANNEL = 'gogoagent:hosts:list'
+const HOSTS_SAVE_CHANNEL = 'gogoagent:hosts:save'
+const HOSTS_REMOVE_CHANNEL = 'gogoagent:hosts:remove'
+const HOSTS_OPEN_CHANNEL = 'gogoagent:hosts:open'
+const HOSTS_SEND_WORKSTREAM_CHANNEL = 'gogoagent:hosts:send-workstream'
 const authTokenPath = process.env.GOGOAGENT_AUTH_TOKEN_FILE
   ?? path.join(os.homedir(), '.gogoagent', `sidecar-${port}.token`)
 function readAuthToken() {
@@ -375,6 +381,20 @@ contextBridge.exposeInMainWorld('gogoagent', {
     getStatus: () => mobileStatus('/mobile/status', 'GET'),
     start: () => mobileStatus('/mobile/start', 'POST'),
     stop: () => mobileStatus('/mobile/stop', 'POST'),
+  },
+  workspaceUi: {
+    get: () => requestJson<WorkspaceUiState>('/workspace-ui-state'),
+    patch: (patch: WorkspaceUiStatePatch) =>
+      requestJson<WorkspaceUiState>('/workspace-ui-state', { method: 'PATCH', body: patch }),
+  },
+  hosts: {
+    list: () => ipcRenderer.invoke(HOSTS_LIST_CHANNEL) as Promise<HostSessionInfo>,
+    save: (input: { id?: string; label?: string; target: string; port?: number; remoteDir?: string; ensureSidecar?: boolean }) =>
+      ipcRenderer.invoke(HOSTS_SAVE_CHANNEL, input) as Promise<HostSessionInfo>,
+    remove: (id: string) => ipcRenderer.invoke(HOSTS_REMOVE_CHANNEL, id) as Promise<HostSessionInfo>,
+    openWindow: (id: string) => ipcRenderer.invoke(HOSTS_OPEN_CHANNEL, id) as Promise<{ ok: true }>,
+    sendWorkstream: (input: { workstreamId: string; hostId: string; targetRepoRoot: string; includeUncommittedPatch?: boolean }) =>
+      ipcRenderer.invoke(HOSTS_SEND_WORKSTREAM_CHANNEL, input) as Promise<WorkstreamHandoffImportResult>,
   },
   workstreams: {
     rename: (id: string, name: string) =>

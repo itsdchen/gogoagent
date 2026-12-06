@@ -1,8 +1,17 @@
 import { BrowserWindow, Menu, app, dialog, ipcMain, type Event as ElectronEvent, type Input } from 'electron'
+import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import {
+  getCurrentHostSessionInfo,
+  listRemoteHostProfiles,
+  markRemoteHostOpened,
+  removeRemoteHostProfile,
+  saveRemoteHostProfile,
+} from './remoteHosts.js'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -12,6 +21,12 @@ const MAX_ZOOM_LEVEL = 4
 const ZOOM_LEVEL_STEP = 0.5
 let appZoomLevel = 0
 const SELECT_DIRECTORY_CHANNEL = 'gogoagent:select-directory'
+const HOSTS_LIST_CHANNEL = 'gogoagent:hosts:list'
+const HOSTS_SAVE_CHANNEL = 'gogoagent:hosts:save'
+const HOSTS_REMOVE_CHANNEL = 'gogoagent:hosts:remove'
+const HOSTS_OPEN_CHANNEL = 'gogoagent:hosts:open'
+const HOSTS_SEND_WORKSTREAM_CHANNEL = 'gogoagent:hosts:send-workstream'
+const repoRoot = path.resolve(__dirname, '../../../..')
 const screenshotDirectory = process.env.GOGOAGENT_CAPTURE_SCREENSHOTS_DIR?.trim()
 
 if (screenshotDirectory) {
@@ -32,6 +47,190 @@ ipcMain.handle(SELECT_DIRECTORY_CHANNEL, async (event, defaultPath?: unknown) =>
     ? await dialog.showOpenDialog(window, options)
     : await dialog.showOpenDialog(options)
   return result.canceled ? null : result.filePaths[0] ?? null
+})
+
+ipcMain.handle(HOSTS_LIST_CHANNEL, async () => getCurrentHostSessionInfo(repoRoot))
+
+ipcMain.handle(HOSTS_SAVE_CHANNEL, async (_event, input: unknown) => {
+  if (!input || typeof input !== 'object') throw new Error('Host details are required.')
+  const raw = input as Record<string, unknown>
+  await saveRemoteHostProfile({
+    id: typeof raw.id === 'string' ? raw.id : undefined,
+    label: typeof raw.label === 'string' ? raw.label : undefined,
+    target: typeof raw.target === 'string' ? raw.target : '',
+    port: typeof raw.port === 'number' ? raw.port : (typeof raw.port === 'string' && raw.port.trim() ? Number(raw.port) : undefined),
+    remoteDir: typeof raw.remoteDir === 'string' ? raw.remoteDir : undefined,
+    ensureSidecar: typeof raw.ensureSidecar === 'boolean' ? raw.ensureSidecar : undefined,
+  })
+  return getCurrentHostSessionInfo(repoRoot)
+})
+
+ipcMain.handle(HOSTS_REMOVE_CHANNEL, async (_event, id: unknown) => {
+  if (typeof id !== 'string' || !id.trim()) throw new Error('Host id is required.')
+  await removeRemoteHostProfile(id.trim())
+  return getCurrentHostSessionInfo(repoRoot)
+})
+
+function sanitizedChildEnv(overrides: Record<string, string | undefined> = {}): NodeJS.ProcessEnv {
+  const next: NodeJS.ProcessEnv = { ...process.env }
+  for (const key of Object.keys(next)) {
+    if (
+      key.startsWith('GOGOAGENT_REMOTE_')
+      || key.startsWith('GOGOAGENT_CAPTURE_')
+      || key === 'GOGOAGENT_AUTH_TOKEN_FILE'
+      || key === 'ELECTRON_RUN_AS_NODE'
+    ) {
+      delete next[key]
+    }
+  }
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) delete next[key]
+    else next[key] = value
+  }
+  return next
+}
+
+function spawnDetachedSafe(command: string, args: string[], options: { cwd: string; env: NodeJS.ProcessEnv }) {
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn(command, args, {
+      cwd: options.cwd,
+      env: options.env,
+      detached: true,
+      stdio: 'ignore',
+    })
+    let settled = false
+    child.once('error', (error) => {
+      if (settled) return
+      settled = true
+      reject(error)
+    })
+    child.once('spawn', () => {
+      if (settled) return
+      settled = true
+      child.unref()
+      resolve()
+    })
+  })
+}
+
+ipcMain.handle(HOSTS_OPEN_CHANNEL, async (_event, id: unknown) => {
+  if (typeof id !== 'string' || !id.trim()) throw new Error('Host id is required.')
+  const desktopRoot = path.join(repoRoot, 'apps', 'desktop')
+  if (id === 'local') {
+    if (!existsSync(desktopRoot)) {
+      throw new Error('Desktop app directory was not found in this checkout.')
+    }
+    const localPort = process.env.GOGOAGENT_LOCAL_PORT?.trim() || '43111'
+    await spawnDetachedSafe(process.execPath, ['.'], {
+      cwd: desktopRoot,
+      env: sanitizedChildEnv({ GOGOAGENT_PORT: localPort }),
+    })
+    return { ok: true as const }
+  }
+  const profiles = await listRemoteHostProfiles()
+  const profile = profiles.find((entry) => entry.id === id)
+  if (!profile) throw new Error('Saved host not found.')
+  const remoteScript = path.join(repoRoot, 'scripts', 'remote-frontend.mjs')
+  if (!existsSync(remoteScript)) {
+    throw new Error('Remote attach helper script was not found in this checkout.')
+  }
+  const args = [remoteScript, profile.target, '--port', String(profile.port), '--skip-build']
+  if (profile.ensureSidecar !== false) args.push('--ensure-sidecar')
+  if (profile.remoteDir) args.push('--remote-dir', profile.remoteDir)
+  const localPort = process.env.GOGOAGENT_REMOTE_ATTACH === '1'
+    ? (process.env.GOGOAGENT_LOCAL_PORT?.trim() || '43111')
+    : (process.env.GOGOAGENT_PORT?.trim() || '43111')
+  await spawnDetachedSafe(process.execPath, args, {
+    cwd: repoRoot,
+    env: sanitizedChildEnv({
+      ELECTRON_RUN_AS_NODE: '1',
+      GOGOAGENT_LOCAL_PORT: localPort,
+    }),
+  })
+  await markRemoteHostOpened(profile.id)
+  return { ok: true as const }
+})
+
+ipcMain.handle(HOSTS_SEND_WORKSTREAM_CHANNEL, async (_event, input: unknown) => {
+  if (!input || typeof input !== 'object') throw new Error('Handoff details are required.')
+  const raw = input as Record<string, unknown>
+  const workstreamId = typeof raw.workstreamId === 'string' ? raw.workstreamId.trim() : ''
+  const hostId = typeof raw.hostId === 'string' ? raw.hostId.trim() : ''
+  const targetRepoRoot = typeof raw.targetRepoRoot === 'string' ? raw.targetRepoRoot.trim() : ''
+  const includeUncommittedPatch = raw.includeUncommittedPatch === true
+  if (!workstreamId || /[\0\r\n]/.test(workstreamId)) throw new Error('Workstream ID is required.')
+  if (!hostId) throw new Error('Select a saved remote host first.')
+  if (!targetRepoRoot || /[\0\r\n]/.test(targetRepoRoot)) throw new Error('Enter a target repository directory on the remote host.')
+
+  const profiles = await listRemoteHostProfiles()
+  const profile = profiles.find((entry) => entry.id === hostId)
+  if (!profile) throw new Error('Saved host not found.')
+
+  const handoffScript = path.join(repoRoot, 'scripts', 'remote-handoff.mjs')
+  if (!existsSync(handoffScript)) {
+    throw new Error('Remote handoff helper script was not found in this checkout.')
+  }
+
+  const currentSidecarPort = process.env.GOGOAGENT_PORT?.trim() || '43111'
+  const args = [
+    handoffScript,
+    '--workstream', workstreamId,
+    '--host', profile.target,
+    '--port', String(profile.port),
+    '--local-port', currentSidecarPort,
+    '--target-dir', targetRepoRoot,
+    '--json',
+  ]
+  args.push(profile.ensureSidecar !== false ? '--ensure-sidecar' : '--no-ensure-sidecar')
+  if (profile.remoteDir) args.push('--remote-dir', profile.remoteDir)
+  if (includeUncommittedPatch) args.push('--include-patch')
+
+  const childEnv = sanitizedChildEnv({
+    ELECTRON_RUN_AS_NODE: '1',
+    GOGOAGENT_PORT: currentSidecarPort,
+    GOGOAGENT_AUTH_TOKEN_FILE: process.env.GOGOAGENT_AUTH_TOKEN_FILE,
+  })
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, args, {
+      cwd: repoRoot,
+      env: childEnv,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      child.kill('SIGTERM')
+      reject(new Error('Sending workstream timed out after 60s.'))
+    }, 60_000)
+
+    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8') })
+    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8') })
+    child.once('error', (error) => {
+      clearTimeout(timer)
+      if (settled) return
+      settled = true
+      reject(error)
+    })
+    child.once('exit', (code) => {
+      clearTimeout(timer)
+      if (settled) return
+      settled = true
+      if (code === 0) {
+        try {
+          resolve(JSON.parse(stdout.trim()))
+        } catch {
+          reject(new Error(`Invalid handoff response: ${stdout.trim()}`))
+        }
+      } else {
+        const cleanedErr = stderr.trim().replace(/^\[gogoagent\/handoff\]\s*/i, '')
+        reject(new Error(cleanedErr || stdout.trim() || `Handoff failed with exit code ${code}`))
+      }
+    })
+  })
 })
 
 
@@ -177,6 +376,12 @@ function createWindow() {
         event.preventDefault()
       }
     } catch {
+      event.preventDefault()
+    }
+  })
+  window.webContents.on('will-frame-navigate', (event) => {
+    if (event.isMainFrame) return
+    if (event.url !== 'about:srcdoc' && event.url !== 'about:blank') {
       event.preventDefault()
     }
   })

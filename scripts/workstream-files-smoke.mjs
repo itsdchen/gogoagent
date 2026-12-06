@@ -32,6 +32,16 @@ try {
   const input = { workstreamRoot, agyBrainRoot }
   assert.equal((await readWorkstreamTextFile({ ...input, selectedPath: 'notes.md' })).kind, 'markdown')
   assert.equal((await readWorkstreamTextFile({ ...input, selectedPath: agyDoc })).content, 'Agent plan')
+  assert.equal((await readWorkstreamTextFile({ ...input, selectedPath: '**plan.txt#overview**' })).content, 'Agent plan')
+  await mkdir(path.join(workstreamRoot, 'docs', 'deep'), { recursive: true })
+  await writeFile(path.join(workstreamRoot, 'docs', 'deep', 'nested-guide.md'), '# Nested Guide\n')
+  await writeFile(path.join(workstreamRoot, '[id].md'), '# Dynamic Route\n')
+  const outsideCwd = path.join(base, 'outside-cwd')
+  await mkdir(outsideCwd)
+  await writeFile(path.join(outsideCwd, 'notes.md'), '# Outside Shadow\n')
+  assert.match((await readWorkstreamTextFile({ ...input, selectedPath: 'nested-guide.md:12' })).content, /Nested Guide/)
+  assert.match((await readWorkstreamTextFile({ ...input, selectedPath: '[id].md' })).content, /Dynamic Route/)
+  assert.match((await readWorkstreamTextFile({ ...input, terminalCwd: outsideCwd, selectedPath: 'notes.md' })).content, /Read this\./)
   await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: privateFile }), /outside/)
   await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: '../private.txt' }), /outside/)
   await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: 'escape.txt' }), /outside/)
@@ -69,12 +79,16 @@ try {
   // Readable-file indexing: AGY docs, git untracked/modified files, transcript files, and terminal mentions.
   execFileSync('git', ['init', '-q'], { cwd: workstreamRoot })
   await writeFile(path.join(workstreamRoot, 'agent-notes.md'), '# Agent Notes\n')
+  await writeFile(path.join(workstreamRoot, 'report.html'), '<!doctype html><html><body><h1>Report</h1></body></html>\n')
   await writeFile(path.join(workstreamRoot, 'code.ts'), 'export const x = 1\n')
   await writeFile(path.join(agyBrainRoot, 'walkthrough.md'), '# Walkthrough\n')
   await writeFile(path.join(agyBrainRoot, 'walkthrough.md.metadata.json'), '{}')
   await writeFile(path.join(agyBrainRoot, 'walkthrough.md.resolved'), '# old\n')
-  const mentioned = extractTerminalMarkdownPaths('\x1b[32mWrote docs: agent-notes.md and file:///tmp/nope.md\x1b[0m')
+  const htmlFile = await readWorkstreamTextFile({ ...input, selectedPath: 'report.html' })
+  assert.equal(htmlFile.kind, 'html')
+  const mentioned = extractTerminalMarkdownPaths('\x1b[32mWrote docs: agent-notes.md, report.html, and file:///tmp/nope.md\x1b[0m')
   assert.ok(mentioned.includes('agent-notes.md'))
+  assert.ok(mentioned.includes('report.html'))
 
   const listed = await listWorkstreamReadableFiles({
     workstreamRoot,
@@ -88,11 +102,14 @@ try {
   const names = listed.map((file) => file.name)
   assert.ok(names.includes('walkthrough.md'), 'expected AGY markdown doc')
   assert.ok(names.includes('agent-notes.md'), 'expected git untracked markdown doc')
+  assert.ok(names.includes('report.html'), 'expected HTML report doc')
+  assert.equal(listed.find((file) => file.name === 'report.html')?.kind, 'html')
   assert.ok(names.includes('code.ts'), 'expected transcript-touched text file')
   assert.ok(!names.includes('private.txt'), 'must exclude files outside allowed roots')
   assert.ok(!names.includes('walkthrough.md.metadata.json'), 'must skip AGY metadata sidecar files')
   assert.ok(!names.includes('walkthrough.md.resolved'), 'must skip AGY resolved backups')
   assert.ok(names.indexOf('walkthrough.md') < names.indexOf('code.ts'), 'markdown docs should sort ahead of plain code files')
+  assert.ok(names.indexOf('report.html') < names.indexOf('code.ts'), 'HTML docs should sort ahead of plain code files')
 
   process.stdout.write('Workstream file reader smoke passed.\n')
 } finally {

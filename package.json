@@ -13,6 +13,7 @@
     "screenshots:demo": "node scripts/capture-demo-screenshots.mjs",
     "test:clean-start": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && node scripts/clean-start-smoke.mjs",
     "test:remote-attach": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && node scripts/remote-attach-smoke.mjs",
+    "test:remote-handoff": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && node scripts/remote-handoff-smoke.mjs",
     "test:codex-sessions": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && node scripts/codex-sessions-smoke.mjs",
     "test:claude-session-link": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && node scripts/claude-session-link-smoke.mjs",
     "test:workstream-document": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && node scripts/workstream-document-smoke.mjs",

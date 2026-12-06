@@ -10,11 +10,11 @@ Every agent that edits this repository must update this section when it starts
 work, and leave it accurate when it hands off. Keep it short and never include
 tokens, private transcript contents, personal paths, or customer data.
 
-- Agent: Codex (current session)
-- Task: Review usability, audit pending changes, and commit them for push.
-- Started: 2026-12-04
-- Status / next step: Complete; audited changes committed and pushed.
-- Last verification: Privacy scan, typecheck, desktop and sidecar builds, document smoke, diff check, and push passed.
+- Agent: Antigravity (current session)
+- Task: Added workstream handoff to remote (`Send to remote` UI dialog, `./remote_copy.sh`, `/workstreams/:id/export-handoff`, `/workstreams/import-handoff`, readable handoff folder + resume prompt integration).
+- Started: 2026-12-06
+- Status / next step: Complete; restart sidecar and desktop (`./start.sh`) on both local and remote hosts so both have the handoff export/import routes and UI.
+- Last verification: Typecheck, shared/sidecar/desktop builds, `test:remote-handoff`, `test:remote-attach`, `test:workstream-files`, `test:workstream-document`, and `git diff --check` passed.
 
 ## Product
 

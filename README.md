@@ -24,26 +24,31 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
   saved notes from recent transcript evidence and flags newer activity.
 - Keep a working document for each workstream with an overview, current status,
   findings, decisions, open questions, next steps, and source sessions. Edit it
-  directly or draft an update from recorded activity with the local Codex CLI;
-  drafts are reviewed before saving.
+  directly, draft an update on demand, or let gogoagent automatically update
+  working documents after sustained active work and output (auto-saves untouched
+  docs and stages a review banner if you have edited the article manually).
 - Open **Overview** with a readable reference article first, followed by a
   catch-up summary. The article has a table of contents and source links. An
   empty article stays compact until you draft or edit it. Agent handoff notes
   are collapsed below the article and show only fields you saved. Use the
   separate chat to ask about the workstream or review a proposed edit beside
   the current text. Reader, Activity, and Terminal have their own tabs.
-- Select a file path in a workstream terminal, then right-click and choose
-  **Open selected file in reader**. This opens the workstream's Reader tab.
-  Markdown is shown as an article; other UTF-8 text files are shown plainly.
-  The reader is read-only. Keep useful files in **Files to read**, available in
-  Reader and beside the Working document heading in Overview.
-  **Open file by path** works when a path is hard to select; **Open another file**
-  reveals the path field while reading. Use the arrow keys,
-  Page Up/Down, Home, or End while reading. The Reader remembers the last file
-  opened in each workstream while the app is running. Use **Refresh** when an
-  agent changes the open file. The saved list stays on this desktop.
-  The reader can read files in the workstream directory and AGY document files
-  for AGY workstreams.
+- Read workspace files and agent docs in the read-only **Reader** tab (open via
+  `Ctrl/Cmd+Shift+L`, recent docs list, **Open file by path**, or right-clicking
+  a selected path in a terminal). Markdown renders with clickable links,
+  code-block Copy buttons, and highlight/section actions to clip to Notes, send
+  to a running agent, or spawn a linked workstream. HTML files open in an
+  isolated preview sandbox (`Preview HTML` / `View source`, with scripts off by
+  default and an explicit opt-in toggle). Keep useful files in **Files to read**
+  (synced through the sidecar). The reader can read files in the workstream
+  directory, AGY document files for AGY workstreams, and copied handoff files.
+- Jot notes and clip passages from Reader or Terminal in the persistent
+  workstream **Scratchpad** drawer (`Ctrl/Cmd+Shift+N`), then send unchecked
+  items (`- [ ]` → `- [x]`) together as grouped feedback to an agent. Scratchpad
+  notes sync through the sidecar across attached machines.
+- Work from a persistent remote desktop (e.g. a home workstation) over SSH with
+  `./remote_start.sh` or the footer **Host** switcher, and migrate existing
+  workstreams to it with **Send to remote** or `./remote_copy.sh`.
 - Press Ctrl/Cmd+Shift+P to search workstreams. Press Ctrl/Cmd+Shift+L to
   switch between Overview, Reader, Activity, Terminal, and terminals in the
   current workstream. Both shortcuts work while a terminal has focus. In either picker,
@@ -52,7 +57,7 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
   are prioritized among unpinned workstreams. In the workstream picker, Alt+P
   pins or unpins the selected workstream, and Alt+↑/↓ changes pinned order.
   Pinned sidebar cards also have arrow buttons. Press F1 for shortcut help.
-  The order and each workstream's last open tab are saved on this desktop.
+  Pinned workstreams and order sync through the sidecar; each workstream's last open tab stays on this desktop.
 - Catch up from a short **Since your last visit** list of current attention,
   saved updates, and recent source-linked activity. Subtle color markers identify
   each kind of item; Activity holds the longer history.
@@ -143,40 +148,84 @@ can be turned off in Settings.
 
 ## Remote sidecar, local desktop
 
-You can keep repositories, agent CLIs, transcripts, and live terminals on a
-remote Linux or macOS machine while running the full Electron window here. Use
-the same gogoagent source version on both machines. On the remote machine, run
-the sidecar under the SSH user that owns the workstreams:
+Use a persistent Linux or macOS machine (such as a home desktop) as your
+gogoagent host while running the full Electron window from your laptop. Keep
+the same gogoagent source version on both machines and allow SSH port
+forwarding on the host.
+
+### 1. Run on your host desktop
+
+Start `./start.sh` once on your desktop. Closing the Electron window leaves the
+sidecar and live terminals running in the background. (For a headless server
+without Electron, you can also run `corepack pnpm --filter @gogoagent/sidecar start`
+in `tmux` — or let `./remote_start.sh` start it automatically via SSH.)
+
+Click **Host** in the bottom-left footer at any time to view the exact
+copyable connect command for the current machine.
+
+### 2. Connect from another machine
 
 ```bash
-corepack pnpm install --filter @gogoagent/sidecar...
-corepack pnpm install --filter @gogoagent/mobile...
-corepack pnpm --filter @gogoagent/shared build
-corepack pnpm --filter @gogoagent/mobile build
-corepack pnpm --filter @gogoagent/sidecar dev
+# First time (auto-starts remote sidecar if stopped, prompts & saves host if run with no args):
+./remote_start.sh user@your-desktop
+
+# After saving a host once (connects with zero flags, or shows a picker if multiple hosts are saved):
+./remote_start.sh
+
+# Or connect by saved label / inspect saved hosts:
+./remote_start.sh desktop
+./remote_start.sh --list
 ```
 
-Keep that process running, for example in `tmux`. Then, on your local desktop:
+`./remote_start.sh` wraps `./start.sh --remote <host> --ensure-sidecar` and
+reads saved hosts from `~/.gogoagent/hosts.json` (which you can also manage and
+launch from the footer **Host** dialog). The SSH tunnel **auto-reconnects**
+after sleep or Wi-Fi drops and refreshes rotated sidecar tokens live. Closing
+the remote window ends only the local tunnel; the host sidecar and live
+terminals stay running. SSH aliases in `~/.ssh/config` and Tailscale hostnames
+or IPs work seamlessly.
+
+Pinned workstreams, scratchpad notes, Files to read, status notes, working
+documents, and live terminals all live on the sidecar host and sync
+automatically across every attached window. Directory suggestions and
+validation use the remote filesystem; the local folder picker is disabled.
+
+### 3. Copy an existing workstream to your remote desktop
+
+To move a local workstream onto your persistent desktop without fragile
+`--resume` database hacks, click **Send to remote** in the workstream header
+(or run `./remote_copy.sh`):
 
 ```bash
-./start.sh --remote user@remote-host
+# Interactive picker (chooses workstream, saved host, remote repo dir, and optional diff patch):
+./remote_copy.sh
+
+# Non-interactive example:
+./remote_copy.sh --workstream <id> --host desktop --target-dir ~/code/my-repo --include-patch
 ```
 
-The launcher builds the local UI, reads the sidecar's per-run token through
-SSH, and creates a loopback-only SSH tunnel. It closes the tunnel when the
-desktop window exits; the remote sidecar and its terminals keep running. SSH
-host aliases in `~/.ssh/config` work. For a remote sidecar on another port, set
-`GOGOAGENT_REMOTE_PORT` when launching the local frontend.
+This exports a portable handoff bundle and imports it into
+`~/.gogoagent/handoffs/<id>/` on the remote host:
 
-Type a working directory from the remote machine in the launcher. Directory
-suggestions and validation use the remote filesystem; the local folder picker
-is disabled. If the remote sidecar restarts, close and rerun the local attach
-command to read its new token. SSH port forwarding must be allowed by the
-remote SSH server.
+- `HANDOFF.md` — index of the workstream's goal, state, Overview working
+  document, scratchpad notes, git metadata, and links to all copied files.
+- `docs/` — linked AGY `.md` / `.html` docs and any external `Files to read`
+  notes.
+- `transcripts/` — readable Markdown copies of recent session transcripts and
+  terminal logs (ANSI stripped).
+- `uncommitted.patch` — optional uncommitted local `git diff` (never
+  auto-applied silently; review and apply with `git apply`).
 
-Phone access started from this desktop runs on the remote sidecar host. The
-phone must be able to reach that host over trusted Wi-Fi or a private VPN;
-the desktop's SSH tunnel is only for the desktop window.
+The copied workstream appears immediately in the remote sidebar with its
+Overview doc, scratchpad, investigations, and Reader files ready. Starting a
+fresh **AGY**, **Claude**, or **Codex** terminal on it pre-fills the resume
+prompt with the `HANDOFF.md`, `docs/`, and `transcripts/` paths so the agent
+can inspect the previous context directly and continue.
+
+Phone access started from a remote-attached window runs on the remote sidecar
+host. The phone must be able to reach that host over trusted Wi-Fi or a private
+VPN (such as Tailscale); the desktop's SSH tunnel is only for the desktop
+window.
 
 ## Phone UI (preview)
 
@@ -277,12 +326,16 @@ It reads Antigravity CLI conversation metadata from
 `~/.gemini/antigravity-cli/cache/conversation_metadata.json` and its CLI resume
 map. Set `GOGOAGENT_AGY_CACHE_DIR` to use a different cache directory.
 When you explicitly open a file in the desktop reader, the sidecar reads that
-text file from the workstream directory or, for an AGY workstream, its CLI
-document directory. It rejects files outside those areas and files larger than
-2 MB. The reader does not edit the file.
+text, Markdown, or HTML file from the workstream directory, an AGY workstream's
+CLI document directory, or its copied handoff folder. It rejects files outside
+those areas and files larger than 2 MB. The reader does not edit the file.
 
 It stores its own data under:
 
+- `~/.gogoagent/hosts.json` — saved remote host profiles for `./remote_start.sh`
+  and the footer **Host** switcher
+- `~/.gogoagent/handoffs/` — copied workstream handoff bundles (`HANDOFF.md`,
+  `docs/`, `transcripts/`, and optional `uncommitted.patch`)
 - `~/.gogoagent/terminal-logs/` — terminal metadata and output
 - `~/.gogoagent/cache/` — regenerable transcript indexes
 - `~/.gogoagent/state/` — names, archives, and refined lessons
@@ -290,6 +343,10 @@ It stores its own data under:
   goals, status, blockers, next actions, and verification notes
 - `~/.gogoagent/state/workstream-documents.json` — reviewed working documents
   and their source session links
+- `~/.gogoagent/state/workspace-ui-state.json` — sidecar-synced pins,
+  scratchpad notes, Files to read, and status notes
+- `~/.gogoagent/state/workstream-handoffs.json` — metadata for workstreams
+  imported via **Send to remote** or `./remote_copy.sh`
 - `~/.gogoagent/state/linked-investigations.json` — queued follow-ups and
   parent-child workstream links
 - `~/.cache/gogoagent/` — older data retained for migration

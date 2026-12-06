@@ -4,11 +4,13 @@ import type {
   ArtifactRecord,
   DebugState,
   ExtractionCandidate,
+  HostSessionInfo,
   LinkedInvestigation,
   Project,
   ProjectDetail,
   RefineJobStatus,
   RefinedLesson,
+  RemoteHostProfile,
   RepositoryState,
   SessionDetail,
   SessionMessageRecord,
@@ -19,6 +21,8 @@ import type {
   WorkLocationRecord,
   WorkstreamReadableFile,
   WorkstreamTextFile,
+  WorkspaceUiState,
+  WorkspaceUiStatePatch,
 } from '@gogoagent/shared'
 import { renderMarkdownReader } from './markdownReader.js'
 
@@ -57,6 +61,7 @@ type IconName =
   | 'plus'
   | 'refresh-cw'
   | 'scroll-text'
+  | 'send'
   | 'settings'
   | 'smartphone'
   | 'square'
@@ -86,6 +91,7 @@ const ICON_PATHS: Record<IconName, string> = {
   plus: '<path d="M5 12h14"></path><path d="M12 5v14"></path>',
   'refresh-cw': '<path d="M3 12a9 9 0 0 1 15.7-6L21 8"></path><path d="M21 3v5h-5"></path><path d="M21 12a9 9 0 0 1-15.7 6L3 16"></path><path d="M8 16H3v5"></path>',
   'scroll-text': '<path d="M15 12h-5"></path><path d="M15 8h-5"></path><path d="M19 17V5a2 2 0 0 0-2-2H4"></path><path d="M8 21h12a2 2 0 0 0 2-2v-1a1 1 0 0 0-1-1H11a1 1 0 0 0-1 1v1a2 2 0 1 1-4 0V5a2 2 0 1 0-4 0v1a1 1 0 0 0 1 1h3"></path>',
+  send: '<path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"></path><path d="m21.854 2.147-10.94 10.939"></path>',
   settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.38a2 2 0 0 0-.73-2.73l-.15-.09a2 2 0 0 1-1-1.74v-.51a2 2 0 0 1 1-1.72l.15-.1a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle>',
   smartphone: '<rect width="14" height="20" x="5" y="2" rx="2" ry="2"></rect><path d="M12 18h.01"></path>',
   square: '<rect width="14" height="14" x="5" y="5" rx="2"></rect>',
@@ -201,6 +207,7 @@ const terminalEmpty = document.querySelector('#terminal-empty') as HTMLDivElemen
 const terminalHost = document.querySelector('#terminal-host') as HTMLDivElement
 const terminalContextMenu = document.querySelector('#terminal-context-menu') as HTMLDivElement
 const terminalContextOpen = document.querySelector('#terminal-context-open') as HTMLButtonElement
+const terminalContextNote = document.querySelector('#terminal-context-note') as HTMLButtonElement
 const terminalContextCopy = document.querySelector('#terminal-context-copy') as HTMLButtonElement
 const fileReaderTitle = document.querySelector('#file-reader-title') as HTMLHeadingElement
 const fileReaderView = document.querySelector('#file-reader-view') as HTMLElement
@@ -210,8 +217,18 @@ const fileReaderPath = document.querySelector('#file-reader-path') as HTMLInputE
 const fileReaderStatus = document.querySelector('#file-reader-status') as HTMLParagraphElement
 const fileReaderMeta = document.querySelector('#file-reader-meta') as HTMLSpanElement
 const fileReaderContent = document.querySelector('#file-reader-content') as HTMLDivElement
+const fileReaderHtmlMode = document.querySelector('#file-reader-html-mode') as HTMLButtonElement
+const fileReaderHtmlScripts = document.querySelector('#file-reader-html-scripts') as HTMLButtonElement
 const fileReaderRefresh = document.querySelector('#file-reader-refresh') as HTMLButtonElement
 const fileReaderKeep = document.querySelector('#file-reader-keep') as HTMLButtonElement
+const readerNotesToggle = document.querySelector('#reader-notes-toggle') as HTMLButtonElement
+const readerNotesPanel = document.querySelector('#reader-notes-panel') as HTMLElement
+const readerNotesClose = document.querySelector('#reader-notes-close') as HTMLButtonElement
+const readerNotesInput = document.querySelector('#reader-notes-input') as HTMLTextAreaElement
+const readerNotesStatus = document.querySelector('#reader-notes-status') as HTMLSpanElement
+const readerNotesCopy = document.querySelector('#reader-notes-copy') as HTMLButtonElement
+const readerNotesAgent = document.querySelector('#reader-notes-agent') as HTMLButtonElement
+const readerNotesClear = document.querySelector('#reader-notes-clear') as HTMLButtonElement
 const readerRecentFiles = document.querySelector('#reader-recent-files') as HTMLDetailsElement
 const readerRecentCount = document.querySelector('#reader-recent-count') as HTMLSpanElement
 const readerRecentList = document.querySelector('#reader-recent-list') as HTMLDivElement
@@ -220,6 +237,7 @@ const readerSavedFiles = document.querySelector('#reader-saved-files') as HTMLDe
 const readerSavedCount = document.querySelector('#reader-saved-count') as HTMLSpanElement
 const readerSavedList = document.querySelector('#reader-saved-list') as HTMLDivElement
 const readerSelectionBar = document.querySelector('#reader-selection-bar') as HTMLDivElement
+const readerSelectionNote = document.querySelector('#reader-selection-note') as HTMLButtonElement
 const readerSelectionSend = document.querySelector('#reader-selection-send') as HTMLButtonElement
 const readerSelectionBranch = document.querySelector('#reader-selection-branch') as HTMLButtonElement
 const readerSelectionAsk = document.querySelector('#reader-selection-ask') as HTMLButtonElement
@@ -240,6 +258,7 @@ const readerActionAgent = document.querySelector('#reader-action-agent') as HTML
 const readerActionPrompt = document.querySelector('#reader-action-prompt') as HTMLTextAreaElement
 const readerActionWarning = document.querySelector('#reader-action-warning') as HTMLParagraphElement
 const readerActionStatus = document.querySelector('#reader-action-status') as HTMLParagraphElement
+const readerActionSaveNote = document.querySelector('#reader-action-save-note') as HTMLButtonElement
 const readerActionAskReadonly = document.querySelector('#reader-action-ask-readonly') as HTMLButtonElement
 const readerActionQueue = document.querySelector('#reader-action-queue') as HTMLButtonElement
 const readerActionSubmit = document.querySelector('#reader-action-submit') as HTMLButtonElement
@@ -277,6 +296,7 @@ const refineButton = document.querySelector('#refine-button') as HTMLButtonEleme
 const renameWorkstreamButton = document.querySelector('#rename-workstream-button') as HTMLButtonElement
 const transcriptButton = document.querySelector('#transcript-button') as HTMLButtonElement
 const headerCopyContextButton = document.querySelector('#header-copy-context-button') as HTMLButtonElement
+const headerSendRemoteButton = document.querySelector('#header-send-remote-button') as HTMLButtonElement
 const archiveWorkstreamButton = document.querySelector('#archive-workstream-button') as HTMLButtonElement
 const refineStatus = document.querySelector('#refine-status') as HTMLElement
 const suggestTitleButton = document.querySelector('#suggest-title-button') as HTMLButtonElement
@@ -319,6 +339,35 @@ const automaticWorkingDocumentInput = document.querySelector('#automatic-working
 
 const debugToggle = document.querySelector('#debug-toggle') as HTMLButtonElement
 const debugDialog = document.querySelector('#debug-dialog') as HTMLDialogElement
+const hostsToggle = document.querySelector('#hosts-toggle') as HTMLButtonElement
+const hostsToggleLabel = document.querySelector('#hosts-toggle-label') as HTMLSpanElement
+const hostsDialog = document.querySelector('#hosts-dialog') as HTMLDialogElement
+const hostsCurrentSummary = document.querySelector('#hosts-current-summary') as HTMLParagraphElement
+const hostsSaveCurrent = document.querySelector('#hosts-save-current') as HTMLButtonElement
+const hostsOpenLocal = document.querySelector('#hosts-open-local') as HTMLButtonElement
+const hostsGuideSummary = document.querySelector('#hosts-guide-summary') as HTMLElement
+const hostsConnectCommand = document.querySelector('#hosts-connect-command') as HTMLElement
+const hostsCopyCommand = document.querySelector('#hosts-copy-command') as HTMLButtonElement
+const hostsList = document.querySelector('#hosts-list') as HTMLDivElement
+const hostsForm = document.querySelector('#hosts-form') as HTMLFormElement
+const hostsLabelInput = document.querySelector('#hosts-label-input') as HTMLInputElement
+const hostsTargetInput = document.querySelector('#hosts-target-input') as HTMLInputElement
+const hostsPortInput = document.querySelector('#hosts-port-input') as HTMLInputElement
+const hostsDirInput = document.querySelector('#hosts-dir-input') as HTMLInputElement
+const hostsEnsureInput = document.querySelector('#hosts-ensure-input') as HTMLInputElement
+const hostsSaveButton = document.querySelector('#hosts-save-button') as HTMLButtonElement
+const hostsStatus = document.querySelector('#hosts-status') as HTMLParagraphElement
+const handoffDialog = document.querySelector('#handoff-dialog') as HTMLDialogElement
+const handoffWorkstreamSummary = document.querySelector('#handoff-workstream-summary') as HTMLParagraphElement
+const handoffForm = document.querySelector('#handoff-form') as HTMLFormElement
+const handoffHostSelect = document.querySelector('#handoff-host-select') as HTMLSelectElement
+const handoffManageHosts = document.querySelector('#handoff-manage-hosts') as HTMLButtonElement
+const handoffTargetDirInput = document.querySelector('#handoff-target-dir-input') as HTMLInputElement
+const handoffIncludePatch = document.querySelector('#handoff-include-patch') as HTMLInputElement
+const handoffSubmitButton = document.querySelector('#handoff-submit-button') as HTMLButtonElement
+const handoffOpenRemoteButton = document.querySelector('#handoff-open-remote-button') as HTMLButtonElement
+const handoffStatus = document.querySelector('#handoff-status') as HTMLParagraphElement
+const handoffResult = document.querySelector('#handoff-result') as HTMLDivElement
 const debugLastScan = document.querySelector('#debug-last-scan') as HTMLElement
 const debugPathsList = document.querySelector('#debug-paths') as HTMLUListElement
 const debugStepsList = document.querySelector('#debug-steps') as HTMLUListElement
@@ -398,6 +447,8 @@ let documentEditing = false
 let documentBusyWorkstreamId: string | null = null
 let autoDocumentSettings: AutoDocumentSettings | null = null
 let autoDocumentToggleBusy = false
+let currentHostSession: HostSessionInfo | null = null
+let hostsBusy = false
 let changeVisit: { workstreamId: string; ready: boolean; previousViewedAt?: string } | null = null
 let changeSessionDetails: SessionDetail[] = []
 let changeSessionCount = 0
@@ -427,6 +478,8 @@ const STATUS_NOTES_STORAGE_KEY = 'gogoagent.workstreamStatusNotes.v1'
 const CONTEXT_SHARING_STORAGE_KEY = 'gogoagent.contextSharing.v1'
 const THEME_STORAGE_KEY = 'gogoagent.theme.v1'
 const READING_FILES_STORAGE_KEY = 'gogoagent.readingFiles.v1'
+const READER_SCRATCHPAD_STORAGE_KEY = 'gogoagent.readerScratchpad.v1'
+const READER_NOTES_OPEN_STORAGE_KEY = 'gogoagent.readerNotesOpen.v1'
 
 type Appearance = 'dark' | 'light' | 'system'
 const systemLightTheme = window.matchMedia('(prefers-color-scheme: light)')
@@ -498,11 +551,26 @@ const lastWorkstreamViews = readStringRecord(LAST_WORKSTREAM_VIEWS_STORAGE_KEY)
 const lastViewedTerminalIdsByWorkstream = readStringRecord(LAST_VIEWED_TERMINALS_STORAGE_KEY)
 const lastContinuationRepositories = readStringRecord(LAST_CONTINUATION_REPOSITORIES_STORAGE_KEY)
 const statusNotesByWorkstream = readStringRecord(STATUS_NOTES_STORAGE_KEY)
+const readerNotesByWorkstream = readStringRecord(READER_SCRATCHPAD_STORAGE_KEY)
 const readingFilesByWorkstream = readReadingFiles()
+let readerNotesOpen = localStorage.getItem(READER_NOTES_OPEN_STORAGE_KEY) === 'true'
+let readerNotesClearArmed = false
+let readerNotesClearTimer: number | null = null
+let readerNotesStatusTimer: number | null = null
+const scratchpadSyncTimers = new Map<string, number>()
+const scratchpadPendingText = new Map<string, string>()
+let workspaceUiSyncedOnce = false
+let workspaceUiSyncInFlight = false
+let workspaceUiPatchQueue: Promise<void> = Promise.resolve()
+let workspaceUiPatchesInFlight = 0
+let workspaceUiMutationGeneration = 0
+let switcherOpenGeneration = 0
 const readerLastOpenByWorkstream = new Map<string, { path: string; terminalId: string | null }>()
 let readerWorkstreamId: string | null = null
 let readerTerminalId: string | null = null
 let readerFile: WorkstreamTextFile | null = null
+let readerHtmlViewMode: 'preview' | 'source' = 'preview'
+let readerHtmlAllowScripts = false
 let readerSuggestedFiles: WorkstreamReadableFile[] = []
 let readerSuggestedVersion = 0
 interface ReaderPassageContext {
@@ -511,6 +579,13 @@ interface ReaderPassageContext {
   displayPath: string
   heading?: string
   excerpt: string
+  batchNotes?: {
+    mode: 'selection' | 'open' | 'all'
+    itemCount: number
+    selectionStart?: number
+    selectionEnd?: number
+    openBlocks?: string[]
+  }
 }
 let pendingReaderSelection: ReaderPassageContext | null = null
 let activeReaderAction: ReaderPassageContext | null = null
@@ -656,8 +731,165 @@ function readReadingFiles(): Record<string, string[]> {
   } catch { return {} }
 }
 
-function saveReadingFiles() {
+function saveReadingFiles(workstreamId?: string) {
   localStorage.setItem(READING_FILES_STORAGE_KEY, JSON.stringify(readingFilesByWorkstream))
+  if (workstreamId) {
+    void pushWorkspaceUiPatch({
+      readingFiles: { workstreamId, paths: readingFilesByWorkstream[workstreamId] ?? [] },
+    })
+  }
+}
+
+async function pushWorkspaceUiPatch(patch: WorkspaceUiStatePatch) {
+  workspaceUiMutationGeneration += 1
+  workspaceUiPatchesInFlight += 1
+  const run = workspaceUiPatchQueue.then(async () => {
+    try {
+      await window.gogoagent.workspaceUi.patch(patch)
+    } catch {
+      // Keep localStorage cache intact if sidecar is temporarily reconnecting.
+    } finally {
+      workspaceUiPatchesInFlight = Math.max(0, workspaceUiPatchesInFlight - 1)
+    }
+  })
+  workspaceUiPatchQueue = run.catch(() => undefined)
+  await run
+}
+
+function flushPendingScratchpadSync(workstreamId?: string) {
+  const targets = workstreamId ? [workstreamId] : [...scratchpadPendingText.keys()]
+  for (const id of targets) {
+    const timer = scratchpadSyncTimers.get(id)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      scratchpadSyncTimers.delete(id)
+    }
+    if (!scratchpadPendingText.has(id)) continue
+    const text = scratchpadPendingText.get(id) ?? ''
+    scratchpadPendingText.delete(id)
+    void pushWorkspaceUiPatch({ scratchpad: { workstreamId: id, text } })
+  }
+}
+
+function syncScratchpadToSidecar(workstreamId: string, text: string, immediate = false) {
+  workspaceUiMutationGeneration += 1
+  if (immediate) {
+    const timer = scratchpadSyncTimers.get(workstreamId)
+    if (timer !== undefined) {
+      window.clearTimeout(timer)
+      scratchpadSyncTimers.delete(workstreamId)
+    }
+    scratchpadPendingText.delete(workstreamId)
+    void pushWorkspaceUiPatch({ scratchpad: { workstreamId, text } })
+    return
+  }
+  scratchpadPendingText.set(workstreamId, text)
+  const existing = scratchpadSyncTimers.get(workstreamId)
+  if (existing !== undefined) window.clearTimeout(existing)
+  scratchpadSyncTimers.set(workstreamId, window.setTimeout(() => {
+    scratchpadSyncTimers.delete(workstreamId)
+    const latest = scratchpadPendingText.get(workstreamId)
+    scratchpadPendingText.delete(workstreamId)
+    if (latest !== undefined) {
+      void pushWorkspaceUiPatch({ scratchpad: { workstreamId, text: latest } })
+    }
+  }, 400))
+}
+
+function hydrateWorkspaceUiState(remote: WorkspaceUiState) {
+  pinnedWorkstreamIds.clear()
+  for (const id of remote.pinnedWorkstreamIds) pinnedWorkstreamIds.add(id)
+  saveStringSet(PINNED_WORKSTREAMS_STORAGE_KEY, pinnedWorkstreamIds)
+
+  const preservedIds = new Set<string>(scratchpadPendingText.keys())
+  if (document.activeElement === readerNotesInput && selectedProjectId) {
+    preservedIds.add(selectedProjectId)
+  }
+  const preservedValues = new Map<string, string | undefined>()
+  for (const id of preservedIds) {
+    preservedValues.set(id, readerNotesByWorkstream.get(id))
+  }
+  readerNotesByWorkstream.clear()
+  for (const [id, text] of Object.entries(remote.scratchpadByWorkstream)) {
+    readerNotesByWorkstream.set(id, text)
+  }
+  for (const [id, value] of preservedValues.entries()) {
+    if (value !== undefined) readerNotesByWorkstream.set(id, value)
+    else readerNotesByWorkstream.delete(id)
+  }
+  saveStringRecord(READER_SCRATCHPAD_STORAGE_KEY, readerNotesByWorkstream)
+
+  for (const key of Object.keys(readingFilesByWorkstream)) delete readingFilesByWorkstream[key]
+  for (const [id, paths] of Object.entries(remote.readingFilesByWorkstream)) {
+    readingFilesByWorkstream[id] = [...paths]
+  }
+  localStorage.setItem(READING_FILES_STORAGE_KEY, JSON.stringify(readingFilesByWorkstream))
+
+  statusNotesByWorkstream.clear()
+  for (const [id, note] of Object.entries(remote.statusNotesByWorkstream)) {
+    statusNotesByWorkstream.set(id, note)
+  }
+  saveStringRecord(STATUS_NOTES_STORAGE_KEY, statusNotesByWorkstream)
+
+  if (projects.length) {
+    projects = sortProjectsByActivity(projects)
+    renderProjectsList()
+  }
+  renderReadingList()
+  renderReaderNotes()
+  updateReaderKeepButton()
+}
+
+async function syncWorkspaceUiStateFromSidecar(allowMigrate = false) {
+  if (workspaceUiSyncInFlight || workspaceUiPatchesInFlight > 0) return
+  workspaceUiSyncInFlight = true
+  const startGeneration = workspaceUiMutationGeneration
+  try {
+    let remote = await window.gogoagent.workspaceUi.get()
+    if (workspaceUiPatchesInFlight > 0 || workspaceUiMutationGeneration !== startGeneration) return
+    if (allowMigrate && !workspaceUiSyncedOnce) {
+      const migrate: NonNullable<WorkspaceUiStatePatch['migrate']> = {}
+      let needsMigrate = false
+      if (remote.pinnedWorkstreamIds.length === 0 && pinnedWorkstreamIds.size > 0) {
+        migrate.pinnedWorkstreamIds = [...pinnedWorkstreamIds]
+        needsMigrate = true
+      }
+      const missingScratchpads: Record<string, string> = {}
+      for (const [id, text] of readerNotesByWorkstream.entries()) {
+        if (text.trim() && !remote.scratchpadByWorkstream[id]) missingScratchpads[id] = text
+      }
+      if (Object.keys(missingScratchpads).length > 0) {
+        migrate.scratchpadByWorkstream = missingScratchpads
+        needsMigrate = true
+      }
+      const missingReading: Record<string, string[]> = {}
+      for (const [id, paths] of Object.entries(readingFilesByWorkstream)) {
+        if (paths.length > 0 && !remote.readingFilesByWorkstream[id]?.length) missingReading[id] = paths
+      }
+      if (Object.keys(missingReading).length > 0) {
+        migrate.readingFilesByWorkstream = missingReading
+        needsMigrate = true
+      }
+      const missingNotes: Record<string, string> = {}
+      for (const [id, note] of statusNotesByWorkstream.entries()) {
+        if (note.trim() && !remote.statusNotesByWorkstream[id]) missingNotes[id] = note
+      }
+      if (Object.keys(missingNotes).length > 0) {
+        migrate.statusNotesByWorkstream = missingNotes
+        needsMigrate = true
+      }
+      if (needsMigrate) {
+        remote = await window.gogoagent.workspaceUi.patch({ migrate })
+        if (workspaceUiPatchesInFlight > 0 || workspaceUiMutationGeneration !== startGeneration) return
+      }
+    }
+    workspaceUiSyncedOnce = true
+    hydrateWorkspaceUiState(remote)
+  } catch {
+    // Older sidecar or transient reconnect; keep localStorage cache working.
+  } finally {
+    workspaceUiSyncInFlight = false
+  }
 }
 
 function readStringRecord(storageKey: string) {
@@ -984,9 +1216,18 @@ function updateReaderSelectionBar() {
   readerSelectionBar.style.left = `${left}px`
 }
 
-function formatReaderAgentPrompt(context: ReaderPassageContext, instruction: string) {
+function formatReaderAgentPrompt(context: ReaderPassageContext, instruction: string, maxTotalChars = 1900) {
+  if (context.batchNotes) {
+    const intro = 'Here is grouped feedback from reading the workstream docs:'
+    const closing = instruction.trim() || 'Please review and address each item above.'
+    const maxBody = Math.max(300, maxTotalChars - intro.length - closing.length - 12)
+    const body = context.excerpt.length > maxBody
+      ? `${context.excerpt.slice(0, maxBody - 1).trim()}…`
+      : context.excerpt
+    return `${intro}\n\n${body}\n\n${closing}`
+  }
   const header = `Regarding ${context.displayPath}${context.heading ? ` (§ ${context.heading})` : ''} (${context.filePath}):`
-  const maxExcerpt = Math.max(240, 1850 - header.length - instruction.length - 20)
+  const maxExcerpt = Math.max(240, maxTotalChars - header.length - instruction.length - 20)
   const clipped = context.excerpt.length > maxExcerpt
     ? `${context.excerpt.slice(0, maxExcerpt - 1).trim()}…`
     : context.excerpt
@@ -999,15 +1240,21 @@ function formatReaderAgentPrompt(context: ReaderPassageContext, instruction: str
 function openReaderInKnowledgeDesk(context: ReaderPassageContext) {
   hideReaderSelectionBar()
   if (readerActionDialog.open) readerActionDialog.close()
+  if (readerNotesOpen) setReaderNotesOpen(false)
   if (selectedProjectId !== context.workstreamId) return
   setWorkstreamView('overview')
   setKnowledgeOpen(true)
   overviewChatMode.value = 'answer'
   renderOverviewChat()
-  const header = `Regarding ${context.displayPath}${context.heading ? ` (§ ${context.heading})` : ''}:`
-  const clipped = context.excerpt.length > 700 ? `${context.excerpt.slice(0, 699).trim()}…` : context.excerpt
-  const quoted = clipped.split('\n').map((line) => `> ${line}`).join('\n')
-  overviewChatQuestion.value = `${header}\n${quoted}\n\n`
+  if (context.batchNotes) {
+    const clipped = context.excerpt.length > 1200 ? `${context.excerpt.slice(0, 1199).trim()}…` : context.excerpt
+    overviewChatQuestion.value = `Questions from my reading notes:\n\n${clipped}\n\n`
+  } else {
+    const header = `Regarding ${context.displayPath}${context.heading ? ` (§ ${context.heading})` : ''}:`
+    const clipped = context.excerpt.length > 700 ? `${context.excerpt.slice(0, 699).trim()}…` : context.excerpt
+    const quoted = clipped.split('\n').map((line) => `> ${line}`).join('\n')
+    overviewChatQuestion.value = `${header}\n${quoted}\n\n`
+  }
   overviewChatQuestion.focus()
   overviewChatQuestion.setSelectionRange(overviewChatQuestion.value.length, overviewChatQuestion.value.length)
 }
@@ -1021,23 +1268,27 @@ function renderReaderActionDialogMode() {
   const running = runningWorkstreamAgentForReader()
   const mode = running ? selectedReaderActionMode() : 'branch'
   const isSend = mode === 'send' && Boolean(running)
+  const isBatch = Boolean(activeReaderAction?.batchNotes)
   readerActionModeRow.classList.toggle('hidden', !running)
   if (running) {
     readerActionSendLabel.textContent = `Send to running ${terminalLabel(running.record.kind)}`
   }
   readerActionEyebrow.textContent = isSend ? 'Current workstream agent' : 'Linked child workstream'
   readerActionTitle.textContent = isSend && running
-    ? `Send passage to ${terminalLabel(running.record.kind)}`
-    : 'Spawn linked agent'
+    ? (isBatch ? `Send grouped feedback to ${terminalLabel(running.record.kind)}` : `Send passage to ${terminalLabel(running.record.kind)}`)
+    : (isBatch ? 'Spawn linked agent with grouped feedback' : 'Spawn linked agent')
   readerActionTitleRow.classList.toggle('hidden', isSend)
   readerActionAgentRow.classList.toggle('hidden', isSend)
   readerActionQueue.classList.toggle('hidden', isSend)
+  readerActionSaveNote.classList.toggle('hidden', isBatch)
   readerActionSubmit.textContent = isSend ? 'Paste into terminal' : 'Start linked agent'
   readerActionWarning.textContent = !isSend && currentWorkstreamTerminals().some((view) => view.record.status === 'running')
     ? 'An agent is already running in this workstream. The linked agent will share the same working directory; its prompt is pasted for review before sending.'
     : isSend
-      ? 'The quoted passage and your note will be pasted into the terminal input box for review (not sent automatically).'
-      : 'Creates a linked child workstream in this repo and pastes the passage + prompt into the new terminal for review.'
+      ? (isBatch
+          ? 'Your grouped feedback will be pasted into the terminal input box for review (not sent automatically). Unchecked - [ ] items will be marked [x].'
+          : 'The quoted passage and your note will be pasted into the terminal input box for review (not sent automatically).')
+      : 'Creates a linked child workstream in this repo and pastes the prompt into the new terminal for review.'
 }
 
 function openReaderActionDialog(context: ReaderPassageContext, preferredMode: 'branch' | 'send' = 'branch') {
@@ -1045,17 +1296,23 @@ function openReaderActionDialog(context: ReaderPassageContext, preferredMode: 'b
   activeReaderAction = context
   readerActionStatus.textContent = ''
   readerActionSource.textContent = `${context.displayPath}${context.heading ? ` · § ${context.heading}` : ''}`
-  readerActionExcerpt.textContent = context.excerpt.length > 500
-    ? `${context.excerpt.slice(0, 499).trim()}…`
+  const previewLimit = context.batchNotes ? 1200 : 500
+  readerActionExcerpt.textContent = context.excerpt.length > previewLimit
+    ? `${context.excerpt.slice(0, previewLimit - 1).trim()}…`
     : context.excerpt
-  const defaultTitle = (context.heading || context.excerpt.split('\n')[0] || context.displayPath)
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 80)
+  const defaultTitle = context.batchNotes
+    ? `Doc feedback (${context.batchNotes.itemCount} item${context.batchNotes.itemCount === 1 ? '' : 's'})`
+    : (context.heading || context.excerpt.split('\n')[0] || context.displayPath)
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80)
   readerActionStreamTitle.value = defaultTitle
   const defaultAgent = (currentDetail ? primaryWorkstreamAgent(currentDetail) : null) ?? 'claude'
   readerActionAgent.value = defaultAgent
   readerActionPrompt.value = ''
+  readerActionPrompt.placeholder = context.batchNotes
+    ? 'Optional overall instruction for this group (leave blank to ask the agent to review and address each item)…'
+    : 'Ask a question, request a revision, or tell the agent what to work through…'
   const running = runningWorkstreamAgentForReader()
   const effectiveMode: 'branch' | 'send' = preferredMode === 'send' && running ? 'send' : 'branch'
   for (const input of readerActionModeInputs) input.checked = input.value === effectiveMode
@@ -1071,7 +1328,7 @@ async function submitReaderAction(queueOnly = false) {
   const running = runningWorkstreamAgentForReader()
   const mode = !queueOnly && running && selectedReaderActionMode() === 'send' ? 'send' : 'branch'
   const instruction = readerActionPrompt.value.trim()
-  const formattedPrompt = formatReaderAgentPrompt(context, instruction)
+  const formattedPrompt = formatReaderAgentPrompt(context, instruction, mode === 'send' ? 6000 : 1900)
 
   if (mode === 'send') {
     if (!running || running.record.status !== 'running') {
@@ -1084,9 +1341,12 @@ async function submitReaderAction(queueOnly = false) {
     readerActionStatus.textContent = 'Pasting into terminal…'
     try {
       await window.gogoagent.terminals.write(running.record.id, terminalPastePayload(formattedPrompt))
+      markSentReaderNotes(context)
       readerActionDialog.close()
       selectTerminal(running.record.id)
-      terminalStatus.textContent = 'Reader passage pasted for review. Press Enter to send.'
+      terminalStatus.textContent = context.batchNotes
+        ? 'Grouped reading feedback pasted for review. Press Enter to send.'
+        : 'Reader passage pasted for review. Press Enter to send.'
     } catch (error) {
       readerActionStatus.textContent = `Could not paste into terminal: ${(error as Error).message}`
     } finally {
@@ -1105,6 +1365,7 @@ async function submitReaderAction(queueOnly = false) {
   readerActionStatus.textContent = queueOnly ? 'Queueing follow-up…' : `Starting linked ${terminalLabel(kind)} agent…`
   try {
     const { item } = await window.gogoagent.workstreams.addInvestigation(workstreamId, { title, question: formattedPrompt })
+    markSentReaderNotes(context)
     if (currentDetail?.project.id === workstreamId) {
       investigations.push(item)
       renderInvestigations()
@@ -1133,19 +1394,27 @@ function readableFileSourceLabel(source: WorkstreamReadableFile['source']) {
   return 'Read'
 }
 
+function isReaderDocumentFile(file: Pick<WorkstreamReadableFile, 'kind' | 'path'>) {
+  return file.kind === 'markdown' || file.kind === 'html' || /\.html?$/i.test(file.path)
+}
+
+function isReaderHtmlFile(file: Pick<WorkstreamTextFile, 'kind' | 'path'>) {
+  return file.kind === 'html' || /\.html?$/i.test(file.path)
+}
+
 function renderQuickReadButton() {
-  const latestMarkdown = selectedProjectId && currentDetail
-    ? readerSuggestedFiles.find((file) => file.kind === 'markdown')
+  const latestDoc = selectedProjectId && currentDetail
+    ? readerSuggestedFiles.find(isReaderDocumentFile)
     : undefined
-  terminalQuickReadButton.classList.toggle('hidden', !latestMarkdown)
-  if (!latestMarkdown) {
+  terminalQuickReadButton.classList.toggle('hidden', !latestDoc)
+  if (!latestDoc) {
     delete terminalQuickReadButton.dataset.filePath
     return
   }
-  terminalQuickReadButton.dataset.filePath = latestMarkdown.path
+  terminalQuickReadButton.dataset.filePath = latestDoc.path
   const labelElement = terminalQuickReadButton.querySelector<HTMLElement>('.button-label')
-  if (labelElement) labelElement.textContent = `Read ${latestMarkdown.name}`
-  terminalQuickReadButton.title = `Open ${latestMarkdown.displayPath} (${readableFileSourceLabel(latestMarkdown.source)} · ${fmtRelative(latestMarkdown.modifiedAt)}) in Reader.`
+  if (labelElement) labelElement.textContent = `Read ${latestDoc.name}`
+  terminalQuickReadButton.title = `Open ${latestDoc.displayPath} (${readableFileSourceLabel(latestDoc.source)} · ${fmtRelative(latestDoc.modifiedAt)}) in Reader.`
 }
 
 function renderRecentReadableFiles() {
@@ -1166,7 +1435,7 @@ function renderRecentReadableFiles() {
         ${showSubpath ? `<span class="reader-recent-path">${esc(file.displayPath)}</span>` : ''}
       </span>
       <span class="reader-recent-meta">
-        <span class="reader-source-badge${file.kind === 'markdown' ? ' markdown' : ''}">${esc(readableFileSourceLabel(file.source))}</span>
+        <span class="reader-source-badge${isReaderDocumentFile(file) ? ' markdown' : ''}">${esc(readableFileSourceLabel(file.source))}</span>
         <span>${esc(fmtRelative(file.modifiedAt))}</span>
       </span>
     </button>`
@@ -1186,6 +1455,228 @@ async function loadWorkstreamReadableFiles(workstreamId: string) {
     if (version !== readerSuggestedVersion || selectedProjectId !== workstreamId) return
     renderQuickReadButton()
   }
+}
+
+function disarmReaderNotesClear() {
+  readerNotesClearArmed = false
+  if (readerNotesClearTimer !== null) {
+    window.clearTimeout(readerNotesClearTimer)
+    readerNotesClearTimer = null
+  }
+  readerNotesClear.classList.remove('confirming')
+  readerNotesClear.textContent = 'Clear'
+}
+
+function setReaderNotesStatus(message: string, autoClearMs = 2400) {
+  readerNotesStatus.textContent = message
+  if (readerNotesStatusTimer !== null) {
+    window.clearTimeout(readerNotesStatusTimer)
+    readerNotesStatusTimer = null
+  }
+  if (message && autoClearMs > 0) {
+    readerNotesStatusTimer = window.setTimeout(() => {
+      readerNotesStatusTimer = null
+      if (readerNotesStatus.textContent === message) readerNotesStatus.textContent = ''
+    }, autoClearMs)
+  }
+}
+
+function restoreFocusAfterClosingNotes() {
+  if (currentWorkstreamView === 'terminal') {
+    const view = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
+    if (view) {
+      focusTerminalWithoutPageScroll(view)
+      return
+    }
+  } else if (currentWorkstreamView === 'reader') {
+    fileReaderContent.focus({ preventScroll: true })
+    return
+  }
+  readerNotesToggle.focus({ preventScroll: true })
+}
+
+function setReaderNotesOpen(open: boolean, focus = false) {
+  const wasFocusedInside = document.activeElement instanceof Node && readerNotesPanel.contains(document.activeElement)
+  readerNotesOpen = open
+  try { localStorage.setItem(READER_NOTES_OPEN_STORAGE_KEY, String(open)) } catch { /* ignore storage quota errors */ }
+  renderReaderNotes()
+  if (open && focus) {
+    readerNotesInput.focus()
+    readerNotesInput.setSelectionRange(readerNotesInput.value.length, readerNotesInput.value.length)
+  } else if (!open && wasFocusedInside) {
+    restoreFocusAfterClosingNotes()
+  }
+}
+
+function extractReaderNotesBatch(notes: string): {
+  text: string
+  mode: 'selection' | 'open' | 'all'
+  itemCount: number
+  selectionStart?: number
+  selectionEnd?: number
+  openBlocks?: string[]
+} | null {
+  const start = readerNotesInput.selectionStart ?? 0
+  const end = readerNotesInput.selectionEnd ?? 0
+  if (end > start && readerNotesInput.value === notes) {
+    const selected = notes.slice(start, end).trim()
+    if (selected) {
+      const checkedCount = selected.match(/^- \[[ xX]\]/gm)?.length ?? 0
+      const itemCount = checkedCount || selected.split(/\n{2,}/).filter((block) => block.trim()).length || 1
+      return { text: selected, mode: 'selection', itemCount, selectionStart: start, selectionEnd: end }
+    }
+  }
+  const trimmed = notes.trim()
+  if (!trimmed) return null
+  if (/^- \[[ xX]\]/m.test(trimmed)) {
+    const blocks = trimmed.split(/\n(?=- \[[ xX]\])/)
+    const openBlocks = blocks
+      .filter((block) => /^- \[ \]/.test(block.trimStart()))
+      .map((block) => block.trim())
+    if (openBlocks.length > 0) {
+      return {
+        text: openBlocks.join('\n\n'),
+        mode: 'open',
+        itemCount: openBlocks.length,
+        openBlocks,
+      }
+    }
+    return { text: trimmed, mode: 'all', itemCount: blocks.length }
+  }
+  const itemCount = trimmed.split(/\n{2,}/).filter((block) => block.trim()).length || 1
+  return { text: trimmed, mode: 'all', itemCount }
+}
+
+function updateReaderNotesActionLabel() {
+  const workstreamId = selectedProjectId
+  const notes = workstreamId ? (readerNotesByWorkstream.get(workstreamId) ?? '') : ''
+  const batch = extractReaderNotesBatch(notes)
+  if (!batch) {
+    readerNotesAgent.textContent = 'Send notes'
+    readerNotesAgent.disabled = true
+    return
+  }
+  readerNotesAgent.disabled = false
+  if (batch.mode === 'selection') {
+    readerNotesAgent.textContent = batch.itemCount > 1 ? `Send selection (${batch.itemCount})` : 'Send selection'
+  } else if (batch.mode === 'open') {
+    readerNotesAgent.textContent = `Send open (${batch.itemCount})`
+  } else {
+    readerNotesAgent.textContent = batch.itemCount > 1 ? `Send all (${batch.itemCount})` : 'Send notes'
+  }
+}
+
+function markSentReaderNotes(context: ReaderPassageContext) {
+  const batch = context.batchNotes
+  if (!batch) return
+  const current = readerNotesByWorkstream.get(context.workstreamId)
+  if (!current) return
+  let next = current
+  let marked = 0
+  if (batch.mode === 'selection' && batch.selectionStart !== undefined && batch.selectionEnd !== undefined) {
+    const slice = current.slice(batch.selectionStart, batch.selectionEnd)
+    if (slice.trim() === context.excerpt.trim()) {
+      const startsAtLineStart = batch.selectionStart === 0 || current[batch.selectionStart - 1] === '\n'
+      const pattern = startsAtLineStart ? /(^|\n)- \[ \]/g : /\n- \[ \]/g
+      const updatedSlice = slice.replace(pattern, (match) => {
+        marked += 1
+        return match.replace('- [ ]', '- [x]')
+      })
+      if (marked > 0) {
+        next = `${current.slice(0, batch.selectionStart)}${updatedSlice}${current.slice(batch.selectionEnd)}`
+      }
+    }
+  } else if (batch.mode === 'open') {
+    if (batch.openBlocks?.length) {
+      // Check off only the exact open blocks captured when the dialog opened.
+      let rebuilt = current
+      for (const block of batch.openBlocks) {
+        const index = rebuilt.indexOf(block)
+        if (index === -1) continue
+        if (index > 0 && rebuilt[index - 1] !== '\n') continue
+        const updatedBlock = block.replace(/^- \[ \]/, '- [x]')
+        if (updatedBlock !== block) {
+          rebuilt = `${rebuilt.slice(0, index)}${updatedBlock}${rebuilt.slice(index + block.length)}`
+          marked += 1
+        }
+      }
+      next = rebuilt
+    } else {
+      next = current.replace(/(^|\n)- \[ \]/g, (match) => {
+        marked += 1
+        return match.replace('- [ ]', '- [x]')
+      })
+    }
+  }
+  if (marked > 0 && next !== current) {
+    readerNotesByWorkstream.set(context.workstreamId, next)
+    saveStringRecord(READER_SCRATCHPAD_STORAGE_KEY, readerNotesByWorkstream)
+    syncScratchpadToSidecar(context.workstreamId, next, true)
+    if (selectedProjectId === context.workstreamId) {
+      renderReaderNotes()
+      setReaderNotesStatus(`Marked ${marked} item${marked === 1 ? '' : 's'} as sent`, 2600)
+    }
+  }
+}
+
+function renderReaderNotes() {
+  const workstreamId = selectedProjectId
+  const notes = workstreamId ? (readerNotesByWorkstream.get(workstreamId) ?? '') : ''
+  const trimmed = notes.trim()
+  const openCount = trimmed ? (trimmed.match(/^- \[ \]/gm)?.length ?? 0) : 0
+  const totalCount = trimmed
+    ? (trimmed.match(/^- \[[ xX]\]/gm)?.length || trimmed.split(/\n{2,}/).filter((block) => block.trim()).length)
+    : 0
+  const badgeCount = openCount > 0 ? openCount : totalCount
+  const open = readerNotesOpen && Boolean(workstreamId)
+  readerNotesPanel.classList.toggle('hidden', !open)
+  readerNotesToggle.disabled = !workstreamId
+  readerNotesToggle.setAttribute('aria-expanded', open ? 'true' : 'false')
+  readerNotesToggle.setAttribute('aria-pressed', open ? 'true' : 'false')
+  readerNotesToggle.textContent = badgeCount > 0 ? `Notes (${badgeCount})` : 'Notes'
+  readerNotesInput.disabled = !workstreamId
+  if (readerNotesInput.value !== notes) {
+    readerNotesInput.value = notes
+  }
+  const hasNotes = Boolean(trimmed && workstreamId)
+  readerNotesCopy.disabled = !hasNotes
+  readerNotesClear.disabled = !hasNotes
+  updateReaderNotesActionLabel()
+  if (!hasNotes) disarmReaderNotesClear()
+}
+
+function saveCurrentReaderNotes(text: string, immediate = false) {
+  if (!selectedProjectId) return
+  if (text.trim()) readerNotesByWorkstream.set(selectedProjectId, text)
+  else readerNotesByWorkstream.delete(selectedProjectId)
+  saveStringRecord(READER_SCRATCHPAD_STORAGE_KEY, readerNotesByWorkstream)
+  syncScratchpadToSidecar(selectedProjectId, text, immediate)
+  disarmReaderNotesClear()
+  renderReaderNotes()
+  setReaderNotesStatus(text.trim() ? 'Saved' : 'Notes cleared', 1800)
+}
+
+function appendReaderSelectionToNotes(context: ReaderPassageContext, noteText = '') {
+  hideReaderSelectionBar()
+  if (!selectedProjectId || selectedProjectId !== context.workstreamId) return
+  const existing = readerNotesByWorkstream.get(selectedProjectId) ?? ''
+  const heading = context.heading ? ` · § ${context.heading}` : ''
+  const clipped = context.excerpt.length > 900 ? `${context.excerpt.slice(0, 899).trim()}…` : context.excerpt
+  const quoted = clipped.split('\n').map((line) => `  > ${line}`).join('\n')
+  const trimmedNote = noteText.trim()
+  const snippet = `- [ ] ${context.displayPath}${heading}\n${quoted}\n  Note: ${trimmedNote}`
+  const next = existing.trim() ? `${existing.replace(/\s+$/, '')}\n\n${snippet}` : snippet
+  readerNotesByWorkstream.set(selectedProjectId, next)
+  saveStringRecord(READER_SCRATCHPAD_STORAGE_KEY, readerNotesByWorkstream)
+  syncScratchpadToSidecar(selectedProjectId, next, true)
+  readerNotesOpen = true
+  try { localStorage.setItem(READER_NOTES_OPEN_STORAGE_KEY, 'true') } catch { /* ignore */ }
+  disarmReaderNotesClear()
+  renderReaderNotes()
+  readerNotesInput.scrollTop = readerNotesInput.scrollHeight
+  readerNotesInput.focus()
+  readerNotesInput.setSelectionRange(next.length, next.length)
+  setReaderNotesStatus('Clipped to notes', 2200)
 }
 
 function renderReadingList() {
@@ -1208,9 +1699,78 @@ function renderReadingList() {
   readerSavedList.innerHTML = rows
 }
 
+function resetReaderViewState(workstreamId: string | null = null, lastReader?: { path: string; terminalId: string | null }) {
+  readerRequestVersion += 1
+  readerWorkstreamId = workstreamId
+  readerTerminalId = lastReader?.terminalId ?? null
+  readerFile = null
+  readerHtmlViewMode = 'preview'
+  readerHtmlAllowScripts = false
+  fileReaderContent.classList.remove('html-preview')
+  readerSuggestedFiles = []
+  readerSuggestedVersion += 1
+  fileReaderTitle.textContent = 'Reader'
+  fileReaderPath.value = lastReader?.path ?? ''
+  fileReaderStatus.textContent = ''
+  fileReaderMeta.textContent = 'Read-only'
+  fileReaderContent.innerHTML = readerEmptyHtml
+  hideReaderSelectionBar()
+  updateReaderKeepButton()
+  setReaderPathOpen(true)
+  readerRecentFiles.open = true
+  readerSavedFiles.open = false
+  readingListOpen = false
+}
+
+function updateReaderHtmlControls() {
+  const isHtml = Boolean(readerFile && isReaderHtmlFile(readerFile))
+  fileReaderHtmlMode.classList.toggle('hidden', !isHtml)
+  fileReaderHtmlScripts.classList.toggle('hidden', !isHtml || readerHtmlViewMode !== 'preview')
+  if (!isHtml) return
+  fileReaderHtmlMode.textContent = readerHtmlViewMode === 'preview' ? 'View source' : 'Preview HTML'
+  fileReaderHtmlScripts.setAttribute('aria-pressed', readerHtmlAllowScripts ? 'true' : 'false')
+  fileReaderHtmlScripts.textContent = readerHtmlAllowScripts ? 'Scripts: On' : 'Enable scripts'
+}
+
+function renderCurrentReaderFile() {
+  const file = readerFile
+  updateReaderHtmlControls()
+  if (!file) {
+    fileReaderContent.classList.remove('html-preview')
+    return
+  }
+  const isHtml = isReaderHtmlFile(file)
+  if (isHtml && readerHtmlViewMode === 'preview') {
+    fileReaderContent.classList.add('html-preview')
+    const shell = document.createElement('div')
+    shell.className = 'reader-html-shell'
+    const banner = document.createElement('div')
+    banner.className = 'reader-html-banner'
+    banner.textContent = readerHtmlAllowScripts
+      ? 'Isolated HTML preview · scripts enabled in an opaque sandbox (no access to gogoagent, storage, or local files).'
+      : 'Isolated HTML preview · scripts disabled. Click “Enable scripts” for interactive charts or tables.'
+    const frame = document.createElement('iframe')
+    frame.className = 'reader-html-frame'
+    frame.title = file.path.split(/[\\/]/).pop() || 'HTML preview'
+    frame.setAttribute('sandbox', readerHtmlAllowScripts ? 'allow-scripts' : '')
+    frame.setAttribute('referrerpolicy', 'no-referrer')
+    frame.srcdoc = file.content
+    shell.append(banner, frame)
+    fileReaderContent.replaceChildren(shell)
+  } else if (file.kind === 'markdown') {
+    fileReaderContent.classList.remove('html-preview')
+    fileReaderContent.innerHTML = renderMarkdownReader(file.content)
+  } else {
+    fileReaderContent.classList.remove('html-preview')
+    fileReaderContent.innerHTML = `<pre class="file-reader-plain">${esc(file.content)}</pre>`
+  }
+  hideReaderSelectionBar()
+}
+
 function updateReaderKeepButton() {
   const file = readerFile
   const workstreamId = readerWorkstreamId
+  updateReaderHtmlControls()
   fileReaderRefresh.classList.toggle('hidden', !file)
   fileReaderKeep.classList.toggle('hidden', !file || !workstreamId)
   if (!file || !workstreamId) return
@@ -1243,15 +1803,16 @@ async function readReaderPath() {
   try {
     const file = await window.gogoagent.workstreams.readTextFile(workstreamId, filePath, readerTerminalId ?? undefined)
     if (version !== readerRequestVersion || workstreamId !== selectedProjectId) return
+    if (previousFile?.path !== file.path) {
+      readerHtmlViewMode = 'preview'
+      readerHtmlAllowScripts = false
+    }
     readerFile = file
     readerLastOpenByWorkstream.set(workstreamId, { path: file.path, terminalId: readerTerminalId })
     fileReaderPath.value = file.path
     fileReaderTitle.textContent = file.path.split(/[\\/]/).pop() || file.path
     fileReaderMeta.textContent = `${fmtBytes(file.size)} · modified ${fmtRelative(file.modifiedAt)}`
-    fileReaderContent.innerHTML = file.kind === 'markdown'
-      ? renderMarkdownReader(file.content)
-      : `<pre class="file-reader-plain">${esc(file.content)}</pre>`
-    hideReaderSelectionBar()
+    renderCurrentReaderFile()
     if (currentWorkstreamView === 'reader') contentRoot.scrollTop = 0
     fileReaderStatus.textContent = ''
     updateReaderKeepButton()
@@ -1292,8 +1853,8 @@ async function openFileReader(filePath: string, workstreamId: string | null, ter
 function selectedFilePath(selection: string) {
   const firstLine = selection.trim().split(/\r?\n/, 1)[0]
     .trim()
-    .replace(/^[`'"<(\[]+|[`'">)\]]+$/g, '')
-    .replace(/#L\d+(?:[-,]L?\d+)?$/i, '')
+    .replace(/^[`'"<(\[*]+|[`'">)\]*]+$/g, '')
+    .replace(/#[^/\\]*$/, '')
     .replace(/:\d+(?::\d+)?$/, '')
     .replace(/[.,;!?]+$/, '')
   if (firstLine.startsWith('file://')) {
@@ -1307,7 +1868,7 @@ function selectedFilePath(selection: string) {
   return firstLine
 }
 
-const TERMINAL_LINK_PATTERN = /(?:file:\/\/\/[^\s"'`<>()[\]]+|(?:~\/|\/|\.\.?\/)[A-Za-z0-9._@\-/]+\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?|[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)+\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?|\b[A-Za-z0-9._-]+\.(?:md|markdown|mdown)(?::\d+(?::\d+)?)?)/gi
+const TERMINAL_LINK_PATTERN = /(?:file:\/\/\/[^\s"'`<>()[\]]+|(?:~\/|\/|\.\.?\/)[A-Za-z0-9._@\-/]+\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?|[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)+\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?|\b[A-Za-z0-9._-]+\.(?:md|markdown|mdown|html?)(?::\d+(?::\d+)?)?)/gi
 
 function registerTerminalFileLinkProvider(
   terminal: InstanceType<typeof window.Terminal>,
@@ -1457,11 +2018,42 @@ function copyTerminalSelection(view: TerminalView) {
   return true
 }
 
+const DEC_PRIVATE_MODE_PATTERN = /\x1b\[\?([0-9;]+)([hl])/g
+
+function trackBracketedPasteMode(record: TerminalSessionRecord, data: string) {
+  if (!data.includes('2004')) return
+  DEC_PRIVATE_MODE_PATTERN.lastIndex = 0
+  let match: RegExpExecArray | null
+  while ((match = DEC_PRIVATE_MODE_PATTERN.exec(data)) !== null) {
+    const params = match[1].split(';')
+    if (params.includes('2004')) {
+      record.bracketedPasteMode = match[2] === 'h'
+    }
+  }
+}
+
+function syncXtermBracketedPasteMode(view: TerminalView) {
+  const shouldEnable = view.record.bracketedPasteMode === true
+    || (view.record.bracketedPasteMode === undefined && view.record.status === 'running' && view.record.kind !== 'shell')
+  if (shouldEnable) {
+    view.terminal.write('\x1b[?2004h')
+  }
+}
+
 function pasteClipboardIntoTerminal(view: TerminalView) {
   if (!navigator.clipboard?.readText) return false
   void navigator.clipboard.readText()
     .then((text) => {
       if (!text || terminalViews.get(view.record.id) !== view) return
+      const isLiveAgent = view.record.status === 'running' && view.record.kind !== 'shell'
+      const hasNewline = /[\r\n]/.test(text)
+      // Agent TUIs (AGY, Claude, Codex) rely on bracketed paste for multi-line
+      // input; sending raw newlines when xterm missed the startup \x1b[?2004h
+      // sequence can prematurely submit or corrupt the TUI.
+      if (isLiveAgent && hasNewline && view.record.bracketedPasteMode !== false) {
+        recordTerminalInput(view, terminalPastePayload(text.replace(/\r\n/g, '\n')))
+        return
+      }
       if (view.terminal.paste) {
         view.terminal.paste(text)
       } else {
@@ -2119,6 +2711,7 @@ function renderOverviewChat() {
 }
 
 function setKnowledgeOpen(open: boolean) {
+  if (open && readerNotesOpen) setReaderNotesOpen(false)
   detailRoot.classList.toggle('knowledge-open', open)
   overviewChatToggle.setAttribute('aria-expanded', open ? 'true' : 'false')
   if (open) {
@@ -2636,6 +3229,7 @@ async function saveWorkstreamState() {
     }
     if (statusNotesByWorkstream.delete(projectId)) {
       saveStringRecord(STATUS_NOTES_STORAGE_KEY, statusNotesByWorkstream)
+      void pushWorkspaceUiPatch({ statusNote: { workstreamId: projectId, note: '' } })
     }
     renderProjectsList()
     if (currentDetail?.project.id === projectId) {
@@ -2861,6 +3455,7 @@ function pathBasename(value: string) {
 function writeTerminalData(view: TerminalView, data: string, logBytes?: number) {
   if (logBytes !== undefined) view.record.logBytes = logBytes
   if (!data) return false
+  trackBracketedPasteMode(view.record, data)
   if (view.awaitingRedraw) {
     view.awaitingRedraw = false
     if (view.record.id === activeTerminalId) renderTerminalStatus()
@@ -3118,12 +3713,15 @@ function fitTerminalView(view: TerminalView | undefined) {
   if (!view.logRestoreStarted && view.record.kind === 'agy' && view.record.status === 'running') {
     // AGY repeatedly redraws in place. Replaying its old cursor movements at
     // a different window size can overwrite or clip text. Let the live PTY
-    // redraw the current screen after resize instead.
+    // redraw the current screen after resize instead, while preserving
+    // bracketed-paste mode so Ctrl+V never sends raw newlines into AGY.
+    for (const chunk of view.pendingData) trackBracketedPasteMode(view.record, chunk.data)
     view.logRestoreStarted = true
     view.logRestored = true
     view.awaitingRedraw = true
     view.pendingData = []
     view.pendingDataChars = 0
+    syncXtermBracketedPasteMode(view)
     renderTerminalStatus()
   }
   if (view.record.status === 'running' && sizeChanged) {
@@ -3172,8 +3770,10 @@ async function restoreTerminalLog(view: TerminalView) {
     if (replay.logPath) view.record.logPath = replay.logPath
     if (replay.truncated) {
       view.terminal.write('\x1b[90m[older terminal log omitted from replay]\x1b[0m\r\n')
+      syncXtermBracketedPasteMode(view)
     }
     if (replay.data) {
+      trackBracketedPasteMode(view.record, replay.data)
       view.terminal.write(replay.data)
       if (updateTerminalNeedsInputSuppression(view, replay.data)) renderProjectsList()
     } else {
@@ -3184,6 +3784,7 @@ async function restoreTerminalLog(view: TerminalView) {
     view.record.logError = (error as Error).message
     view.terminal.write(`\x1b[90mgogoagent terminal · ${view.record.cwd}\x1b[0m\r\n`)
     view.terminal.write(`\x1b[90m[terminal log replay failed: ${(error as Error).message}]\x1b[0m\r\n`)
+    syncXtermBracketedPasteMode(view)
   } finally {
     if (terminalViews.get(view.record.id) !== view) return
     view.logRestored = true
@@ -3191,6 +3792,7 @@ async function restoreTerminalLog(view: TerminalView) {
     view.pendingDataChars = 0
     for (const entry of pending) {
       if (entry.logBytes === undefined || entry.logBytes > replayBytes) {
+        trackBracketedPasteMode(view.record, entry.data)
         view.terminal.write(entry.data)
       }
     }
@@ -3242,6 +3844,9 @@ function ensureTerminalView(record: TerminalSessionRecord) {
     const modifier = event.ctrlKey || event.metaKey
     const view = terminalViews.get(record.id)
     if (!modifier || !view) return true
+    if (event.shiftKey && (key === 'n' || key === 'p' || key === 'l')) {
+      return false
+    }
     if (key === 'c' && copyTerminalSelection(view)) {
       event.preventDefault()
       return false
@@ -3653,10 +4258,9 @@ function showDraftWorkstream(view?: TerminalView) {
   else terminalOnlyCwd = null
   selectedProjectId = null
   currentDetail = null
-  readerSuggestedFiles = []
-  readerSuggestedVersion += 1
-  readingListOpen = false
+  resetReaderViewState()
   renderReadingList()
+  renderReaderNotes()
   renderRecentReadableFiles()
   activeTerminalId = view?.record.id ?? null
   setRenameEditing(false)
@@ -3955,7 +4559,8 @@ async function copyActiveTerminalLog() {
 }
 
 function terminalPastePayload(text: string) {
-  return `\x1b[200~${text}\x1b[201~`
+  const sanitized = text.replace(/\x1b\[20[01]~/g, '')
+  return `\x1b[200~${sanitized}\x1b[201~`
 }
 
 async function pasteResumeContextIntoTerminal(
@@ -4243,6 +4848,7 @@ function togglePinnedWorkstream(projectId: string) {
     pinnedWorkstreamIds.add(projectId)
   }
   saveStringSet(PINNED_WORKSTREAMS_STORAGE_KEY, pinnedWorkstreamIds)
+  void pushWorkspaceUiPatch({ pinnedWorkstreamIds: [...pinnedWorkstreamIds] })
   projects = sortProjectsByActivity(projects)
   renderProjectsList()
 }
@@ -4259,6 +4865,7 @@ function movePinnedWorkstream(projectId: string, direction: -1 | 1, focus: 'card
   pinnedWorkstreamIds.clear()
   order.forEach((id) => pinnedWorkstreamIds.add(id))
   saveStringSet(PINNED_WORKSTREAMS_STORAGE_KEY, pinnedWorkstreamIds)
+  void pushWorkspaceUiPatch({ pinnedWorkstreamIds: [...pinnedWorkstreamIds] })
   projects = sortProjectsByActivity(projects)
   renderProjectsList()
   const card = [...projectsList.querySelectorAll<HTMLElement>('.project-card')]
@@ -4531,10 +5138,9 @@ function showEmptyDetail(message = 'Select a workstream.') {
   setKnowledgeOpen(false)
   selectedProjectId = null
   currentDetail = null
-  readerSuggestedFiles = []
-  readerSuggestedVersion += 1
-  readingListOpen = false
+  resetReaderViewState()
   renderReadingList()
+  renderReaderNotes()
   renderRecentReadableFiles()
   setStateEditing(false)
   workstreamStateStatus.textContent = ''
@@ -4563,22 +5169,7 @@ async function selectProject(projectId: string) {
   const switchedWorkstreams = selectedProjectId !== projectId
   if (switchedWorkstreams) {
     const lastReader = readerLastOpenByWorkstream.get(projectId)
-    readerRequestVersion += 1
-    readerWorkstreamId = projectId
-    readerTerminalId = lastReader?.terminalId ?? null
-    readerFile = null
-    readerSuggestedFiles = []
-    readerSuggestedVersion += 1
-    fileReaderTitle.textContent = 'Reader'
-    fileReaderPath.value = lastReader?.path ?? ''
-    fileReaderStatus.textContent = ''
-    fileReaderMeta.textContent = 'Read-only'
-    fileReaderContent.innerHTML = readerEmptyHtml
-    updateReaderKeepButton()
-    setReaderPathOpen(true)
-    readerRecentFiles.open = true
-    readerSavedFiles.open = false
-    readingListOpen = false
+    resetReaderViewState(projectId, lastReader)
     workstreamHandoff.open = false
     changeVisit = { workstreamId: projectId, ready: false }
     changeSessionDetails = []
@@ -4608,7 +5199,10 @@ async function selectProject(projectId: string) {
   }
   const cachedDetail = getCachedValue(projectDetailCache, projectId, PROJECT_DETAIL_CACHE_MS)
   selectedProjectId = projectId
+  disarmReaderNotesClear()
+  readerNotesStatus.textContent = ''
   renderReadingList()
+  renderReaderNotes()
   renderRecentReadableFiles()
   if (switchedWorkstreams && fileReaderPath.value) void readReaderPath()
   void loadWorkstreamReadableFiles(projectId)
@@ -4695,6 +5289,7 @@ function renderDetailMeta(project: Project) {
   detailMeta.textContent = [
     compactPath(project.repoRoot),
     project.branch,
+    project.handoffSourceHost ? `copied from ${project.handoffSourceHost}` : undefined,
     `active ${fmtRelative(project.lastUpdatedAt)}`,
     project.archivedAt ? `archived ${fmtRelative(project.archivedAt)}` : undefined,
   ].filter((part): part is string => Boolean(part)).join(' · ')
@@ -4760,15 +5355,17 @@ function switcherTargets(query: string): SwitcherTarget[] {
   const activeAgentIds = new Set([...terminalViews.values()]
     .filter((view) => view.record.kind !== 'shell' && view.record.status === 'running')
     .map((view) => view.record.id))
-  const docs: SwitcherTarget[] = (switcherScope === 'current' && workstream ? readerSuggestedFiles : [])
-    .filter((file) => file.kind === 'markdown')
-    .slice(0, 6)
-    .map((file) => ({
-      kind: 'doc',
-      title: file.name,
-      detail: `${readableFileSourceLabel(file.source)} · ${file.displayPath} · ${fmtRelative(file.modifiedAt)}`,
-      path: file.path,
-    }))
+  const hasQuery = Boolean(query.trim())
+  const rawDocs = switcherScope === 'current' && workstream ? readerSuggestedFiles : []
+  const docs: SwitcherTarget[] = (hasQuery
+    ? rawDocs
+    : rawDocs.filter(isReaderDocumentFile).slice(0, 8)
+  ).map((file) => ({
+    kind: 'doc',
+    title: file.name,
+    detail: `${readableFileSourceLabel(file.source)} · ${file.displayPath} · ${fmtRelative(file.modifiedAt)}`,
+    path: file.path,
+  }))
   const currentTargets: SwitcherTarget[] = []
   if (views[0]) currentTargets.push(views[0])
   currentTargets.push(...terminals.filter((target) => target.kind === 'terminal' && activeAgentIds.has(target.id)))
@@ -4797,11 +5394,23 @@ function switcherTargets(query: string): SwitcherTarget[] {
   return switcherScope === 'workstreams' ? targets.slice(0, 20) : targets
 }
 
-function renderSwitcher() {
+function switcherTargetKey(target: SwitcherTarget | undefined) {
+  if (!target) return ''
+  if (target.kind === 'view') return `view:${target.view}`
+  if (target.kind === 'doc') return `doc:${target.path}`
+  return `${target.kind}:${target.id}`
+}
+
+function renderSwitcher(preserveSelection = false) {
+  const previousKey = preserveSelection ? switcherTargetKey(switcherItems[switcherIndex]) : ''
   switcherItems = switcherTargets(switcherQuery.value.trim())
+  if (previousKey) {
+    const preservedIndex = switcherItems.findIndex((item) => switcherTargetKey(item) === previousKey)
+    if (preservedIndex >= 0) switcherIndex = preservedIndex
+  }
   switcherIndex = Math.min(switcherIndex, Math.max(0, switcherItems.length - 1))
   if (!switcherItems.length) {
-    renderEmpty(switcherResults, switcherScope === 'workstreams' ? 'No matching workstreams.' : 'No matching views or terminals.')
+    renderEmpty(switcherResults, switcherScope === 'workstreams' ? 'No matching workstreams.' : 'No matching views, terminals, or docs.')
     return
   }
   switcherResults.innerHTML = switcherItems.map((target, index) => `
@@ -4815,16 +5424,30 @@ function renderSwitcher() {
 function openSwitcher(scope: 'workstreams' | 'current') {
   if (!switcherDialog.open && document.querySelector('dialog[open]')) return
   if (!switcherDialog.open) switcherReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  const openGeneration = ++switcherOpenGeneration
   switcherScope = scope === 'current' && !currentDetail && !currentWorkstreamTerminals().length ? 'workstreams' : scope
   switcherDialog.dataset.scope = switcherScope
   switcherTitle.textContent = switcherScope === 'workstreams' ? 'Switch workstream' : `Switch within ${currentDetail?.project.name ?? 'this workstream'}`
-  switcherQuery.placeholder = switcherScope === 'workstreams' ? 'Find a workstream…' : 'Find a view or terminal…'
+  switcherQuery.placeholder = switcherScope === 'workstreams' ? 'Find a workstream…' : 'Find a view, terminal, or doc…'
   switcherHelp.textContent = switcherScope === 'workstreams'
     ? '↑↓ choose · Enter open · Alt+P pin · Alt+↑↓ order pinned · Esc close'
     : '↑↓ choose · Enter open · Esc close · Ctrl/Cmd+Shift+P for workstreams'
   switcherQuery.value = ''
   switcherIndex = 0
   renderSwitcher()
+  if (switcherScope === 'current' && selectedProjectId) {
+    const targetWorkstreamId = selectedProjectId
+    void loadWorkstreamReadableFiles(targetWorkstreamId).then(() => {
+      if (
+        openGeneration === switcherOpenGeneration
+        && switcherDialog.open
+        && switcherScope === 'current'
+        && selectedProjectId === targetWorkstreamId
+      ) {
+        renderSwitcher(true)
+      }
+    })
+  }
   if (switcherScope === 'current' && currentWorkstreamView === 'overview') {
     const activeAgent = switcherItems.findIndex((item) => {
       if (item.kind !== 'terminal') return false
@@ -5764,6 +6387,15 @@ async function buildResumeContext(detail: ProjectDetail) {
     state.lastVerification.value ? `Last verification: ${state.lastVerification.value}` : undefined,
     `Time range: ${fmtDateRange(detail.project.firstStartedAt, detail.project.lastUpdatedAt)}`,
     `Sessions already recorded: ${detail.project.sessionCount}`,
+    ...(detail.project.handoffDir ? [
+      '',
+      `Copied prior context (from ${detail.project.handoffSourceHost ?? 'another machine'}):`,
+      `- Handoff index: ${detail.project.handoffDir}/HANDOFF.md`,
+      `- Copied docs: ${detail.project.handoffDir}/docs/`,
+      `- Previous transcripts & terminal logs: ${detail.project.handoffDir}/transcripts/`,
+      ...(detail.project.handoffHasPatch ? [`- Uncommitted diff patch (not yet applied): ${detail.project.handoffDir}/uncommitted.patch`] : []),
+      '- Start by inspecting HANDOFF.md and the relevant files in docs/ and transcripts/ to recover full prior context before making changes.',
+    ] : []),
     '',
     'gogoagent resume policy:',
     '- Claude launches with native `claude --resume` when a prior Claude session id is available.',
@@ -6847,6 +7479,19 @@ terminalContextOpen.addEventListener('click', () => {
   hideTerminalContextMenu()
   if (view && filePath) void openFileReader(filePath, view.record.workstreamId ?? null, view.record.id)
 })
+terminalContextNote.addEventListener('click', () => {
+  const view = contextTerminalId ? terminalViews.get(contextTerminalId) : undefined
+  const selection = contextSelection.trim()
+  hideTerminalContextMenu()
+  const workstreamId = view?.record.workstreamId ?? selectedProjectId
+  if (!selection || !workstreamId || workstreamId !== selectedProjectId) return
+  appendReaderSelectionToNotes({
+    workstreamId,
+    filePath: view?.record.cwd ?? currentDetail?.project.repoRoot ?? 'Terminal',
+    displayPath: view ? `${terminalLabel(view.record.kind)} terminal` : 'Terminal',
+    excerpt: selection.slice(0, 1400),
+  })
+})
 terminalContextCopy.addEventListener('click', () => {
   const selection = contextSelection
   hideTerminalContextMenu()
@@ -6904,8 +7549,85 @@ readerSelectionBar.addEventListener('pointerdown', (event) => {
   // Keep the highlighted text visible until the click handler reads it.
   event.preventDefault()
 })
+readerSelectionNote.addEventListener('click', () => {
+  if (pendingReaderSelection) appendReaderSelectionToNotes(pendingReaderSelection)
+})
 readerSelectionSend.addEventListener('click', () => {
   if (pendingReaderSelection) openReaderActionDialog(pendingReaderSelection, 'send')
+})
+readerNotesToggle.addEventListener('click', () => {
+  setReaderNotesOpen(!readerNotesOpen, !readerNotesOpen)
+})
+readerNotesClose.addEventListener('click', () => {
+  setReaderNotesOpen(false)
+})
+readerNotesPanel.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && !event.altKey && !event.ctrlKey && !event.metaKey) {
+    event.preventDefault()
+    event.stopPropagation()
+    setReaderNotesOpen(false)
+  }
+})
+readerNotesInput.addEventListener('input', () => {
+  saveCurrentReaderNotes(readerNotesInput.value)
+})
+readerNotesInput.addEventListener('blur', () => {
+  flushPendingScratchpadSync(selectedProjectId ?? undefined)
+})
+readerNotesInput.addEventListener('select', () => updateReaderNotesActionLabel())
+readerNotesInput.addEventListener('keyup', () => updateReaderNotesActionLabel())
+readerNotesInput.addEventListener('mouseup', () => updateReaderNotesActionLabel())
+readerNotesCopy.addEventListener('click', () => {
+  const notes = selectedProjectId ? (readerNotesByWorkstream.get(selectedProjectId) ?? '').trim() : ''
+  if (!notes) return
+  void copyText(notes).then(() => {
+    setReaderNotesStatus('Copied to clipboard', 2000)
+  }).catch(() => {
+    setReaderNotesStatus('Could not copy notes', 2500)
+  })
+})
+readerNotesAgent.addEventListener('pointerdown', (event) => {
+  // Keep any highlighted subset inside the textarea intact until click reads it.
+  event.preventDefault()
+})
+readerNotesAgent.addEventListener('click', () => {
+  if (!selectedProjectId) return
+  const notes = readerNotesByWorkstream.get(selectedProjectId) ?? ''
+  const batch = extractReaderNotesBatch(notes)
+  if (!batch) return
+  const label = batch.mode === 'selection'
+    ? `Selected notes (${batch.itemCount} item${batch.itemCount === 1 ? '' : 's'})`
+    : batch.mode === 'open'
+      ? `Open reading notes (${batch.itemCount} item${batch.itemCount === 1 ? '' : 's'})`
+      : `Reading notes (${batch.itemCount} item${batch.itemCount === 1 ? '' : 's'})`
+  openReaderActionDialog({
+    workstreamId: selectedProjectId,
+    filePath: readerFile?.path ?? currentDetail?.project.repoRoot ?? 'Reading notes',
+    displayPath: label,
+    heading: 'Grouped feedback',
+    excerpt: batch.text,
+    batchNotes: {
+      mode: batch.mode,
+      itemCount: batch.itemCount,
+      selectionStart: batch.selectionStart,
+      selectionEnd: batch.selectionEnd,
+      openBlocks: batch.openBlocks,
+    },
+  }, runningWorkstreamAgentForReader() ? 'send' : 'branch')
+})
+readerNotesClear.addEventListener('click', () => {
+  if (!selectedProjectId) return
+  const notes = (readerNotesByWorkstream.get(selectedProjectId) ?? '').trim()
+  if (!notes) return
+  if (!readerNotesClearArmed) {
+    readerNotesClearArmed = true
+    readerNotesClear.classList.add('confirming')
+    readerNotesClear.textContent = 'Confirm clear?'
+    setReaderNotesStatus('Click again to clear these notes.', 4000)
+    readerNotesClearTimer = window.setTimeout(() => disarmReaderNotesClear(), 4000)
+    return
+  }
+  saveCurrentReaderNotes('', true)
 })
 readerSelectionBranch.addEventListener('click', () => {
   if (pendingReaderSelection) openReaderActionDialog(pendingReaderSelection, 'branch')
@@ -6918,6 +7640,13 @@ readerActionDialog.addEventListener('close', () => { activeReaderAction = null }
 for (const input of readerActionModeInputs) {
   input.addEventListener('change', () => renderReaderActionDialogMode())
 }
+readerActionSaveNote.addEventListener('click', () => {
+  if (!activeReaderAction || activeReaderAction.batchNotes) return
+  const note = readerActionPrompt.value.trim()
+  const context = activeReaderAction
+  readerActionDialog.close()
+  appendReaderSelectionToNotes(context, note)
+})
 readerActionAskReadonly.addEventListener('click', () => {
   if (activeReaderAction) openReaderInKnowledgeDesk(activeReaderAction)
 })
@@ -6973,6 +7702,16 @@ readingListToggle.addEventListener('click', () => {
   renderReadingList()
 })
 readFileByPath.addEventListener('click', () => void openFileReader('', selectedProjectId))
+fileReaderHtmlMode.addEventListener('click', () => {
+  if (!readerFile || !isReaderHtmlFile(readerFile)) return
+  readerHtmlViewMode = readerHtmlViewMode === 'preview' ? 'source' : 'preview'
+  renderCurrentReaderFile()
+})
+fileReaderHtmlScripts.addEventListener('click', () => {
+  if (!readerFile || !isReaderHtmlFile(readerFile)) return
+  readerHtmlAllowScripts = !readerHtmlAllowScripts
+  renderCurrentReaderFile()
+})
 fileReaderRefresh.addEventListener('click', () => {
   if (!readerFile || !readerWorkstreamId) return
   fileReaderPath.value = readerFile.path
@@ -6984,7 +7723,7 @@ fileReaderKeep.addEventListener('click', () => {
   const paths = readingFilesByWorkstream[readerWorkstreamId] ?? []
   if (paths.includes(readerFile.path)) return
   readingFilesByWorkstream[readerWorkstreamId] = [readerFile.path, ...paths].slice(0, 30)
-  saveReadingFiles()
+  saveReadingFiles(readerWorkstreamId)
   renderReadingList()
   updateReaderKeepButton()
 })
@@ -7002,7 +7741,7 @@ function onReadingListClick(event: MouseEvent) {
     const removedIndex = Number(remove.dataset.removeReadingIndex)
     paths.splice(removedIndex, 1)
     readingFilesByWorkstream[selectedProjectId] = paths
-    saveReadingFiles()
+    saveReadingFiles(selectedProjectId)
     renderReadingList()
     updateReaderKeepButton()
     if (paths.length) {
@@ -7034,6 +7773,7 @@ workstreamDigest.addEventListener('keydown', (event) => {
 })
 terminalCopyContextButton.addEventListener('click', () => void copyResumeContext(terminalCopyContextButton))
 headerCopyContextButton.addEventListener('click', () => void copyResumeContext(headerCopyContextButton))
+headerSendRemoteButton.addEventListener('click', () => void openHandoffDialog())
 terminalPasteContextButton.addEventListener('click', () => void pasteResumeContextIntoActiveTerminal())
 terminalCopyLogButton.addEventListener('click', () => void copyActiveTerminalLog())
 renameWorkstreamButton.addEventListener('click', () => startInlineRename())
@@ -7155,6 +7895,13 @@ document.addEventListener('keydown', (event) => {
     const scope = key === 'p' ? 'workstreams' : 'current'
     if (switcherDialog.open && switcherScope === scope) switcherDialog.close()
     else openSwitcher(scope)
+    return
+  }
+  if (!event.altKey && event.shiftKey && (event.ctrlKey || event.metaKey) && key === 'n') {
+    if (!selectedProjectId || document.querySelector('dialog[open]')) return
+    event.preventDefault()
+    event.stopPropagation()
+    setReaderNotesOpen(!readerNotesOpen, !readerNotesOpen)
   }
 }, true)
 settingsToggle.addEventListener('click', () => {
@@ -7186,10 +7933,369 @@ automaticWorkingDocumentInput.addEventListener('change', () => {
 timelineOrderButton.addEventListener('click', () => {
   setSessionOrder(sessionOrder === 'oldest-first' ? 'newest-first' : 'oldest-first')
 })
+function shellQuoteCliArg(value: string): string {
+  return /^[A-Za-z0-9_./:@~=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
+}
+
+function formatRemoteStartCommand(spec: { target: string; port?: number; remoteDir?: string; ensureSidecar?: boolean }): string {
+  const parts = ['./remote_start.sh', shellQuoteCliArg(spec.target)]
+  if (spec.port && spec.port !== 43111) parts.push('--port', String(spec.port))
+  if (spec.remoteDir) parts.push('--remote-dir', shellQuoteCliArg(spec.remoteDir))
+  if (spec.ensureSidecar === false) parts.push('--no-ensure-sidecar')
+  return parts.join(' ')
+}
+
+function renderHostsDialog() {
+  const info = currentHostSession
+  if (!info) {
+    hostsToggleLabel.textContent = 'Host: Local'
+    hostsToggle.classList.remove('remote-host')
+    return
+  }
+  const shortLabel = info.label.length > 26 ? `${info.label.slice(0, 25)}…` : info.label
+  hostsToggleLabel.textContent = info.mode === 'remote' ? `Remote: ${shortLabel}` : 'Host: Local'
+  hostsToggle.classList.toggle('remote-host', info.mode === 'remote')
+  hostsCurrentSummary.textContent = info.mode === 'remote'
+    ? `Attached to ${info.target ?? info.label} (remote port ${info.port}) · auto-reconnecting SSH tunnel`
+    : `Local sidecar · port ${info.port}`
+  const matchedCurrent = info.mode === 'remote' && info.target
+    ? info.profiles.find((entry) => entry.target === info.target && entry.port === info.port)
+    : undefined
+  if (info.mode === 'remote' && info.target) {
+    hostsGuideSummary.textContent = `How to reconnect to ${info.label} from any machine`
+    hostsConnectCommand.textContent = formatRemoteStartCommand({
+      target: info.target,
+      port: info.port,
+      remoteDir: matchedCurrent?.remoteDir,
+      ensureSidecar: matchedCurrent?.ensureSidecar ?? true,
+    })
+  } else if (info.localConnectHint) {
+    hostsGuideSummary.textContent = 'How to connect to this machine from another computer'
+    hostsConnectCommand.textContent = formatRemoteStartCommand({
+      target: info.localConnectHint.sshTarget,
+      port: info.localConnectHint.port,
+      remoteDir: info.localConnectHint.repoPath,
+      ensureSidecar: true,
+    })
+  }
+  const currentAlreadySaved = info.mode === 'remote' && info.target ? Boolean(matchedCurrent) : true
+  hostsSaveCurrent.classList.toggle('hidden', currentAlreadySaved)
+  hostsSaveCurrent.disabled = hostsBusy
+  hostsOpenLocal.classList.toggle('hidden', info.mode !== 'remote')
+  hostsOpenLocal.disabled = hostsBusy
+  hostsSaveButton.disabled = hostsBusy
+  if (!info.profiles.length) {
+    hostsList.innerHTML = '<p class="meta">No saved remote hosts yet. Add an SSH host below to attach with one click.</p>'
+    return
+  }
+  hostsList.innerHTML = info.profiles.map((profile: RemoteHostProfile) => {
+    const isCurrent = info.mode === 'remote' && info.target === profile.target && info.port === profile.port
+    const meta = [
+      `${profile.target}:${profile.port}`,
+      profile.ensureSidecar !== false ? 'auto-start' : 'manual sidecar',
+      profile.remoteDir ? compactPath(profile.remoteDir) : null,
+    ].filter(Boolean).join(' · ')
+    return `<div class="hosts-row">
+      <div class="hosts-row-copy">
+        <strong>${esc(profile.label)}${isCurrent ? ' (this window)' : ''}</strong>
+        <span>${esc(meta)}</span>
+      </div>
+      <div class="button-row">
+        <button type="button" class="secondary-button small-button" data-host-open="${esc(profile.id)}" ${hostsBusy ? 'disabled' : ''}>Open window</button>
+        <button type="button" class="secondary-button small-button" data-host-copy="${esc(profile.id)}" title="Copy ./remote_start.sh command for this host">Copy CLI</button>
+        <button type="button" class="secondary-button small-button" data-host-remove="${esc(profile.id)}" ${hostsBusy ? 'disabled' : ''}>Remove</button>
+      </div>
+    </div>`
+  }).join('')
+}
+
+async function loadHostSessionInfo() {
+  try {
+    currentHostSession = await window.gogoagent.hosts.list()
+  } catch {
+    // Keep default label if host IPC is unavailable.
+  }
+  renderHostsDialog()
+}
+
+async function openHostWindowFromUi(id: string, label: string) {
+  if (hostsBusy) return
+  hostsBusy = true
+  hostsStatus.textContent = `Opening window for ${label}…`
+  renderHostsDialog()
+  try {
+    await window.gogoagent.hosts.openWindow(id)
+    hostsStatus.textContent = id === 'local'
+      ? 'Launched Local in a new window.'
+      : `Launched ${label} in a new window (SSH tunnel auto-reconnects).`
+    currentHostSession = await window.gogoagent.hosts.list()
+  } catch (error) {
+    hostsStatus.textContent = `Could not open ${label}: ${(error as Error).message}`
+  } finally {
+    hostsBusy = false
+    renderHostsDialog()
+  }
+}
+
 debugToggle.addEventListener('click', () => {
   void loadDebugState()
   debugDialog.showModal()
 })
+hostsToggle.addEventListener('click', () => {
+  hostsStatus.textContent = ''
+  void loadHostSessionInfo()
+  hostsDialog.showModal()
+})
+hostsOpenLocal.addEventListener('click', () => {
+  void openHostWindowFromUi('local', 'Local')
+})
+hostsCopyCommand.addEventListener('click', async () => {
+  const command = hostsConnectCommand.textContent?.trim()
+  if (!command) return
+  try {
+    await copyText(command)
+    flashButton(hostsCopyCommand, 'Copied')
+    hostsStatus.textContent = 'Copied remote connect command.'
+  } catch (error) {
+    hostsStatus.textContent = `Could not copy command: ${(error as Error).message}`
+  }
+})
+hostsSaveCurrent.addEventListener('click', async () => {
+  if (!currentHostSession?.target || hostsBusy) return
+  hostsBusy = true
+  hostsStatus.textContent = 'Saving host…'
+  renderHostsDialog()
+  try {
+    currentHostSession = await window.gogoagent.hosts.save({
+      target: currentHostSession.target,
+      port: currentHostSession.port,
+      ensureSidecar: true,
+    })
+    hostsStatus.textContent = `Saved ${currentHostSession.target}.`
+  } catch (error) {
+    hostsStatus.textContent = `Could not save host: ${(error as Error).message}`
+  } finally {
+    hostsBusy = false
+    renderHostsDialog()
+  }
+})
+hostsForm.addEventListener('submit', async (event) => {
+  event.preventDefault()
+  if (hostsBusy) return
+  const target = hostsTargetInput.value.trim()
+  if (!target) {
+    hostsTargetInput.focus()
+    return
+  }
+  const port = Number(hostsPortInput.value || 43111)
+  hostsBusy = true
+  hostsStatus.textContent = 'Saving host…'
+  renderHostsDialog()
+  try {
+    currentHostSession = await window.gogoagent.hosts.save({
+      label: hostsLabelInput.value.trim() || undefined,
+      target,
+      port,
+      remoteDir: hostsDirInput.value.trim() || undefined,
+      ensureSidecar: hostsEnsureInput.checked,
+    })
+    hostsLabelInput.value = ''
+    hostsTargetInput.value = ''
+    hostsDirInput.value = ''
+    hostsPortInput.value = '43111'
+    hostsEnsureInput.checked = true
+    hostsStatus.textContent = `Saved ${target}. Click “Open window” to attach.`
+  } catch (error) {
+    hostsStatus.textContent = `Could not save host: ${(error as Error).message}`
+  } finally {
+    hostsBusy = false
+    renderHostsDialog()
+  }
+})
+hostsList.addEventListener('click', async (event) => {
+  const target = event.target
+  if (!(target instanceof Element)) return
+  const copyBtn = target.closest<HTMLButtonElement>('button[data-host-copy]')
+  if (copyBtn?.dataset.hostCopy) {
+    const profile = currentHostSession?.profiles.find((entry) => entry.id === copyBtn.dataset.hostCopy)
+    if (profile) {
+      const command = formatRemoteStartCommand({
+        target: profile.target,
+        port: profile.port,
+        remoteDir: profile.remoteDir,
+        ensureSidecar: profile.ensureSidecar,
+      })
+      try {
+        await copyText(command)
+        flashButton(copyBtn, 'Copied')
+        hostsStatus.textContent = `Copied CLI command for ${profile.label}.`
+      } catch (error) {
+        hostsStatus.textContent = `Could not copy command: ${(error as Error).message}`
+      }
+    }
+    return
+  }
+  if (hostsBusy) return
+  const openBtn = target.closest<HTMLButtonElement>('button[data-host-open]')
+  if (openBtn?.dataset.hostOpen) {
+    const profile = currentHostSession?.profiles.find((entry) => entry.id === openBtn.dataset.hostOpen)
+    if (profile) await openHostWindowFromUi(profile.id, profile.label)
+    return
+  }
+  const removeBtn = target.closest<HTMLButtonElement>('button[data-host-remove]')
+  if (removeBtn?.dataset.hostRemove) {
+    hostsBusy = true
+    hostsStatus.textContent = 'Removing host…'
+    renderHostsDialog()
+    try {
+      currentHostSession = await window.gogoagent.hosts.remove(removeBtn.dataset.hostRemove)
+      hostsStatus.textContent = 'Removed saved host.'
+    } catch (error) {
+      hostsStatus.textContent = `Could not remove host: ${(error as Error).message}`
+    } finally {
+      hostsBusy = false
+      renderHostsDialog()
+    }
+  }
+})
+
+let handoffBusy = false
+let lastHandoffHostId = ''
+let lastHandoffHostLabel = ''
+const HANDOFF_TARGETS_KEY = 'gogoagent.handoffTargets.v1'
+
+function loadSavedHandoffTarget(hostId: string, sourceRepoRoot: string): string | undefined {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HANDOFF_TARGETS_KEY) ?? '{}') as Record<string, string>
+    const key = `${hostId}::${sourceRepoRoot}`
+    return typeof raw[key] === 'string' && raw[key].trim() ? raw[key].trim() : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function saveHandoffTarget(hostId: string, sourceRepoRoot: string, targetRepoRoot: string) {
+  try {
+    const raw = JSON.parse(localStorage.getItem(HANDOFF_TARGETS_KEY) ?? '{}') as Record<string, string>
+    raw[`${hostId}::${sourceRepoRoot}`] = targetRepoRoot
+    const entries = Object.entries(raw).slice(-60)
+    localStorage.setItem(HANDOFF_TARGETS_KEY, JSON.stringify(Object.fromEntries(entries)))
+  } catch {
+    // Ignore storage quota errors.
+  }
+}
+
+function renderHandoffHostOptions() {
+  const profiles = currentHostSession?.profiles ?? []
+  const previous = handoffHostSelect.value
+  if (!profiles.length) {
+    handoffHostSelect.innerHTML = '<option value="">No saved remote hosts yet — click Manage hosts…</option>'
+    handoffHostSelect.disabled = true
+    handoffSubmitButton.disabled = true
+    return
+  }
+  handoffHostSelect.disabled = handoffBusy
+  handoffSubmitButton.disabled = handoffBusy
+  handoffHostSelect.innerHTML = profiles.map((profile) => (
+    `<option value="${esc(profile.id)}">${esc(profile.label)} (${esc(profile.target)}:${profile.port})</option>`
+  )).join('')
+  if (previous && profiles.some((entry) => entry.id === previous)) {
+    handoffHostSelect.value = previous
+  }
+}
+
+function syncSuggestedHandoffTargetDir() {
+  if (!currentDetail) return
+  const hostId = handoffHostSelect.value
+  const remembered = hostId ? loadSavedHandoffTarget(hostId, currentDetail.project.repoRoot) : undefined
+  handoffTargetDirInput.value = remembered ?? compactPath(currentDetail.project.repoRoot)
+}
+
+async function openHandoffDialog() {
+  if (!currentDetail) return
+  handoffStatus.textContent = ''
+  handoffResult.classList.add('hidden')
+  handoffResult.innerHTML = ''
+  handoffOpenRemoteButton.classList.add('hidden')
+  handoffIncludePatch.checked = false
+  lastHandoffHostId = ''
+  lastHandoffHostLabel = ''
+  const project = currentDetail.project
+  handoffWorkstreamSummary.textContent = `${project.name} · ${compactPath(project.repoRoot)}${project.branch ? ` (${project.branch})` : ''} · ${project.sessionCount} recorded sessions`
+  await loadHostSessionInfo()
+  renderHandoffHostOptions()
+  syncSuggestedHandoffTargetDir()
+  handoffDialog.showModal()
+}
+
+handoffHostSelect.addEventListener('change', () => {
+  syncSuggestedHandoffTargetDir()
+})
+
+handoffManageHosts.addEventListener('click', () => {
+  handoffDialog.close()
+  hostsStatus.textContent = ''
+  void loadHostSessionInfo()
+  hostsDialog.showModal()
+})
+
+handoffOpenRemoteButton.addEventListener('click', () => {
+  if (!lastHandoffHostId) return
+  handoffDialog.close()
+  void openHostWindowFromUi(lastHandoffHostId, lastHandoffHostLabel || 'Remote host')
+})
+
+handoffForm.addEventListener('submit', async (event) => {
+  event.preventDefault()
+  if (handoffBusy || !currentDetail) return
+  const hostId = handoffHostSelect.value.trim()
+  const targetRepoRoot = handoffTargetDirInput.value.trim()
+  if (!hostId) {
+    handoffStatus.textContent = 'Add a saved remote host first (click Manage hosts…).'
+    return
+  }
+  if (!targetRepoRoot) {
+    handoffTargetDirInput.focus()
+    return
+  }
+  const profile = currentHostSession?.profiles.find((entry) => entry.id === hostId)
+  handoffBusy = true
+  handoffSubmitButton.disabled = true
+  handoffHostSelect.disabled = true
+  handoffOpenRemoteButton.classList.add('hidden')
+  handoffResult.classList.add('hidden')
+  handoffStatus.textContent = `Exporting & sending "${currentDetail.project.name}" to ${profile?.label ?? 'remote host'}…`
+  try {
+    flushPendingScratchpadSync(currentDetail.project.id)
+    await workspaceUiPatchQueue
+    const result = await window.gogoagent.hosts.sendWorkstream({
+      workstreamId: currentDetail.project.id,
+      hostId,
+      targetRepoRoot,
+      includeUncommittedPatch: handoffIncludePatch.checked,
+    })
+    saveHandoffTarget(hostId, currentDetail.project.repoRoot, targetRepoRoot)
+    lastHandoffHostId = hostId
+    lastHandoffHostLabel = profile?.label ?? profile?.target ?? 'Remote host'
+    handoffStatus.textContent = `Copied "${result.name}" to ${lastHandoffHostLabel} (${result.filesWritten} files).`
+    handoffResult.innerHTML = [
+      `<div><strong>Target repo:</strong> <code>${esc(result.targetRepoRoot)}</code></div>`,
+      `<div><strong>Handoff index:</strong> <code>${esc(result.handoffIndexPath)}</code></div>`,
+      result.hasUncommittedPatch
+        ? `<div><strong>Uncommitted diff:</strong> saved as <code>uncommitted.patch</code> (review &amp; apply with <code>git apply</code>)</div>`
+        : '',
+      `<div>Open the remote window and start AGY, Claude, or Codex — the resume prompt points directly at <code>HANDOFF.md</code> and the copied transcripts/docs.</div>`,
+    ].filter(Boolean).join('')
+    handoffResult.classList.remove('hidden')
+    handoffOpenRemoteButton.classList.remove('hidden')
+  } catch (error) {
+    handoffStatus.textContent = `Could not send workstream: ${(error as Error).message}`
+  } finally {
+    handoffBusy = false
+    renderHandoffHostOptions()
+  }
+})
+
 debugRescanButton.addEventListener('click', () => void rescan())
 window.addEventListener('resize', () => scheduleTerminalFit())
 if ('ResizeObserver' in window) {
@@ -7202,9 +8308,11 @@ setupTerminalEvents()
 updateGlobalLaunchControls()
 
 async function boot() {
+  void loadHostSessionInfo()
   if (await waitForSidecar()) {
     void checkHealth()
     void loadAutoDocumentSettings()
+    await syncWorkspaceUiStateFromSidecar(true)
     await loadExistingTerminals()
     await loadAllProjects()
   } else {
@@ -7214,3 +8322,12 @@ async function boot() {
 
 void boot()
 window.setInterval(() => void checkHealth(), 3000)
+window.setInterval(() => {
+  if (!document.hidden) void syncWorkspaceUiStateFromSidecar(!workspaceUiSyncedOnce)
+}, 30_000)
+window.addEventListener('focus', () => {
+  void syncWorkspaceUiStateFromSidecar(!workspaceUiSyncedOnce)
+})
+window.addEventListener('beforeunload', () => {
+  flushPendingScratchpadSync()
+})
