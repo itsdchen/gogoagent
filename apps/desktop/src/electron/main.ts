@@ -34,6 +34,15 @@ if (screenshotDirectory) {
   if (process.platform === 'linux' && process.env.GOGOAGENT_CAPTURE_NO_SANDBOX === '1') {
     app.commandLine.appendSwitch('no-sandbox')
   }
+} else if (
+  process.platform === 'linux'
+  && process.env.WAYLAND_DISPLAY
+  && process.env.GOGOAGENT_DISABLE_WAYLAND !== '1'
+) {
+  // Use native Wayland when available so per-monitor HiDPI/external-monitor
+  // scaling matches native terminals instead of freezing under XWayland.
+  app.commandLine.appendSwitch('ozone-platform-hint', 'auto')
+  app.commandLine.appendSwitch('enable-wayland-ime')
 }
 
 ipcMain.handle(SELECT_DIRECTORY_CHANNEL, async (event, defaultPath?: unknown) => {

@@ -88,6 +88,7 @@ declare global {
       }
       focus: () => void
       resize: (cols: number, rows: number) => void
+      refresh?: (start: number, end: number) => void
       scrollToBottom?: () => void
       hasSelection?: () => boolean
       getSelection?: () => string

@@ -3847,6 +3847,11 @@ function ensureTerminalView(record: TerminalSessionRecord) {
     if (event.shiftKey && (key === 'n' || key === 'p' || key === 'l')) {
       return false
     }
+    // Prevent accidental Ctrl+S (XOFF) from freezing PTY output via legacy flow control.
+    if (event.ctrlKey && !event.metaKey && !event.shiftKey && key === 's') {
+      event.preventDefault()
+      return false
+    }
     if (key === 'c' && copyTerminalSelection(view)) {
       event.preventDefault()
       return false
@@ -8298,11 +8303,39 @@ handoffForm.addEventListener('submit', async (event) => {
 
 debugRescanButton.addEventListener('click', () => void rescan())
 window.addEventListener('resize', () => scheduleTerminalFit())
+window.visualViewport?.addEventListener('resize', () => scheduleTerminalFit())
 if ('ResizeObserver' in window) {
   terminalResizeObserver = new ResizeObserver(() => scheduleTerminalFit())
   terminalResizeObserver.observe(terminalCard)
   terminalResizeObserver.observe(terminalHost)
 }
+
+function refitActiveTerminalForDisplayChange() {
+  const activeView = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
+  if (!activeView) return
+  scheduleTerminalFit(activeView)
+  window.setTimeout(() => {
+    const current = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
+    if (!current || current.element.classList.contains('hidden')) return
+    fitTerminalView(current)
+    current.terminal.refresh?.(0, Math.max(0, current.terminal.rows - 1))
+  }, 180)
+}
+
+function watchDevicePixelRatio() {
+  if (typeof window.matchMedia !== 'function') return
+  const dpr = window.devicePixelRatio || 1
+  const query = window.matchMedia(`(resolution: ${dpr}dppx)`)
+  const handleChange = () => {
+    refitActiveTerminalForDisplayChange()
+    watchDevicePixelRatio()
+  }
+  query.addEventListener('change', handleChange, { once: true })
+}
+watchDevicePixelRatio()
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) refitActiveTerminalForDisplayChange()
+})
 
 setupTerminalEvents()
 updateGlobalLaunchControls()
@@ -8327,6 +8360,7 @@ window.setInterval(() => {
 }, 30_000)
 window.addEventListener('focus', () => {
   void syncWorkspaceUiStateFromSidecar(!workspaceUiSyncedOnce)
+  refitActiveTerminalForDisplayChange()
 })
 window.addEventListener('beforeunload', () => {
   flushPendingScratchpadSync()

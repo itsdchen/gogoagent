@@ -109,22 +109,26 @@ function shellArg(value: string) {
 
 function makeTerminalCommand(kind: TerminalKind, input: CreateTerminalInput) {
   const shell = process.env.SHELL || '/bin/bash'
+  const shellName = path.basename(shell)
+  const disableFlowControl = /^(?:bash|zsh|sh|dash|ksh|ash)$/.test(shellName)
+    ? 'stty -ixon 2>/dev/null || true; '
+    : ''
   if (kind === 'shell') {
-    return { command: shell, args: ['-l'], label: path.basename(shell) || 'shell' }
+    return { command: shell, args: ['-l'], label: shellName || 'shell' }
   }
   if (kind === 'claude') {
     const resumeSessionId = input.resumeSessionId?.trim()
     const commandLine = resumeSessionId ? `claude --resume ${shellArg(resumeSessionId)}` : 'claude'
-    return { command: shell, args: ['-lc', commandLine], label: 'claude' }
+    return { command: shell, args: ['-lc', `${disableFlowControl}${commandLine}`], label: 'claude' }
   }
   if (kind === 'agy') {
     const resumeSessionId = input.resumeSessionId?.trim()
     const commandLine = resumeSessionId ? `agy --conversation ${shellArg(resumeSessionId)}` : 'agy'
-    return { command: shell, args: ['-lc', commandLine], label: 'agy' }
+    return { command: shell, args: ['-lc', `${disableFlowControl}${commandLine}`], label: 'agy' }
   }
   const resumeSessionId = input.resumeSessionId?.trim()
   const commandLine = resumeSessionId ? `codex resume ${shellArg(resumeSessionId)}` : 'codex'
-  return { command: shell, args: ['-lc', commandLine], label: 'codex' }
+  return { command: shell, args: ['-lc', `${disableFlowControl}${commandLine}`], label: 'codex' }
 }
 
 function terminalLogRoot() {
