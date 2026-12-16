@@ -20,6 +20,7 @@ export interface TerminalSessionRecord {
   userInteracted?: boolean
   needsInput?: boolean
   bracketedPasteMode?: boolean
+  altScreenMode?: boolean
   exitCode?: number
   startedAt: string
   lastActivityAt?: string
@@ -32,6 +33,9 @@ export interface TerminalSessionRecord {
 interface TerminalSession {
   record: TerminalSessionRecord
   ptyProcess: pty.IPty
+  cols: number
+  rows: number
+  redrawBounceTimer?: ReturnType<typeof setTimeout>
   logStream?: fs.WriteStream
   metadataPath?: string
   closed?: boolean
@@ -61,6 +65,9 @@ export interface CreateTerminalInput {
   workstreamId?: string
   gitBranch?: string
   resumeSessionId?: string
+  readOnlyPlan?: boolean
+  addDirs?: string[]
+  initialPrompt?: string
   cols?: number
   rows?: number
   indexImmediately?: boolean
@@ -102,38 +109,117 @@ function safeCwd(cwd: string | undefined) {
   return os.homedir()
 }
 
-function shellArg(value: string) {
+function shellArgPosix(value: string) {
   if (/^[A-Za-z0-9._:-]+$/.test(value)) return value
   return `'${value.replace(/'/g, "'\\''")}'`
 }
 
-function makeTerminalCommand(kind: TerminalKind, input: CreateTerminalInput) {
-  const shell = process.env.SHELL || '/bin/bash'
-  const shellName = path.basename(shell)
-  const disableFlowControl = /^(?:bash|zsh|sh|dash|ksh|ash)$/.test(shellName)
+function shellArgFish(value: string) {
+  if (/^[A-Za-z0-9._:-]+$/.test(value)) return value
+  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`
+}
+
+function isPosixShellName(shellName: string) {
+  return /^(?:bash|zsh|sh|dash|ksh|ash)$/.test(shellName)
+}
+
+const KNOWN_NON_POSIX_FALLBACK_SHELLS = new Set(['csh', 'tcsh', 'nu', 'elvish', 'pwsh', 'powershell'])
+
+function resolveAgentShell(userShell: string) {
+  const shellName = path.basename(userShell)
+  if (shellName === 'fish') {
+    return { shell: userShell, shellName, quoteArg: shellArgFish }
+  }
+  if (KNOWN_NON_POSIX_FALLBACK_SHELLS.has(shellName)) {
+    const fallback = fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh'
+    return { shell: fallback, shellName: path.basename(fallback), quoteArg: shellArgPosix }
+  }
+  return { shell: userShell, shellName, quoteArg: shellArgPosix }
+}
+
+function sanitizeHeaderField(value: string) {
+  return value.replace(/[\x00-\x1f\x7f\x80-\x9f]+/g, ' ').trim()
+}
+
+export function makeTerminalCommand(kind: TerminalKind, input: CreateTerminalInput) {
+  const userShell = process.env.SHELL || '/bin/bash'
+  const userShellName = path.basename(userShell)
+  if (kind === 'shell') {
+    return { command: userShell, args: ['-l'], label: userShellName || 'shell', displayCommand: `${userShell} -l` }
+  }
+  const { shell, shellName, quoteArg } = resolveAgentShell(userShell)
+  const disableFlowControl = isPosixShellName(shellName)
     ? 'stty -ixon 2>/dev/null || true; '
     : ''
-  if (kind === 'shell') {
-    return { command: shell, args: ['-l'], label: shellName || 'shell' }
+  const rawResumeId = input.resumeSessionId?.trim()
+  if (rawResumeId && (rawResumeId.startsWith('-') || /[\x00-\x1f\x7f]/.test(rawResumeId))) {
+    throw new Error('Invalid resumeSessionId')
   }
+  const resumeSessionId = rawResumeId || undefined
+  const extraDirs = (input.addDirs ?? [])
+    .map((dir) => dir.trim())
+    .filter(Boolean)
+    .map((dir) => `--add-dir ${quoteArg(dir)}`)
+    .join(' ')
+  const initialPrompt = !resumeSessionId ? input.initialPrompt?.trim() : undefined
+
   if (kind === 'claude') {
-    const resumeSessionId = input.resumeSessionId?.trim()
-    const commandLine = resumeSessionId ? `claude --resume ${shellArg(resumeSessionId)}` : 'claude'
-    return { command: shell, args: ['-lc', `${disableFlowControl}${commandLine}`], label: 'claude' }
+    const parts = ['claude']
+    if (resumeSessionId) {
+      parts.push('--resume', quoteArg(resumeSessionId))
+    } else {
+      if (input.readOnlyPlan) parts.push('--permission-mode', 'plan')
+      if (extraDirs) parts.push(extraDirs)
+    }
+    const displayBase = parts.join(' ')
+    if (initialPrompt) parts.push('--', quoteArg(initialPrompt))
+    const commandLine = parts.join(' ')
+    return {
+      command: shell,
+      args: ['-lc', `${disableFlowControl}${commandLine}`],
+      label: 'claude',
+      displayCommand: `${shell} -lc ${disableFlowControl}${displayBase}${initialPrompt ? ' [initial prompt]' : ''}`,
+    }
   }
   if (kind === 'agy') {
-    const resumeSessionId = input.resumeSessionId?.trim()
-    const commandLine = resumeSessionId ? `agy --conversation ${shellArg(resumeSessionId)}` : 'agy'
-    return { command: shell, args: ['-lc', `${disableFlowControl}${commandLine}`], label: 'agy' }
+    const parts = ['agy']
+    if (resumeSessionId) {
+      parts.push('--conversation', quoteArg(resumeSessionId))
+    } else {
+      if (input.readOnlyPlan) parts.push('--mode', 'plan')
+      if (extraDirs) parts.push(extraDirs)
+    }
+    const displayBase = parts.join(' ')
+    if (initialPrompt) parts.push('-i', quoteArg(initialPrompt))
+    const commandLine = parts.join(' ')
+    return {
+      command: shell,
+      args: ['-lc', `${disableFlowControl}${commandLine}`],
+      label: 'agy',
+      displayCommand: `${shell} -lc ${disableFlowControl}${displayBase}${initialPrompt ? ' -i [initial prompt]' : ''}`,
+    }
   }
-  const resumeSessionId = input.resumeSessionId?.trim()
-  const commandLine = resumeSessionId ? `codex resume ${shellArg(resumeSessionId)}` : 'codex'
-  return { command: shell, args: ['-lc', `${disableFlowControl}${commandLine}`], label: 'codex' }
+  const parts = ['codex']
+  if (resumeSessionId) {
+    parts.push('resume', quoteArg(resumeSessionId))
+  } else {
+    if (input.readOnlyPlan) parts.push('-s', 'read-only')
+    if (extraDirs) parts.push(extraDirs)
+  }
+  const displayBase = parts.join(' ')
+  if (initialPrompt) parts.push('--', quoteArg(initialPrompt))
+  const commandLine = parts.join(' ')
+  return {
+    command: shell,
+    args: ['-lc', `${disableFlowControl}${commandLine}`],
+    label: 'codex',
+    displayCommand: `${shell} -lc ${disableFlowControl}${displayBase}${initialPrompt ? ' [initial prompt]' : ''}`,
+  }
 }
 
 function terminalLogRoot() {
   const root = process.env.GOGOAGENT_TERMINAL_LOG_DIR ?? path.join(os.homedir(), '.gogoagent', 'terminal-logs')
-  fs.mkdirSync(root, { recursive: true })
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 })
   return root
 }
 
@@ -158,7 +244,7 @@ function makeTerminalMetadataPath(record: TerminalSessionRecord) {
 function writeTerminalMetadata(session: TerminalSession) {
   if (!session.metadataPath) return
   try {
-    fs.writeFileSync(session.metadataPath, `${JSON.stringify({ version: 1, ...session.record }, null, 2)}\n`)
+    fs.writeFileSync(session.metadataPath, `${JSON.stringify({ version: 1, ...session.record }, null, 2)}\n`, { mode: 0o600 })
   } catch (error) {
     session.record.logError = error instanceof Error ? error.message : String(error)
   }
@@ -184,7 +270,7 @@ function recordTerminalBreadcrumb(
       workstreamId: record.workstreamId,
       status: record.status,
       ...detail,
-    })}\n`)
+    })}\n`, { mode: 0o600 })
   } catch (error) {
     record.logError = error instanceof Error ? error.message : String(error)
   }
@@ -212,12 +298,17 @@ function markTerminalActivity(session: TerminalSession, persist = false) {
   return now
 }
 
-function startTerminalLog(record: TerminalSessionRecord) {
+function startTerminalLog(session: TerminalSession) {
+  const { record } = session
   try {
     record.logPath = makeTerminalLogPath(record)
-    const stream = fs.createWriteStream(record.logPath, { flags: 'a' })
+    const stream = fs.createWriteStream(record.logPath, { flags: 'a', mode: 0o600 })
     stream.on('error', (error) => {
       record.logError = error.message
+      if (session.logStream === stream) {
+        session.logStream = undefined
+      }
+      stream.destroy()
     })
     return stream
   } catch (error) {
@@ -229,10 +320,10 @@ function startTerminalLog(record: TerminalSessionRecord) {
 function terminalLogHeader(record: TerminalSessionRecord) {
   return [
     '\x1b[90mgogoagent terminal log\x1b[0m\r\n',
-    `title: ${record.title}\r\n`,
+    `title: ${sanitizeHeaderField(record.title)}\r\n`,
     `kind: ${record.kind}\r\n`,
-    `cwd: ${compactHomePath(record.cwd, os.homedir())}\r\n`,
-    `command: ${record.command}\r\n`,
+    `cwd: ${sanitizeHeaderField(compactHomePath(record.cwd, os.homedir()))}\r\n`,
+    `command: ${sanitizeHeaderField(record.command)}\r\n`,
     `started: ${record.startedAt}\r\n`,
     '\r\n',
   ].join('')
@@ -268,8 +359,8 @@ function terminalInputBreadcrumbDetail(data: string) {
 
 function visibleTerminalText(data: string) {
   return data
-    .replace(/\x1b\]0;([^\x07]*(?:\x1b(?!\\)[^\x07]*)*)(?:\x07|\x1b\\)/g, '\n$1\n')
-    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '\n')
+    .replace(/\x1b\]0;([^\x07\x1b]*(?:\x1b(?!\\)[^\x07\x1b]*)*)(?:\x07|\x1b\\)/g, '\n$1\n')
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, '\n')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\x1b[PX^_].*?\x1b\\/gs, '')
     .replace(/\x1b[@-_]/g, '')
@@ -350,6 +441,10 @@ function closeTerminalLog(session: TerminalSession) {
 }
 
 function finalizeTerminalSession(session: TerminalSession, exitCode?: number, notify = true) {
+  if (session.redrawBounceTimer) {
+    clearTimeout(session.redrawBounceTimer)
+    session.redrawBounceTimer = undefined
+  }
   if (!session.finalized) {
     session.finalized = true
     session.record.status = 'exited'
@@ -375,17 +470,19 @@ export function hasTerminal(id: string) {
 export function createTerminal(input: CreateTerminalInput) {
   const kind = input.kind ?? 'shell'
   const cwd = safeCwd(input.cwd)
-  const { command, args, label } = makeTerminalCommand(kind, input)
+  const { command, args, label, displayCommand } = makeTerminalCommand(kind, input)
   const now = new Date().toISOString()
   const id = `term-${Date.now()}-${Math.random().toString(16).slice(2)}`
   const title = input.title?.trim() || `${label} · ${path.basename(cwd) || cwd}`
   const workstreamId = input.workstreamId ?? `terminal-workstream-${id}`
 
+  const initialCols = clampTerminalDimension(input.cols, 100)
+  const initialRows = clampTerminalDimension(input.rows, 28)
   const ptyProcess = pty.spawn(command, args, {
     name: 'xterm-256color',
     cwd,
-    cols: clampTerminalDimension(input.cols, 100),
-    rows: clampTerminalDimension(input.rows, 28),
+    cols: initialCols,
+    rows: initialRows,
     env: {
       ...process.env,
       TERM: 'xterm-256color',
@@ -401,7 +498,7 @@ export function createTerminal(input: CreateTerminalInput) {
     workstreamId,
     gitBranch: input.gitBranch,
     resumeSessionId: kind === 'shell' ? undefined : input.resumeSessionId?.trim() || undefined,
-    command: [command, ...args].join(' '),
+    command: displayCommand,
     status: 'running',
     userInteracted: input.indexImmediately === true,
     startedAt: now,
@@ -409,8 +506,8 @@ export function createTerminal(input: CreateTerminalInput) {
     logBytes: 0,
   }
 
-  const session: TerminalSession = { record, ptyProcess }
-  session.logStream = startTerminalLog(record)
+  const session: TerminalSession = { record, ptyProcess, cols: initialCols, rows: initialRows }
+  session.logStream = startTerminalLog(session)
   session.metadataPath = makeTerminalMetadataPath(record)
   appendTerminalLog(session, terminalLogHeader(record))
   writeTerminalMetadata(session)
@@ -427,6 +524,11 @@ export function createTerminal(input: CreateTerminalInput) {
     const lastDisablePaste = data.lastIndexOf('\x1b[?2004l')
     if (lastEnablePaste !== -1 || lastDisablePaste !== -1) {
       record.bracketedPasteMode = lastEnablePaste > lastDisablePaste
+    }
+    const lastEnterAlt = Math.max(data.lastIndexOf('\x1b[?1049h'), data.lastIndexOf('\x1b[?1047h'), data.lastIndexOf('\x1b[?47h'))
+    const lastExitAlt = Math.max(data.lastIndexOf('\x1b[?1049l'), data.lastIndexOf('\x1b[?1047l'), data.lastIndexOf('\x1b[?47l'))
+    if (lastEnterAlt !== -1 || lastExitAlt !== -1) {
+      record.altScreenMode = lastEnterAlt > lastExitAlt
     }
     const lastActivityAt = markTerminalActivity(session)
     session.recentVisibleOutput = appendNeedsInputContext(session.recentVisibleOutput, data)
@@ -512,17 +614,48 @@ export function writeTerminal(id: string, data: string) {
   return interactionRecorded
 }
 
-export function resizeTerminal(id: string, cols: number, rows: number) {
+export function resizeTerminal(id: string, cols: number, rows: number, options: { forceRedraw?: boolean } = {}) {
   const session = terminalSessions.get(id)
   if (!session || session.closed || session.record.status !== 'running') return
-  session.ptyProcess.resize(clampTerminalDimension(cols, 100), clampTerminalDimension(rows, 28))
+  const nextCols = clampTerminalDimension(cols, 100)
+  const nextRows = clampTerminalDimension(rows, 28)
+  if (session.redrawBounceTimer) {
+    clearTimeout(session.redrawBounceTimer)
+    session.redrawBounceTimer = undefined
+  }
+  if (options.forceRedraw && session.cols === nextCols && session.rows === nextRows) {
+    const bounceCols = nextCols > 2 ? nextCols - 1 : nextCols + 1
+    session.cols = bounceCols
+    session.rows = nextRows
+    session.ptyProcess.resize(bounceCols, nextRows)
+    session.redrawBounceTimer = setTimeout(() => {
+      session.redrawBounceTimer = undefined
+      if (session.closed || session.record.status !== 'running') return
+      session.cols = nextCols
+      session.rows = nextRows
+      try {
+        session.ptyProcess.resize(nextCols, nextRows)
+      } catch {
+        // PTY may have exited between bounce ticks.
+      }
+    }, 24)
+    session.redrawBounceTimer.unref()
+    return
+  }
+  session.cols = nextCols
+  session.rows = nextRows
+  session.ptyProcess.resize(nextCols, nextRows)
 }
 
 export function killTerminal(id: string) {
   const session = terminalSessions.get(id)
   if (!session || session.record.status !== 'running') return
   recordTerminalBreadcrumb(session.record, 'kill_requested')
-  session.ptyProcess.kill()
+  try {
+    session.ptyProcess.kill()
+  } catch {
+    // Process may already have exited.
+  }
 }
 
 export function closeTerminal(id: string) {
@@ -530,7 +663,13 @@ export function closeTerminal(id: string) {
   if (!session) return
   session.closed = true
   recordTerminalBreadcrumb(session.record, 'close_requested', { wasRunning: session.record.status === 'running' })
-  if (session.record.status === 'running') session.ptyProcess.kill()
+  if (session.record.status === 'running') {
+    try {
+      session.ptyProcess.kill()
+    } catch {
+      // Process may already have exited.
+    }
+  }
   finalizeTerminalSession(session, undefined, false)
   terminalSessions.delete(id)
   emit({ type: 'closed', payload: { id } })

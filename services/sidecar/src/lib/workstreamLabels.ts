@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -175,7 +175,21 @@ async function load(): Promise<CacheFile> {
       if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object' || Array.isArray(parsed.entries)) {
         throw new Error('Invalid workstream-labels store format')
       }
-      memory = { version: parsed.version ?? WORKSTREAM_LABEL_PROMPT_VERSION, entries: parsed.entries }
+      const forbidden = new Set(['__proto__', 'constructor', 'prototype'])
+      const cleanEntries: Record<string, CacheEntry> = Object.create(null)
+      for (const [id, raw] of Object.entries(parsed.entries)) {
+        if (forbidden.has(id) || !raw || typeof raw !== 'object') continue
+        const entry = raw as Partial<CacheEntry>
+        if (typeof entry.name !== 'string' || !entry.name.trim()) continue
+        cleanEntries[id] = {
+          key: typeof entry.key === 'string' ? entry.key : '',
+          name: entry.name.trim().slice(0, 160),
+          source: entry.source === 'manual' ? 'manual' : entry.source === 'auto' ? 'auto' : undefined,
+          version: typeof entry.version === 'string' ? entry.version : WORKSTREAM_LABEL_PROMPT_VERSION,
+          updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : new Date().toISOString(),
+        }
+      }
+      memory = { version: typeof parsed.version === 'string' ? parsed.version : WORKSTREAM_LABEL_PROMPT_VERSION, entries: cleanEntries }
       if (migratedFromCache) await persist().catch(() => undefined)
       return memory
     } catch (error) {
@@ -185,7 +199,7 @@ async function load(): Promise<CacheFile> {
         await copyFile(sourceFile, `${sourceFile}.corrupt.${Date.now()}`).catch(() => undefined)
       }
     }
-    memory = { version: WORKSTREAM_LABEL_PROMPT_VERSION, entries: {} }
+    memory = { version: WORKSTREAM_LABEL_PROMPT_VERSION, entries: Object.create(null) }
     return memory
   })().finally(() => {
     loadPromise = null
@@ -198,9 +212,14 @@ async function persist() {
   const payload = JSON.stringify(memory, null, 2)
   const operation = persistQueue.then(async () => {
     await mkdir(STATE_DIR, { recursive: true, mode: 0o700 })
-    const tmp = `${STATE_FILE}.${process.pid}.tmp`
-    await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600 })
-    await rename(tmp, STATE_FILE)
+    const tmp = `${STATE_FILE}.${process.pid}.${randomUUID()}.tmp`
+    try {
+      await writeFile(tmp, payload, { encoding: 'utf8', mode: 0o600 })
+      await rename(tmp, STATE_FILE)
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => undefined)
+      throw error
+    }
   })
   persistQueue = operation.catch(() => undefined)
   await operation
@@ -216,13 +235,35 @@ function sessionMessagesForLabel(messages: SessionMessageRecord[]) {
     }))
 }
 
+export interface WorkstreamLabelLookupIndex {
+  sessionById: Map<string, TranscriptParseResult>
+  locationsBySessionId: Map<string, WorkLocationRecord[]>
+}
+
+export function createWorkstreamLabelLookupIndex(
+  sessionResults: TranscriptParseResult[],
+  workLocations: WorkLocationRecord[],
+): WorkstreamLabelLookupIndex {
+  const sessionById = new Map(sessionResults.map((result) => [result.session.id, result]))
+  const locationsBySessionId = new Map<string, WorkLocationRecord[]>()
+  for (const loc of workLocations) {
+    if (loc.evidence !== 'touched' && loc.evidence !== 'inspected') continue
+    for (const sessionId of loc.sessionIds) {
+      const list = locationsBySessionId.get(sessionId) ?? []
+      list.push(loc)
+      locationsBySessionId.set(sessionId, list)
+    }
+  }
+  return { sessionById, locationsBySessionId }
+}
+
 export function buildWorkstreamLabelInput(
   workstream: Project,
   sessionResults: TranscriptParseResult[],
   workLocations: WorkLocationRecord[],
+  lookupIndex?: WorkstreamLabelLookupIndex,
 ): WorkstreamLabelInput {
-  const sessionById = new Map(sessionResults.map((result) => [result.session.id, result]))
-  const sessionSet = new Set(workstream.sessionIds)
+  const sessionById = lookupIndex?.sessionById ?? new Map(sessionResults.map((result) => [result.session.id, result]))
   const sessions = workstream.sessionIds
     .map((sessionId) => sessionById.get(sessionId))
     .filter((result): result is TranscriptParseResult => result !== undefined)
@@ -234,13 +275,29 @@ export function buildWorkstreamLabelInput(
       messages: sessionMessagesForLabel(result.messages),
     }))
 
-  const paths = workLocations
-    .filter((loc) =>
-      (loc.evidence === 'touched' || loc.evidence === 'inspected') &&
-      loc.sessionIds.some((sessionId) => sessionSet.has(sessionId)),
-    )
-    .slice(0, 14)
-    .map((loc) => `${loc.evidence}: ${clip(loc.path, 160)}`)
+  let matchingLocations: WorkLocationRecord[]
+  if (lookupIndex) {
+    const seen = new Set<string>()
+    matchingLocations = []
+    for (const sessionId of workstream.sessionIds) {
+      for (const loc of lookupIndex.locationsBySessionId.get(sessionId) ?? []) {
+        if (seen.has(loc.id)) continue
+        seen.add(loc.id)
+        matchingLocations.push(loc)
+        if (matchingLocations.length >= 14) break
+      }
+      if (matchingLocations.length >= 14) break
+    }
+  } else {
+    const sessionSet = new Set(workstream.sessionIds)
+    matchingLocations = workLocations
+      .filter((loc) =>
+        (loc.evidence === 'touched' || loc.evidence === 'inspected') &&
+        loc.sessionIds.some((sessionId) => sessionSet.has(sessionId)),
+      )
+      .slice(0, 14)
+  }
+  const paths = matchingLocations.map((loc) => `${loc.evidence}: ${clip(loc.path, 160)}`)
 
   return {
     workstreamId: workstream.id,
@@ -335,12 +392,24 @@ export async function applyCachedWorkstreamLabels(
   sessionResults: TranscriptParseResult[],
   workLocations: WorkLocationRecord[],
 ) {
+  const cache = await load()
+  let lookupIndex: WorkstreamLabelLookupIndex | null = null
   for (const workstream of workstreams) {
-    const input = buildWorkstreamLabelInput(workstream, sessionResults, workLocations)
-    const cached = await getCachedWorkstreamLabelEntry(input)
-    if (cached) {
-      workstream.name = cached.name
-      workstream.nameSource = cached.source
+    const entry = cache.entries[workstream.id]
+    if (!entry) continue
+    if (entry.source === 'manual') {
+      workstream.name = entry.name
+      workstream.nameSource = 'manual'
+      continue
+    }
+    if (entry.version !== WORKSTREAM_LABEL_PROMPT_VERSION) continue
+    if (!lookupIndex) {
+      lookupIndex = createWorkstreamLabelLookupIndex(sessionResults, workLocations)
+    }
+    const input = buildWorkstreamLabelInput(workstream, sessionResults, workLocations, lookupIndex)
+    if (entry.key === workstreamLabelCacheKey(input)) {
+      workstream.name = entry.name
+      workstream.nameSource = 'generated'
     }
   }
 }
@@ -397,9 +466,9 @@ export async function labelWorkstreamsWithLlm(args: {
   const runner = args.runner ?? defaultCodexRunner
   const schemaDir = await mkdtemp(path.join(os.tmpdir(), 'gogoagent-workstream-labels-'))
   const schemaPath = path.join(schemaDir, 'schema.json')
-  await writeFile(schemaPath, JSON.stringify(OUTPUT_SCHEMA), 'utf8')
 
   try {
+    await writeFile(schemaPath, JSON.stringify(OUTPUT_SCHEMA), { encoding: 'utf8', mode: 0o600 })
     const raw = await runner({ prompt: buildPrompt(args.inputs), schemaPath })
     const labels = parseLabelResponse(raw)
     for (const input of args.inputs) {

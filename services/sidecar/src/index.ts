@@ -28,6 +28,7 @@ import { decisionPromptFromLog, decisionQuestion } from './lib/decisionPrompt.js
 import { getAllAutoTitles } from './lib/autoTitleStore.js'
 import { getAllRefined, getRefinedForSession } from './lib/refineCache.js'
 import { dryRunRefine, getJob, startRefineJob } from './lib/refineJobs.js'
+import { shutdownAllCodexRunners } from './lib/refineLessons.js'
 import { suggestProjectTitle, type SessionOpener } from './lib/refineTitles.js'
 import { beginScan, endScan, getLastActivity, getState, recordActivity, recordError, runStep, setCount, setPaths } from './lib/state.js'
 import {
@@ -44,12 +45,14 @@ import {
   type CreateTerminalInput,
   type TerminalSessionRecord,
 } from './lib/terminalHost.js'
-import { loadTerminalLogSessions } from './lib/terminalLogs.js'
+import { hydrateTerminalLogSession, loadTerminalLogSessions } from './lib/terminalLogs.js'
 import {
   flushTranscriptCache,
-  getCachedTranscript,
+  lookupCachedTranscript,
+  lookupCachedTranscriptMatching,
   pruneTranscriptCache,
   putCachedTranscript,
+  putIgnoredTranscript,
   stampTranscript,
 } from './lib/transcriptParseCache.js'
 import { clampTitle, compactHomePath, stableId } from './lib/utils.js'
@@ -90,7 +93,22 @@ import {
   importWorkstreamHandoffBundle,
 } from './lib/workstreamHandoff.js'
 import { getMobileGatewayStatus, startMobileGateway, stopMobileGateway, stopMobileGatewayOnExit } from './lib/mobileGateway.js'
+import {
+  auditDirForWorkstream,
+  computeWorkstreamAgentUsage,
+  harnessDisplayName,
+  isCrossCheckSessionTitle,
+  prepareWorkstreamCrossCheckDossier,
+  resolveWorkstreamCrossCheckFindings,
+} from './lib/crossCheckAudit.js'
+import {
+  buildWorkstreamSupervisorHudState,
+  getWorkstreamDeepCheckState,
+  shutdownAllHeadlessDeepChecks,
+  startHeadlessWorkstreamDeepCheck,
+} from './lib/supervisorHudEngine.js'
 import type {
+  AgentHarnessKind,
   AttentionItem,
   ArtifactEvidence,
   MessageSearchResponse,
@@ -219,22 +237,20 @@ async function loadTranscripts(): Promise<{ results: TranscriptParseResult[]; fi
         const batch = await Promise.all(
           transcriptFiles.slice(start, start + 16).map(async (filePath) => {
             try {
-              const sessionKey = path.basename(filePath, '.jsonl')
-              const cacheContext = makeTranscriptCacheContextForSession(sessionKey, historyIndex, sessionMeta, todoCounts)
-              const stamp = await stampTranscript(filePath, cacheContext)
-              const cached = await getCachedTranscript(stamp)
-              if (cached) {
-                if (cached.session.id === sessionKey) {
-                  cacheHits += 1
-                  return cached
-                }
-                const actualContext = makeTranscriptCacheContextForSession(cached.session.id, historyIndex, sessionMeta, todoCounts)
-                const actualStamp = await stampTranscript(filePath, actualContext)
-                const actualCached = await getCachedTranscript(actualStamp)
-                if (actualCached) {
-                  cacheHits += 1
-                  return actualCached
-                }
+              const info = await stat(filePath)
+              const cached = await lookupCachedTranscriptMatching(
+                filePath,
+                info.size,
+                info.mtimeMs,
+                (sessionId) => makeTranscriptCacheContextForSession(sessionId, historyIndex, sessionMeta, todoCounts),
+              )
+              if (cached.status === 'hit') {
+                cacheHits += 1
+                return cached.result
+              }
+              if (cached.status === 'ignored') {
+                cacheHits += 1
+                return null
               }
 
               cacheMisses += 1
@@ -246,14 +262,21 @@ async function loadTranscripts(): Promise<{ results: TranscriptParseResult[]; fi
                 parseTranscriptDeps,
               )
               if (result) {
-                await putCachedTranscript(stamp, result)
-                if (result.session.id !== sessionKey) {
-                  const actualContext = makeTranscriptCacheContextForSession(result.session.id, historyIndex, sessionMeta, todoCounts)
-                  const actualStamp = await stampTranscript(filePath, actualContext)
-                  await putCachedTranscript(actualStamp, result)
-                }
+                const actualContext = makeTranscriptCacheContextForSession(result.session.id, historyIndex, sessionMeta, todoCounts)
+                return await putCachedTranscript({
+                  path: filePath,
+                  size: info.size,
+                  mtimeMs: info.mtimeMs,
+                  contextKey: actualContext,
+                }, result)
               }
-              return result
+              await putIgnoredTranscript({
+                path: filePath,
+                size: info.size,
+                mtimeMs: info.mtimeMs,
+                contextKey: 'ignored',
+              })
+              return null
             } catch (error) {
               recordError('parseTranscript', error instanceof Error ? error.message : String(error), filePath)
               return null
@@ -283,16 +306,21 @@ async function loadCodexTranscripts(): Promise<{ results: TranscriptParseResult[
     for (let start = 0; start < files.length; start += 16) {
       parsed.push(...await Promise.all(files.slice(start, start + 16).map(async (filePath) => {
         try {
-          const stamp = await stampTranscript(filePath, 'codex-v1')
-          const cached = await getCachedTranscript(stamp)
-          if (cached) {
+          const stamp = await stampTranscript(filePath, 'codex-v2')
+          const cached = await lookupCachedTranscript(stamp)
+          if (cached.status === 'hit') {
             cacheHits += 1
-            return cached
+            return cached.result
+          }
+          if (cached.status === 'ignored') {
+            cacheHits += 1
+            return null
           }
           cacheMisses += 1
           const result = await parseCodexTranscript(filePath, parseTranscriptDeps)
-          if (result) await putCachedTranscript(stamp, result)
-          return result
+          if (result) return await putCachedTranscript(stamp, result)
+          await putIgnoredTranscript(stamp)
+          return null
         } catch (error) {
           recordError('parseCodexTranscript', error instanceof Error ? error.message : String(error), filePath)
           return null
@@ -359,7 +387,10 @@ function findNativeTranscriptForTerminal(
       && candidate.session.agentKind === 'agy'
       && candidate.session.projectId === terminalResult.session.projectId
       && normalizedPathKey(candidate.session.cwd) === terminalCwd
-      && terminalResult.messages.some((message) => message.text.includes(candidate.session.id))
+      && (
+        terminalResult.mentionedUuids?.includes(candidate.session.id.toLowerCase())
+        || terminalResult.messages.some((message) => message.text.includes(candidate.session.id))
+      )
     ))
     if (linkedResult) return linkedResult
   }
@@ -503,9 +534,18 @@ interface SnapshotGeneration {
 }
 
 let scanInFlight: Promise<SnapshotGeneration> | null = null
+let scanInFlightSeq = -1
 let snapshotCache: SnapshotGeneration | null = null
+let snapshotInvalidationSeq = 0
+const deepCheckRouteReservations = new Set<string>()
+function invalidateSnapshotCache() {
+  snapshotInvalidationSeq += 1
+  snapshotCache = null
+}
 const decisionReceipts = new Map<string, Omit<TerminalDecisionReceipt, 'terminalStatus'>>()
-const SNAPSHOT_CACHE_MS = Number(process.env.GOGOAGENT_SNAPSHOT_CACHE_MS ?? 1000)
+const SNAPSHOT_CACHE_MS = Number(process.env.GOGOAGENT_SNAPSHOT_CACHE_MS ?? 5000)
+const DETAIL_SNAPSHOT_CACHE_MS = SNAPSHOT_CACHE_MS > 0 ? Math.max(SNAPSHOT_CACHE_MS, 30_000) : 0
+const HUD_SNAPSHOT_CACHE_MS = SNAPSHOT_CACHE_MS > 0 ? Math.max(SNAPSHOT_CACHE_MS, 30_000) : 0
 
 function terminalKindLabel(kind: TerminalSessionRecord['kind']) {
   if (kind === 'claude') return 'Claude'
@@ -606,21 +646,26 @@ addTerminalEventListener((event) => {
     terminalWorkstreamById.delete(event.payload.id)
   }
   if (event.type === 'exit' || event.type === 'closed' || (event.type === 'data' && event.payload.needsInputChanged)) {
-    snapshotCache = null
+    invalidateSnapshotCache()
   }
 })
 
-async function buildSnapshotGeneration(force = false, allowStale = false): Promise<SnapshotGeneration> {
+async function buildSnapshotGeneration(force = false, allowStale = false, maxAgeMs = SNAPSHOT_CACHE_MS): Promise<SnapshotGeneration> {
   // Coalesce concurrent scans so /snapshot, /debug/rescan, etc. don't all
   // re-walk the filesystem in parallel.
   if (
     !force &&
     snapshotCache &&
-    (allowStale || Date.now() - snapshotCache.builtAt < SNAPSHOT_CACHE_MS)
+    (allowStale || Date.now() - snapshotCache.builtAt < maxAgeMs)
   ) {
     return snapshotCache
   }
-  if (scanInFlight) return scanInFlight
+  while (scanInFlight) {
+    if (!force && scanInFlightSeq === snapshotInvalidationSeq) return scanInFlight
+    await scanInFlight.catch(() => undefined)
+  }
+  const startedSeq = snapshotInvalidationSeq
+  scanInFlightSeq = startedSeq
   scanInFlight = (async () => {
     beginScan()
     await setPaths([
@@ -666,6 +711,23 @@ async function buildSnapshotGeneration(force = false, allowStale = false): Promi
       await applyArchivedWorkstreamState(snapshot.workstreams)
       await applyWorkstreamStates(snapshot.workstreams)
       await applyWorkstreamViews(snapshot.workstreams)
+      const sessionByIdForUsage = new Map(snapshot.sessions.map((session) => [session.id, session]))
+      const terminalsByWorkstreamForUsage = new Map<string, TerminalSessionRecord[]>()
+      for (const terminal of terminalRecords()) {
+        if (!terminal.workstreamId) continue
+        const bucket = terminalsByWorkstreamForUsage.get(terminal.workstreamId) ?? []
+        bucket.push(terminal)
+        terminalsByWorkstreamForUsage.set(terminal.workstreamId, bucket)
+      }
+      for (const workstream of snapshot.workstreams) {
+        const wsSessions = workstream.sessionIds
+          .map((id) => sessionByIdForUsage.get(id))
+          .filter((session): session is NonNullable<typeof session> => Boolean(session))
+        workstream.agentUsage = computeWorkstreamAgentUsage(
+          wsSessions,
+          terminalsByWorkstreamForUsage.get(workstream.id) ?? [],
+        )
+      }
       setCount('projects', snapshot.projects.length)
       setCount('sessions', snapshot.sessions.length)
       setCount('artifacts', snapshot.artifacts.length)
@@ -677,7 +739,9 @@ async function buildSnapshotGeneration(force = false, allowStale = false): Promi
         sessionResultById: new Map(sessionResults.map((result) => [result.session.id, result])),
         builtAt: Date.now(),
       }
-      snapshotCache = generation
+      if (snapshotInvalidationSeq === startedSeq) {
+        snapshotCache = generation
+      }
       endScan(true)
       recordActivity(`Scanned ${snapshot.workstreams.length} projects, ${snapshot.sessions.length} sessions`)
       return generation
@@ -688,13 +752,25 @@ async function buildSnapshotGeneration(force = false, allowStale = false): Promi
       throw error
     } finally {
       scanInFlight = null
+      scanInFlightSeq = -1
     }
   })()
   return scanInFlight
 }
 
-async function buildSnapshot(force = false): Promise<SidecarSnapshot> {
-  return (await buildSnapshotGeneration(force)).snapshot
+async function buildSnapshot(force = false, maxAgeMs = SNAPSHOT_CACHE_MS): Promise<SidecarSnapshot> {
+  return (await buildSnapshotGeneration(force, false, maxAgeMs)).snapshot
+}
+
+async function getGenerationForWorkstream(workstreamId: string, maxAgeMs = DETAIL_SNAPSHOT_CACHE_MS): Promise<SnapshotGeneration> {
+  const generation = await buildSnapshotGeneration(false, false, maxAgeMs)
+  if (generation.snapshot.workstreams.some((entry) => entry.id === workstreamId)) {
+    return generation
+  }
+  if (maxAgeMs > SNAPSHOT_CACHE_MS && Date.now() - generation.builtAt >= SNAPSHOT_CACHE_MS) {
+    return buildSnapshotGeneration(true)
+  }
+  return generation
 }
 
 const detailEvidenceRank: Record<ArtifactEvidence, number> = {
@@ -798,7 +874,7 @@ function buildProjectWorkAreas(project: ProjectDetail['project'], locations: Wor
 }
 
 async function buildProjectDetail(projectId: string): Promise<ProjectDetail | null> {
-  const snapshot = await buildSnapshot()
+  const snapshot = (await getGenerationForWorkstream(projectId)).snapshot
   const project = snapshot.workstreams.find((entry) => entry.id === projectId)
   if (!project) return null
 
@@ -903,6 +979,142 @@ async function inspectRepository(rawPath: string) {
   }
 }
 
+const MAX_HYDRATED_SESSIONS = 32
+const hydratedSessionCache = new Map<string, TranscriptParseResult>()
+const hydrationInFlight = new Map<string, Promise<TranscriptParseResult>>()
+const emptyHistoryIndex = new Map<string, never[]>()
+const emptySessionMeta = new Map<string, never>()
+const emptyTodoCounts = new Map<string, number>()
+
+function setHydratedSessionCache(key: string, value: TranscriptParseResult) {
+  hydratedSessionCache.delete(key)
+  hydratedSessionCache.set(key, value)
+  while (hydratedSessionCache.size > MAX_HYDRATED_SESSIONS) {
+    const oldest = hydratedSessionCache.keys().next().value
+    if (oldest === undefined) break
+    hydratedSessionCache.delete(oldest)
+  }
+}
+
+async function hydrateSessionResult(
+  entry: TranscriptParseResult,
+  options: { cache?: boolean } = {},
+): Promise<TranscriptParseResult> {
+  if (entry.contentMode !== 'index' || entry.session.metadataOnly) return entry
+
+  const sourcePath = entry.session.id.startsWith('terminal-')
+    ? (entry.terminalMetadataPath ?? entry.session.transcriptPath)
+    : entry.session.transcriptPath
+  if (!sourcePath) return entry
+
+  let cacheKey: string
+  try {
+    const info = await stat(sourcePath)
+    // For terminal logs, include the .ansi.log stamp too so growing logs invalidate cleanly.
+    let logStamp = ''
+    if (entry.session.id.startsWith('terminal-') && entry.session.transcriptPath && entry.session.transcriptPath !== sourcePath) {
+      const logInfo = await stat(entry.session.transcriptPath).catch(() => null)
+      if (logInfo) logStamp = `::${logInfo.size}:${logInfo.mtimeMs}`
+    }
+    cacheKey = `${entry.session.id}::${sourcePath}::${info.size}:${info.mtimeMs}${logStamp}`
+    const cached = hydratedSessionCache.get(cacheKey)
+    if (cached) {
+      if (options.cache !== false) setHydratedSessionCache(cacheKey, cached)
+      return { ...cached, session: { ...cached.session, ...entry.session } }
+    }
+  } catch {
+    return entry
+  }
+
+  const pending = hydrationInFlight.get(cacheKey)
+  if (pending) {
+    const hydrated = await pending
+    return { ...hydrated, session: { ...hydrated.session, ...entry.session } }
+  }
+
+  const run = (async (): Promise<TranscriptParseResult> => {
+    let full: TranscriptParseResult | null = null
+    try {
+      if (entry.session.id.startsWith('terminal-') && entry.terminalMetadataPath) {
+        full = await hydrateTerminalLogSession(entry.terminalMetadataPath, parseTranscriptDeps)
+      } else if (entry.session.agentKind === 'codex') {
+        full = await parseCodexTranscript(entry.session.transcriptPath, parseTranscriptDeps)
+      } else if (entry.session.agentKind === 'claude' || entry.session.transcriptPath.endsWith('.jsonl')) {
+        full = await parseTranscript(
+          entry.session.transcriptPath,
+          emptyHistoryIndex,
+          emptySessionMeta,
+          emptyTodoCounts,
+          parseTranscriptDeps,
+        )
+      }
+    } catch {
+      return entry
+    }
+
+    if (!full) return entry
+    const hydrated: TranscriptParseResult = {
+      ...full,
+      session: { ...full.session, ...entry.session },
+      contentMode: 'full',
+      ...(entry.mentionedUuids ? { mentionedUuids: entry.mentionedUuids } : {}),
+      ...(entry.terminalMetadataPath ? { terminalMetadataPath: entry.terminalMetadataPath } : {}),
+      ...(entry.terminalResumeSessionId ? { terminalResumeSessionId: entry.terminalResumeSessionId } : {}),
+      ...(entry.terminalEndedAt ? { terminalEndedAt: entry.terminalEndedAt } : {}),
+    }
+    if (options.cache !== false) {
+      setHydratedSessionCache(cacheKey, hydrated)
+    }
+    return hydrated
+  })()
+
+  hydrationInFlight.set(cacheKey, run)
+  try {
+    return await run
+  } finally {
+    if (hydrationInFlight.get(cacheKey) === run) hydrationInFlight.delete(cacheKey)
+  }
+}
+
+async function hydrateSessionResultsForWorkstream(
+  project: Project,
+  sessionResults: TranscriptParseResult[],
+  options: { maxSessions?: number; prioritySessionIds?: string[] } = {},
+): Promise<TranscriptParseResult[]> {
+  const maxSessions = options.maxSessions ?? MAX_HYDRATED_SESSIONS
+  const sessionSet = new Set(project.sessionIds)
+  const matching = sessionResults
+    .filter((entry) => sessionSet.has(entry.session.id))
+    .sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt))
+
+  const ordered: TranscriptParseResult[] = []
+  const seen = new Set<string>()
+  for (const id of options.prioritySessionIds ?? []) {
+    const found = matching.find((entry) => entry.session.id === id)
+    if (found && !seen.has(found.session.id)) {
+      seen.add(found.session.id)
+      ordered.push(found)
+    }
+  }
+  for (const entry of matching) {
+    if (!seen.has(entry.session.id)) {
+      seen.add(entry.session.id)
+      ordered.push(entry)
+    }
+  }
+
+  const toHydrate = ordered.slice(0, maxSessions)
+  const rest = ordered.slice(maxSessions)
+  const hydrated: TranscriptParseResult[] = []
+  for (let start = 0; start < toHydrate.length; start += 4) {
+    const batch = await Promise.all(
+      toHydrate.slice(start, start + 4).map((entry) => hydrateSessionResult(entry)),
+    )
+    hydrated.push(...batch)
+  }
+  return [...hydrated, ...rest]
+}
+
 async function buildSessionDetail(sessionId: string): Promise<SessionDetail | null> {
   // A project detail request establishes the generation shown by the renderer.
   // Session details should reuse it even after the short discovery TTL expires;
@@ -914,13 +1126,14 @@ async function buildSessionDetail(sessionId: string): Promise<SessionDetail | nu
 
   const result = generation.sessionResultById.get(sessionId)
   if (!result) return null
+  const hydrated = await hydrateSessionResult(result)
 
   return {
     session,
-    artifacts: snapshot.artifacts.filter((artifact) => artifact.sessionId === sessionId),
-    messages: result.messages,
+    artifacts: hydrated.artifacts,
+    messages: hydrated.messages,
     relatedClusters: snapshot.clusters.filter((cluster) => cluster.sessionIds.includes(sessionId)),
-    candidates: result.candidates,
+    candidates: hydrated.candidates,
   }
 }
 
@@ -943,18 +1156,31 @@ async function searchMessages(query: string): Promise<MessageSearchResponse> {
 
   const lowerQuery = normalized.toLowerCase()
   const generation = await buildSnapshotGeneration()
-  const results = generation.sessionResults
-    .flatMap((entry) =>
-      entry.messages
-        .filter((message) => message.text.toLowerCase().includes(lowerQuery))
-        .map((message) => ({
+  const ordered = generation.sessionResults
+    .slice()
+    .sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt))
+
+  const matches: MessageSearchResponse['results'] = []
+  for (let start = 0; start < ordered.length; start += 4) {
+    const batch = await Promise.all(
+      ordered.slice(start, start + 4).map((entry) => hydrateSessionResult(entry, { cache: false })),
+    )
+    for (const entry of batch) {
+      for (const message of entry.messages) {
+        if (!message.text.toLowerCase().includes(lowerQuery)) continue
+        matches.push({
           sessionId: entry.session.id,
           messageId: message.id,
           role: message.role,
           timestamp: message.timestamp,
           snippet: makeSnippet(message.text, normalized),
-        })),
-    )
+        })
+      }
+    }
+    if (matches.length >= 250) break
+  }
+
+  const results = matches
     .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
     .slice(0, 100)
 
@@ -1310,7 +1536,7 @@ const server = http.createServer(async (req, res) => {
           rows: typeof body?.rows === 'number' ? body.rows : undefined,
         }
         const terminal = createTerminal(input)
-        snapshotCache = null
+        invalidateSnapshotCache()
         recordActivity(`Started ${terminalKindLabel(terminal.kind)} terminal in ${compactHomePath(terminal.cwd, os.homedir())}`)
         res.writeHead(201, { 'content-type': 'application/json' })
         res.end(JSON.stringify(terminal))
@@ -1362,7 +1588,7 @@ const server = http.createServer(async (req, res) => {
           if (workstreamId) recordLiveWorkstreamActivity({ workstreamId, isUserInput: true })
         }
         if (interactionRecorded) {
-          snapshotCache = null
+          invalidateSnapshotCache()
           recordActivity('Saved terminal interaction to workstream')
         }
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -1382,7 +1608,7 @@ const server = http.createServer(async (req, res) => {
         const text = rawText
           .replace(/\r\n/g, '\n')
           .replace(/\r/g, '\n')
-          .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '')
+          .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, '')
           .trim()
           .slice(0, 4000)
         if (!text) {
@@ -1420,7 +1646,7 @@ const server = http.createServer(async (req, res) => {
           else decisionReceipts.delete(id)
           throw error
         }
-        if (interactionRecorded) snapshotCache = null
+        if (interactionRecorded) invalidateSnapshotCache()
         if (terminal.workstreamId) recordLiveWorkstreamActivity({ workstreamId: terminal.workstreamId, isUserInput: true })
         recordActivity(`Sent reviewed feedback to ${terminalKindLabel(terminal.kind)}`)
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -1432,7 +1658,8 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req)
         const cols = typeof body?.cols === 'number' ? body.cols : 100
         const rows = typeof body?.rows === 'number' ? body.rows : 28
-        resizeTerminal(id, cols, rows)
+        const forceRedraw = body?.forceRedraw === true
+        resizeTerminal(id, cols, rows, { forceRedraw })
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true }))
         return
@@ -1477,7 +1704,7 @@ const server = http.createServer(async (req, res) => {
         workLocations: snapshot.workLocations,
         force,
       })
-      if (status.state === 'done' || status.state === 'error') snapshotCache = null
+      if (status.state === 'done' || status.state === 'error') invalidateSnapshotCache()
       res.writeHead(202, { 'content-type': 'application/json' })
       res.end(JSON.stringify(status))
     } catch (error) {
@@ -1496,7 +1723,7 @@ const server = http.createServer(async (req, res) => {
       res.end(JSON.stringify({ error: 'Job not found' }))
       return
     }
-    if (job.state === 'done' || job.state === 'error') snapshotCache = null
+    if (job.state === 'done' || job.state === 'error') invalidateSnapshotCache()
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify(job))
     return
@@ -1524,7 +1751,7 @@ const server = http.createServer(async (req, res) => {
       await setProjectTitle(workstreamId, label)
       recordActivity(`Renamed project: "${label}"`)
 
-      snapshotCache = null
+      invalidateSnapshotCache()
       const snapshot = await buildSnapshot(true)
       const project = snapshot.workstreams.find((workstream) => workstream.id === workstreamId)
       if (!project) {
@@ -1559,7 +1786,7 @@ const server = http.createServer(async (req, res) => {
         if (typeof body?.[field] === 'string') patch[field] = body[field]
       }
       await setWorkstreamState(workstreamId, patch)
-      snapshotCache = null
+      invalidateSnapshotCache()
       const snapshot = await buildSnapshot(true)
       const project = snapshot.workstreams.find((workstream) => workstream.id === workstreamId)
       if (!project) throw new Error('Updated workstream was not found after rescan')
@@ -1602,9 +1829,10 @@ const server = http.createServer(async (req, res) => {
       const extraDocRoots = existingHandoff
         ? [...agyBrainRoots, path.join(existingHandoff.handoffDir, 'docs')]
         : agyBrainRoots
+      const hydratedSessions = await hydrateSessionResultsForWorkstream(project, generation.sessionResults, { maxSessions: 16 })
       const bundle = await buildWorkstreamHandoffBundle({
         project,
-        sessionResults: generation.sessionResults,
+        sessionResults: hydratedSessions,
         agyBrainRoots: extraDocRoots,
         includeUncommittedPatch: body?.includeUncommittedPatch === true,
       })
@@ -1634,7 +1862,7 @@ const server = http.createServer(async (req, res) => {
         targetRepoRoot,
         projectIdForRoot,
       })
-      snapshotCache = null
+      invalidateSnapshotCache()
       recordActivity(`Imported workstream handoff: ${imported.name}`)
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(imported))
@@ -1650,7 +1878,7 @@ const server = http.createServer(async (req, res) => {
   if (readableFilesMatch && req.method === 'GET') {
     try {
       const workstreamId = decodeURIComponent(readableFilesMatch[1])
-      const generation = await buildSnapshotGeneration()
+      const generation = await getGenerationForWorkstream(workstreamId)
       const project = generation.snapshot.workstreams.find((entry) => entry.id === workstreamId)
       if (!project) {
         res.writeHead(404, { 'content-type': 'application/json' })
@@ -1670,9 +1898,15 @@ const server = http.createServer(async (req, res) => {
         repoAgySessionIds,
       })
       const handoff = await getHandoffRecord(workstreamId)
+      const invLinks = await listInvestigations(workstreamId)
+      const auditRoots = [...new Set([
+        auditDirForWorkstream(workstreamId),
+        ...(invLinks.parent?.parentWorkstreamId ? [auditDirForWorkstream(invLinks.parent.parentWorkstreamId)] : []),
+        ...invLinks.items.filter((it) => it.childWorkstreamId).map((it) => auditDirForWorkstream(it.childWorkstreamId!)),
+      ])]
       const allExtraRoots = handoff
-        ? [handoff.handoffDir, path.join(handoff.handoffDir, 'docs'), path.join(handoff.handoffDir, 'transcripts'), ...agyBrainRoots]
-        : agyBrainRoots
+        ? [handoff.handoffDir, path.join(handoff.handoffDir, 'docs'), path.join(handoff.handoffDir, 'transcripts'), ...auditRoots, ...agyBrainRoots]
+        : [...auditRoots, ...agyBrainRoots]
       const sessionSet = new Set(project.sessionIds)
       const transcriptFiles = generation.snapshot.workLocations
         .filter((location) => (
@@ -1716,7 +1950,7 @@ const server = http.createServer(async (req, res) => {
     try {
       const workstreamId = decodeURIComponent(readWorkstreamFileMatch[1])
       const body = await readJsonBody(req)
-      const generation = await buildSnapshotGeneration()
+      const generation = await getGenerationForWorkstream(workstreamId)
       const project = generation.snapshot.workstreams.find((entry) => entry.id === workstreamId)
       if (!project) {
         res.writeHead(404, { 'content-type': 'application/json' })
@@ -1744,9 +1978,15 @@ const server = http.createServer(async (req, res) => {
         terminal,
       })
       const handoff = await getHandoffRecord(workstreamId)
+      const invLinks = await listInvestigations(workstreamId)
+      const auditRoots = [...new Set([
+        auditDirForWorkstream(workstreamId),
+        ...(invLinks.parent?.parentWorkstreamId ? [auditDirForWorkstream(invLinks.parent.parentWorkstreamId)] : []),
+        ...invLinks.items.filter((it) => it.childWorkstreamId).map((it) => auditDirForWorkstream(it.childWorkstreamId!)),
+      ])]
       const allExtraRoots = handoff
-        ? [handoff.handoffDir, path.join(handoff.handoffDir, 'docs'), path.join(handoff.handoffDir, 'transcripts'), ...agyBrainRoots]
-        : agyBrainRoots
+        ? [handoff.handoffDir, path.join(handoff.handoffDir, 'docs'), path.join(handoff.handoffDir, 'transcripts'), ...auditRoots, ...agyBrainRoots]
+        : [...auditRoots, ...agyBrainRoots]
       const file = await readWorkstreamTextFile({
         selectedPath: typeof body?.path === 'string' ? body.path : '',
         workstreamRoot: project.repoRoot,
@@ -1818,7 +2058,7 @@ const server = http.createServer(async (req, res) => {
   if (documentMatch && (req.method === 'GET' || req.method === 'PATCH' || req.method === 'POST')) {
     try {
       const workstreamId = decodeURIComponent(documentMatch[1])
-      const generation = await buildSnapshotGeneration()
+      const generation = await getGenerationForWorkstream(workstreamId)
       const project = generation.snapshot.workstreams.find((entry) => entry.id === workstreamId)
       if (!project) {
         res.writeHead(404, { 'content-type': 'application/json' })
@@ -1832,7 +2072,11 @@ const server = http.createServer(async (req, res) => {
         return
       }
       if (req.method === 'POST' && documentMatch[2] === 'draft') {
-        const draft = await draftWorkstreamDocument({ project, sessionResults: generation.sessionResults, current })
+        const hydratedSessions = await hydrateSessionResultsForWorkstream(project, generation.sessionResults, {
+          maxSessions: 22,
+          prioritySessionIds: current.sourceSessionIds,
+        })
+        const draft = await draftWorkstreamDocument({ project, sessionResults: hydratedSessions, current })
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify(draft))
         return
@@ -1910,9 +2154,14 @@ const server = http.createServer(async (req, res) => {
             && (turn.role === 'user' || turn.role === 'assistant') && typeof turn.text === 'string'))
           .map((turn) => ({ role: turn.role, text: turn.text.slice(0, 1000) }))
         : []
+      const currentDocument = await getWorkstreamDocument(workstreamId)
+      const hydratedSessions = await hydrateSessionResultsForWorkstream(project, generation.sessionResults, {
+        maxSessions: 22,
+        prioritySessionIds: currentDocument.sourceSessionIds,
+      })
       const answer = await askWorkstreamDocument({
-        project, sessionResults: generation.sessionResults,
-        current: await getWorkstreamDocument(workstreamId), question, mode, section, history,
+        project, sessionResults: hydratedSessions,
+        current: currentDocument, question, mode, section, history,
       })
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(answer))
@@ -1928,7 +2177,7 @@ const server = http.createServer(async (req, res) => {
   if (investigationMatch && (req.method === 'GET' || req.method === 'POST')) {
     try {
       const workstreamId = decodeURIComponent(investigationMatch[1])
-      const snapshot = await buildSnapshot()
+      const snapshot = (await getGenerationForWorkstream(workstreamId)).snapshot
       const project = snapshot.workstreams.find((entry) => entry.id === workstreamId)
       if (!project) {
         res.writeHead(404, { 'content-type': 'application/json' })
@@ -1986,10 +2235,15 @@ const server = http.createServer(async (req, res) => {
           title: `${terminalKindLabel(kind)} · ${item.title}`,
           indexImmediately: true,
         })
-        await markInvestigationStarted(workstreamId, id, childWorkstreamId)
+        try {
+          await markInvestigationStarted(workstreamId, id, childWorkstreamId)
+        } catch (error) {
+          closeTerminal(terminal.id)
+          throw error
+        }
         await putManualWorkstreamLabel(childWorkstreamId, item.title)
         await setWorkstreamState(childWorkstreamId, { goal: item.question, nextAction: 'Investigate this question and report findings to the parent workstream.' })
-        snapshotCache = null
+        invalidateSnapshotCache()
         recordActivity(`Started linked investigation ${item.title}`)
         res.writeHead(201, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ item, terminal }))
@@ -2008,10 +2262,277 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  const crossCheckMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/cross-check\/(dossier|start|findings)$/)
+  if (crossCheckMatch && (req.method === 'POST' || req.method === 'GET')) {
+    try {
+      const workstreamId = decodeURIComponent(crossCheckMatch[1])
+      const action = crossCheckMatch[2]
+      const generation = await buildSnapshotGeneration()
+      const project = generation.snapshot.workstreams.find((entry) => entry.id === workstreamId)
+      if (!project) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Workstream not found' }))
+        return
+      }
+      const workstreamTerminals = terminalRecords().filter((record) => record.workstreamId === workstreamId)
+
+      if (action === 'findings' && req.method === 'GET') {
+        const verifyTerminals = workstreamTerminals
+          .filter((record) =>
+            (record.kind === 'claude' || record.kind === 'codex' || record.kind === 'agy')
+            && isCrossCheckSessionTitle(record.title))
+          .sort((a, b) => (b.lastActivityAt ?? b.startedAt).localeCompare(a.lastActivityAt ?? a.startedAt))
+        const latestTerm = verifyTerminals.find((t) => t.status === 'running') ?? verifyTerminals[0]
+        let rawOutput: string | undefined
+        if (latestTerm) {
+          try {
+            rawOutput = readTerminalLog(latestTerm.id, 131_072).data
+          } catch {
+            // Ignore unreadable terminal log.
+          }
+        }
+        let agyBrainRoots: string[] = []
+        if (latestTerm?.kind === 'agy') {
+          const agySessions = generation.snapshot.sessions.filter((s) =>
+            project.sessionIds.includes(s.id) && s.agentKind === 'agy')
+          const repoAgySessionIds = new Set(generation.snapshot.sessions
+            .filter((s) => s.agentKind === 'agy' && s.projectId === project.repoId && !s.id.startsWith('terminal-'))
+            .map((s) => s.id))
+          agyBrainRoots = (await resolveWorkstreamAgyBrainRoots({
+            project,
+            workstreamTerminals,
+            agySessions,
+            repoAgySessionIds,
+            terminal: latestTerm,
+          })).agyBrainRoots
+        }
+        const hydratedSessions = await hydrateSessionResultsForWorkstream(project, generation.sessionResults, { maxSessions: 10 })
+        const findings = await resolveWorkstreamCrossCheckFindings({
+          workstreamId,
+          sessionResults: hydratedSessions,
+          workstreamSessionIds: project.sessionIds,
+          latestVerifyTerminal: latestTerm
+            ? {
+                id: latestTerm.id,
+                kind: latestTerm.kind as AgentHarnessKind,
+                status: latestTerm.status,
+                startedAt: latestTerm.startedAt,
+                lastActivityAt: latestTerm.lastActivityAt,
+                endedAt: latestTerm.endedAt,
+                rawOutput,
+              }
+            : undefined,
+          agyBrainRoots,
+        })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ findings }))
+        return
+      }
+
+      if (req.method !== 'POST') {
+        res.writeHead(405, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Method not allowed' }))
+        return
+      }
+      const body = await readJsonBody(req)
+      const repoStat = await stat(project.repoRoot).catch(() => null)
+      if (!repoStat?.isDirectory()) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: `Repository directory does not exist on disk: ${project.repoRoot}` }))
+        return
+      }
+      const currentDocument = await getWorkstreamDocument(workstreamId)
+      const requestedKind: AgentHarnessKind | undefined =
+        body?.kind === 'claude' || body?.kind === 'codex' || body?.kind === 'agy' ? body.kind : undefined
+
+      if (action === 'dossier') {
+        const hydratedSessions = await hydrateSessionResultsForWorkstream(project, generation.sessionResults, { maxSessions: 10 })
+        const { preview, prompt } = await prepareWorkstreamCrossCheckDossier({
+          project,
+          sessionResults: hydratedSessions,
+          document: currentDocument,
+          terminals: workstreamTerminals,
+          reviewerKind: requestedKind,
+        })
+        recordActivity(`Prepared cross-check dossier for ${project.name}`)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ preview, prompt }))
+        return
+      }
+
+      if (project.archivedAt) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Restore this archived workstream before starting a live cross-check terminal.' }))
+        return
+      }
+      if (!requestedKind) {
+        res.writeHead(400, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Choose an agent (claude, codex, or agy) to run the cross-check.' }))
+        return
+      }
+      const cols = typeof body?.cols === 'number' ? body.cols : undefined
+      const rows = typeof body?.rows === 'number' ? body.rows : undefined
+      const startKey = `crosscheck:${workstreamId}:${requestedKind}`
+      if (startingInvestigations.has(startKey)) {
+        res.writeHead(409, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Cross-check is already starting for this agent.' }))
+        return
+      }
+      startingInvestigations.add(startKey)
+      try {
+        const hydratedSessions = await hydrateSessionResultsForWorkstream(project, generation.sessionResults, { maxSessions: 10 })
+        const { preview, prompt, auditDir } = await prepareWorkstreamCrossCheckDossier({
+          project,
+          sessionResults: hydratedSessions,
+          document: currentDocument,
+          terminals: workstreamTerminals,
+          reviewerKind: requestedKind,
+        })
+        const terminal = createTerminal({
+          kind: requestedKind,
+          cwd: project.repoRoot,
+          gitBranch: project.branch,
+          workstreamId,
+          title: `${terminalKindLabel(requestedKind)} · Verify (read-only)`,
+          readOnlyPlan: true,
+          addDirs: [auditDir],
+          initialPrompt: prompt,
+          cols,
+          rows,
+          indexImmediately: true,
+        })
+        invalidateSnapshotCache()
+        recordActivity(`Started read-only ${harnessDisplayName(requestedKind)} cross-check in ${project.name}`)
+        res.writeHead(201, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ preview, terminal, prompt }))
+        return
+      } finally {
+        startingInvestigations.delete(startKey)
+      }
+    } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Could not start codebase cross-check', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
+  const hudMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/hud(?:\/(deep-check))?$/)
+  if (hudMatch && (req.method === 'GET' || req.method === 'POST')) {
+    try {
+      const workstreamId = decodeURIComponent(hudMatch[1])
+      const subAction = hudMatch[2]
+      const generation = await buildSnapshotGeneration(false, false, HUD_SNAPSHOT_CACHE_MS)
+      const project = generation.snapshot.workstreams.find((entry) => entry.id === workstreamId)
+      if (!project) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Workstream not found' }))
+        return
+      }
+      const workstreamTerminals = terminalRecords().filter((record) => record.workstreamId === workstreamId)
+
+      if (!subAction && req.method === 'GET') {
+        const agySessions = generation.snapshot.sessions.filter((s) =>
+          project.sessionIds.includes(s.id) && s.agentKind === 'agy')
+        const repoAgySessionIds = new Set(generation.snapshot.sessions
+          .filter((s) => s.agentKind === 'agy' && s.projectId === project.repoId && !s.id.startsWith('terminal-'))
+          .map((s) => s.id))
+        const { agyBrainRoots } = await resolveWorkstreamAgyBrainRoots({
+          project,
+          workstreamTerminals,
+          agySessions,
+          repoAgySessionIds,
+        })
+        const hud = await buildWorkstreamSupervisorHudState({
+          project,
+          sessionResults: generation.sessionResults,
+          terminals: workstreamTerminals,
+          readTerminalLogData: (terminalId, maxBytes) => readTerminalLog(terminalId, maxBytes).data,
+          agyBrainRoots,
+          enableCodexNarrative: true,
+        })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(hud))
+        return
+      }
+
+      if (subAction === 'deep-check' && req.method === 'POST') {
+        if (project.archivedAt) {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ error: 'Restore this archived workstream before running a deep check.' }))
+          return
+        }
+        if (deepCheckRouteReservations.has(workstreamId)) {
+          const currentDeep = await getWorkstreamDeepCheckState(workstreamId)
+          const deepCheck = currentDeep.state.status === 'running'
+            ? currentDeep.state
+            : {
+                status: 'running' as const,
+                reviewerKind: currentDeep.state.reviewerKind,
+                trigger: currentDeep.state.trigger,
+                summary: 'Starting background deep check…',
+                startedAt: new Date().toISOString(),
+              }
+          res.writeHead(202, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ deepCheck }))
+          return
+        }
+        deepCheckRouteReservations.add(workstreamId)
+        try {
+          const repoStat = await stat(project.repoRoot).catch(() => null)
+          if (!repoStat?.isDirectory()) {
+            res.writeHead(400, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: `Repository directory does not exist on disk: ${project.repoRoot}` }))
+            return
+          }
+          const currentDeep = await getWorkstreamDeepCheckState(workstreamId)
+          if (currentDeep.state.status === 'running') {
+            res.writeHead(200, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ deepCheck: currentDeep.state }))
+            return
+          }
+          const body = await readJsonBody(req)
+          const requestedKind: AgentHarnessKind | undefined =
+            body?.kind === 'claude' || body?.kind === 'codex' || body?.kind === 'agy' ? body.kind : undefined
+          const trigger: 'manual' | 'auto_risky_turn' =
+            body?.trigger === 'auto_risky_turn' ? 'auto_risky_turn' : 'manual'
+          const fingerprint = typeof body?.fingerprint === 'string' && body.fingerprint.trim()
+            ? body.fingerprint.trim().slice(0, 48)
+            : undefined
+          const currentDocument = await getWorkstreamDocument(workstreamId)
+          const hydratedSessions = await hydrateSessionResultsForWorkstream(project, generation.sessionResults, { maxSessions: 10 })
+          const deepCheck = await startHeadlessWorkstreamDeepCheck({
+            project,
+            sessionResults: hydratedSessions,
+            document: currentDocument,
+            terminals: workstreamTerminals,
+            reviewerKind: requestedKind,
+            trigger,
+            fingerprint,
+            onActivity: recordActivity,
+          })
+          res.writeHead(202, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ deepCheck }))
+          return
+        } finally {
+          deepCheckRouteReservations.delete(workstreamId)
+        }
+      }
+
+      res.writeHead(405, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Method not allowed' }))
+    } catch (error) {
+      if (error instanceof HttpRequestError || error instanceof URIError) throw error
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Could not compute Supervisor HUD state', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
   const workstreamViewMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/view$/)
   if (workstreamViewMatch && req.method === 'POST') {
     const workstreamId = decodeURIComponent(workstreamViewMatch[1])
-    const snapshot = await buildSnapshot()
+    const snapshot = (await getGenerationForWorkstream(workstreamId)).snapshot
     if (!snapshot.workstreams.some((workstream) => workstream.id === workstreamId && !workstream.archivedAt)) {
       res.writeHead(404, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Workstream not found' }))
@@ -2022,7 +2543,9 @@ const server = http.createServer(async (req, res) => {
       && terminalRecords().some((terminal) => terminal.id === body.terminalId && terminal.workstreamId === workstreamId)
       ? body.terminalId : undefined
     const view = await markWorkstreamViewed(workstreamId, terminalId)
-    snapshotCache = null
+    if (snapshotCache) {
+      await applyWorkstreamViews(snapshotCache.snapshot.workstreams)
+    }
     res.writeHead(200, { 'content-type': 'application/json' })
     res.end(JSON.stringify({ view }))
     return
@@ -2084,7 +2607,7 @@ const server = http.createServer(async (req, res) => {
           resumeSessionId: session.id,
           title: `${terminalKindLabel(kind)} · ${detail.project.name}`,
         })
-        snapshotCache = null
+        invalidateSnapshotCache()
         recordActivity(`Resumed ${terminalKindLabel(kind)} in ${detail.project.name}`)
         res.writeHead(201, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ terminal }))
@@ -2110,7 +2633,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       await archiveWorkstream(workstreamId)
-      snapshotCache = null
+      invalidateSnapshotCache()
       const snapshot = await buildSnapshot(true)
       const project = snapshot.workstreams.find((workstream) => workstream.id === workstreamId)
       if (!project) {
@@ -2140,7 +2663,7 @@ const server = http.createServer(async (req, res) => {
       }
 
       await restoreWorkstream(workstreamId)
-      snapshotCache = null
+      invalidateSnapshotCache()
       const snapshot = await buildSnapshot(true)
       const project = snapshot.workstreams.find((workstream) => workstream.id === workstreamId)
       if (!project) {
@@ -2175,7 +2698,19 @@ const server = http.createServer(async (req, res) => {
       }
       const force = Boolean(body?.force)
       const dryRun = Boolean(body?.dryRun)
-      const sessionResults = generation.sessionResults
+      const targetedSessions = generation.sessionResults.filter((entry) => {
+        const hasLessons = (entry.candidateCounts?.lesson ?? entry.session.lessonCount ?? entry.candidates.filter((c) => c.kind === 'lesson').length) > 0
+        if (!hasLessons) return false
+        if (sessionIds && sessionIds.length > 0) return sessionIds.includes(entry.session.id)
+        return true
+      })
+      const sessionResults: TranscriptParseResult[] = []
+      for (let start = 0; start < targetedSessions.length; start += 4) {
+        const batch = await Promise.all(
+          targetedSessions.slice(start, start + 4).map((entry) => hydrateSessionResult(entry)),
+        )
+        sessionResults.push(...batch)
+      }
       if (dryRun) {
         const preview = await dryRunRefine({ sessionResults, sessionIds, force })
         res.writeHead(200, { 'content-type': 'application/json' })
@@ -2237,6 +2772,14 @@ const server = http.createServer(async (req, res) => {
         if (includeArchived) return true
         return !project.archivedAt
       })
+      const pinnedIds = (await getWorkspaceUiState()).pinnedWorkstreamIds
+      const pinnedRanks = new Map(pinnedIds.map((id, index) => [id, index]))
+      projects.sort((a, b) => {
+        const aRank = pinnedRanks.get(a.id) ?? Number.POSITIVE_INFINITY
+        const bRank = pinnedRanks.get(b.id) ?? Number.POSITIVE_INFINITY
+        if (aRank !== bRank) return aRank - bRank
+        return b.lastUpdatedAt.localeCompare(a.lastUpdatedAt)
+      })
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ projects }))
     } catch (error) {
@@ -2280,7 +2823,7 @@ const server = http.createServer(async (req, res) => {
       const savedLabel = await putSuggestedWorkstreamLabel(labelInput, suggestion.name)
       if (!savedLabel) throw new Error('Suggested title was too short')
       await setProjectTitle(projectId, null)
-      snapshotCache = null
+      invalidateSnapshotCache()
       recordActivity(`Suggested title: "${savedLabel}"`)
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ ok: true, projectId, ...suggestion, name: savedLabel }))
@@ -2299,7 +2842,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req)
         const title = typeof body?.title === 'string' ? body.title : null
         await setProjectTitle(projectId, title)
-        snapshotCache = null
+        invalidateSnapshotCache()
         recordActivity(title ? `Renamed project: "${title.trim()}"` : `Cleared project title`)
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, projectId, title: title?.trim() || null }))
@@ -2334,7 +2877,7 @@ const server = http.createServer(async (req, res) => {
         const body = await readJsonBody(req)
         const title = typeof body?.title === 'string' ? body.title : null
         await setSessionTitle(sessionId, title)
-        snapshotCache = null
+        invalidateSnapshotCache()
         recordActivity(title ? `Renamed session: "${title.trim()}"` : `Cleared session title`)
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, sessionId, title: title?.trim() || null }))
@@ -2396,6 +2939,7 @@ async function runScheduledAutoDocumentTick() {
     await runAutoDocumentPass({
       workstreams: generation.snapshot.workstreams,
       sessionResults: generation.sessionResults,
+      hydrateSession: (entry) => hydrateSessionResult(entry),
       onActivity: recordActivity,
     })
   } catch (error) {
@@ -2418,6 +2962,10 @@ async function startServer() {
   }
 
   // Bind explicitly to loopback so the sidecar is never reachable off-host.
+  server.on('error', (error: NodeJS.ErrnoException) => {
+    console.error(`[gogoagent/sidecar] server error on 127.0.0.1:${port}: ${error.message}`)
+    process.exit(1)
+  })
   server.listen(port, '127.0.0.1', () => {
   try {
     // Do this only after binding succeeds. A second sidecar that loses the
@@ -2447,8 +2995,11 @@ function shutdown(signal: NodeJS.Signals) {
     clearInterval(autoDocumentTimer)
     autoDocumentTimer = null
   }
-  void flushAutoDocumentStore()
+  const flushAutoDoc = flushAutoDocumentStore().catch(() => undefined)
+  const flushTranscripts = flushTranscriptCache({ force: true }).catch(() => undefined)
   stopMobileGatewayOnExit()
+  shutdownAllCodexRunners()
+  shutdownAllHeadlessDeepChecks()
   shutdownAllTerminals()
   for (const sse of [...activeSseResponses]) {
     try {
@@ -2458,15 +3009,19 @@ function shutdown(signal: NodeJS.Signals) {
     }
   }
   activeSseResponses.clear()
-  const removeToken = unlink(authTokenPath).catch(() => undefined)
+  const cleanup = Promise.all([
+    flushAutoDoc,
+    flushTranscripts,
+    unlink(authTokenPath).catch(() => undefined),
+  ])
   server.close(() => {
-    void removeToken.finally(() => process.exit(0))
+    void cleanup.finally(() => process.exit(0))
   })
   server.closeAllConnections?.()
   // If keep-alive connections prevent server.close from completing, force
   // exit after a short grace period so we always release the port.
   setTimeout(() => {
-    void removeToken.finally(() => process.exit(0))
+    void cleanup.finally(() => process.exit(0))
   }, 1500).unref()
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'))

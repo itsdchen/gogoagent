@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { copyFile, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { constants as fsConstants } from 'node:fs'
+import { copyFile, mkdir, open, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { promisify } from 'node:util'
@@ -78,7 +79,50 @@ function stripAnsi(text: string): string {
 
 function isWithinRoot(targetPath: string, rootPath: string): boolean {
   const rel = path.relative(rootPath, targetPath)
-  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))
+  return rel === '' || (!rel.startsWith(`..${path.sep}`) && rel !== '..' && !path.isAbsolute(rel))
+}
+
+const HANDOFF_SENSITIVE_DIRS = new Set(['.ssh', '.gnupg', '.aws', '.kube', '.gogoagent', '.claude', '.codex', '.gemini'])
+const HANDOFF_SAFE_ENV_RE = /^\.env\.(?:example|sample|template|dist)$/i
+const HANDOFF_SENSITIVE_FILE_RE = /^(?:\.env(?:\..+)?|\.envrc|\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.vault-token|credentials\.json|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?(?:\.pub)?|hosts\.json|sidecar(?:-\d+)?\.token)$/i
+const HANDOFF_SENSITIVE_EXT_RE = /\.(?:pem|key|p12|pfx|jks|p8)$/i
+
+async function resolveHandoffTokenPaths(): Promise<string[]> {
+  if (!process.env.GOGOAGENT_AUTH_TOKEN_FILE) return []
+  const resolved = path.resolve(process.env.GOGOAGENT_AUTH_TOKEN_FILE)
+  const real = await realpath(resolved).catch(() => null)
+  return real && real !== resolved ? [resolved, real] : [resolved]
+}
+
+function isSensitiveHandoffPath(realPath: string, tokenPaths: string[] = [], allowAgentDirs = false): boolean {
+  const resolved = path.resolve(realPath)
+  if (tokenPaths.some((tokenPath) => resolved === tokenPath)) return true
+  const parts = resolved.split(path.sep).filter(Boolean)
+  const lowerParts = parts.map((seg) => seg.toLowerCase())
+  const base = parts[parts.length - 1] ?? ''
+  const lowerBase = base.toLowerCase()
+  if (!allowAgentDirs && lowerParts.some((seg) => HANDOFF_SENSITIVE_DIRS.has(seg))) return true
+  if (allowAgentDirs && lowerParts.some((seg) => seg === '.ssh' || seg === '.gnupg' || seg === '.aws' || seg === '.kube')) return true
+  if (lowerParts.length >= 2 && lowerParts[lowerParts.length - 2] === '.git' && lowerBase === 'config') return true
+  if (HANDOFF_SENSITIVE_FILE_RE.test(base) && !HANDOFF_SAFE_ENV_RE.test(base)) return true
+  if (HANDOFF_SENSITIVE_EXT_RE.test(base)) return true
+  return false
+}
+
+function sanitizeGitRemoteUrl(raw?: string): string | undefined {
+  const trimmed = raw?.trim()
+  if (!trimmed) return undefined
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.username || parsed.password) {
+      parsed.username = ''
+      parsed.password = ''
+      return parsed.toString()
+    }
+  } catch {
+    // Non-URL SCP-style remote (e.g., git@github.com:org/repo.git) has no embedded password.
+  }
+  return trimmed
 }
 
 function expandHomePath(raw: string): string {
@@ -185,14 +229,29 @@ async function runGit(cwd: string, args: string[], maxBuffer = 2 * 1024 * 1024):
 }
 
 async function readUtf8Small(filePath: string, maxBytes: number): Promise<string | null> {
+  let handle: Awaited<ReturnType<typeof open>> | null = null
   try {
-    const info = await stat(filePath)
+    handle = await open(
+      filePath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    )
+    const info = await handle.stat()
     if (!info.isFile() || info.size === 0 || info.size > maxBytes) return null
-    const buf = await readFile(filePath)
+    const buffer = Buffer.allocUnsafe(maxBytes + 1)
+    let offset = 0
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    if (offset === 0 || offset > maxBytes) return null
+    const buf = buffer.subarray(0, offset)
     if (buf.includes(0)) return null
     return new TextDecoder('utf-8', { fatal: true }).decode(buf)
   } catch {
     return null
+  } finally {
+    await handle?.close().catch(() => undefined)
   }
 }
 
@@ -291,9 +350,11 @@ export async function buildWorkstreamHandoffBundle(args: {
   }
 
   // 2. Linked AGY brain docs + any outside-repo Files to read (e.g. homedir docs).
+  const tokenPaths = await resolveHandoffTokenPaths()
   const copiedByRealPath = new Map<string, string>()
   const agyDocs = await collectAgyBrainDocs(agyBrainRoots)
   for (const agyDoc of agyDocs) {
+    if (isSensitiveHandoffPath(agyDoc.filePath, tokenPaths, true)) continue
     const content = await readUtf8Small(agyDoc.filePath, MAX_DOC_BYTES)
     if (content === null) continue
     const rel = uniqueRelativePath(usedRelPaths, 'docs', safeFileName(agyDoc.name, 'doc.md'))
@@ -334,7 +395,7 @@ export async function buildWorkstreamHandoffBundle(args: {
         mappedReadingFiles.push(`handoff:${already}`)
         continue
       }
-      if (copiedByRealPath.size < MAX_DOCS) {
+      if (copiedByRealPath.size < MAX_DOCS && !isSensitiveHandoffPath(real, tokenPaths)) {
         const content = await readUtf8Small(real, MAX_DOC_BYTES)
         if (content !== null) {
           const rel = uniqueRelativePath(usedRelPaths, 'docs', safeFileName(path.basename(real), 'note.md'))
@@ -423,7 +484,7 @@ export async function buildWorkstreamHandoffBundle(args: {
       name: project.name,
       sourceRepoRoot: project.repoRoot,
       branch: project.branch,
-      gitRemote: gitRemoteRaw?.trim() || undefined,
+      gitRemote: sanitizeGitRemoteUrl(gitRemoteRaw),
       gitHead: gitHeadRaw?.trim() || undefined,
       firstStartedAt: project.firstStartedAt,
       lastUpdatedAt: project.lastUpdatedAt,

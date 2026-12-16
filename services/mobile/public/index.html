@@ -85,19 +85,19 @@
               <h2 id="detail-title">Workstream</h2>
               <span id="workspace-connection" class="connection" role="status">Connecting</span>
             </div>
-            <button id="continue-button" class="workspace-button" type="button" disabled>Continue</button>
-            <button id="context-button" class="workspace-button" type="button">Context</button>
+            <button id="continue-button" class="workspace-button" type="button" aria-haspopup="dialog" disabled>Continue</button>
+            <button id="context-button" class="workspace-button" type="button" aria-haspopup="dialog">Context</button>
           </header>
           <p id="detail-update" class="muted small" hidden></p>
           <p id="workspace-empty" class="empty-card" hidden>No terminals in this workstream. Open Context to review its state.</p>
           <section id="terminal-panel" class="terminal-panel" aria-labelledby="terminal-title" hidden>
             <div class="terminal-heading">
-              <button id="switch-agent-button" class="agent-switcher" type="button" aria-label="Switch agent">
+              <button id="switch-agent-button" class="agent-switcher" type="button" aria-haspopup="dialog">
                 <span id="terminal-kind" class="eyebrow"></span>
-                <span id="terminal-title">Terminal</span><span aria-hidden="true"> ▾</span>
+                <span id="terminal-title">Terminal</span><span aria-hidden="true"> ▾</span><span class="sr-only">, switch agent</span>
               </button>
               <span id="terminal-status" class="pill"></span>
-              <button id="display-button" class="workspace-button" type="button" aria-label="Terminal display settings">Aa</button>
+              <button id="display-button" class="workspace-button" type="button" aria-haspopup="dialog" aria-label="Terminal display settings">Aa</button>
             </div>
             <section id="decision-card" class="decision-card" aria-labelledby="decision-title" hidden>
               <div class="decision-heading"><span class="decision-dot" aria-hidden="true"></span><h3 id="decision-title">Waiting for your decision</h3></div>
@@ -128,7 +128,7 @@
                 <button id="next-agent-button" class="text-button" type="button" hidden>Next waiting →</button>
               </div>
               <div class="composer-row">
-                <textarea id="feedback-text" name="feedback" rows="1" maxlength="4000"
+                <textarea id="feedback-text" name="feedback" rows="1" maxlength="4000" enterkeyhint="enter"
                   placeholder="Message this agent…" aria-describedby="terminal-input-help"></textarea>
                 <button id="send-feedback-button" class="primary" type="submit" aria-label="Send to terminal">Send</button>
               </div>

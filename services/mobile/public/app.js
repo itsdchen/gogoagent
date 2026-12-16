@@ -98,6 +98,9 @@ const state = {
   closingSheet: false,
   lastSelection: null,
   switcherSignature: '',
+  attentionSignature: '',
+  workstreamsSignature: '',
+  choicesSignature: '',
   afterSheetClose: null,
   terminalFontSize: 11,
   separateOutput: true,
@@ -195,7 +198,7 @@ function showList() {
 }
 
 function openSheet(dialog) {
-  if (!state.selectedProjectId) return
+  if (!state.selectedProjectId || dialog.open || sheets.some((sheet) => sheet.open)) return
   elements.feedbackText.blur()
   if (dialog === elements.agentsDialog) renderTerminals()
   history.pushState({ ...history.state, sheet: dialog.id }, '')
@@ -216,9 +219,10 @@ function closeSheet(afterClose = null) {
 }
 
 function setConnection(message, kind = '') {
+  const cls = `connection ${kind}`
   for (const element of [elements.connectionStatus, elements.workspaceConnection]) {
-    element.textContent = message
-    element.className = `connection ${kind}`
+    if (element.textContent !== message) element.textContent = message
+    if (element.className !== cls) element.className = cls
   }
 }
 
@@ -249,14 +253,25 @@ function setTerminalFontSize(size) {
 }
 
 async function api(path, options = {}) {
-  const response = await fetch(path, {
-    credentials: 'same-origin',
-    ...options,
-    headers: {
-      ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
-      ...(options.headers || {}),
-    },
-  })
+  const controller = new AbortController()
+  const timeout = window.setTimeout(() => controller.abort(), 10_000)
+  let response
+  try {
+    response = await fetch(path, {
+      credentials: 'same-origin',
+      signal: controller.signal,
+      ...options,
+      headers: {
+        ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(options.headers || {}),
+      },
+    })
+  } catch (error) {
+    if (error?.name === 'AbortError') throw new Error('Request timed out')
+    throw error
+  } finally {
+    window.clearTimeout(timeout)
+  }
   const payload = await response.json().catch(() => ({}))
   if (response.status === 401 && path !== '/api/pair') {
     showPairing({ reason: 'Your pairing session expired. Pair this phone again to continue.' })
@@ -286,6 +301,7 @@ function showPairing(options = {}) {
   state.logLoaded = false
   state.projectLoadState = 'idle'
   state.closingSheet = false
+  state.afterSheetClose = null
   sheets.forEach((sheet) => { if (sheet.open) sheet.close() })
   if (history.state?.sheet || history.state?.workspace) {
     history.replaceState({}, '')
@@ -374,6 +390,17 @@ function renderAttention() {
   const exited = state.attention.filter((item) => item.kind === 'agent_exited')
   elements.exitedAgents.hidden = exited.length === 0
   elements.exitedCount.textContent = String(exited.length)
+  elements.attentionCount.textContent = String(attention.length)
+  elements.attentionCount.dataset.empty = String(attention.length === 0)
+  const attentionSig = JSON.stringify({
+    exited: exited.map((item) => {
+      const terminal = terminalById.get(item.terminalId)
+      return [item.workstreamId, item.terminalId, item.title, item.reason, item.since, terminal?.exitCode]
+    }),
+    attention: attention.map((item) => [item.workstreamId, item.terminalId, item.kind, item.priority, item.title, item.question, item.reason, item.since]),
+  })
+  if (attentionSig === state.attentionSignature) return
+  state.attentionSignature = attentionSig
   elements.exitedList.replaceChildren()
   for (const item of exited) {
     const terminal = terminalById.get(item.terminalId)
@@ -389,7 +416,6 @@ function renderAttention() {
     ))
   }
   elements.attentionList.replaceChildren()
-  elements.attentionCount.textContent = String(attention.length)
   if (!attention.length) {
     elements.attentionList.append(emptyCard('Nothing needs your attention right now.'))
     return
@@ -407,17 +433,26 @@ function renderAttention() {
 }
 
 function renderWorkstreams() {
-  elements.workstreamList.replaceChildren()
   const projects = state.projects.filter((project) => !project.archivedAt)
-  if (!projects.length) {
-    elements.workstreamList.append(emptyCard('No workstreams have been discovered yet.'))
-    return
-  }
-  for (const project of projects) {
+  const rows = projects.map((project) => {
     const active = state.terminals.filter((terminal) => terminal.workstreamId === project.id && terminal.status === 'running')
     const activeCount = active.length
     const waitingCount = active.filter((terminal) => terminal.needsInput).length
     const activity = waitingCount ? 'waiting' : activeCount ? 'active' : 'idle'
+    return { project, activeCount, waitingCount, activity }
+  })
+  const wsSig = JSON.stringify(rows.map(({ project, activeCount, waitingCount, activity }) => [
+    project.id, project.name, project.state?.currentState || project.repoRoot || '',
+    activity, activeCount, waitingCount, Boolean(project.newSinceLastView), project.lastUpdatedAt,
+  ]))
+  if (wsSig === state.workstreamsSignature) return
+  state.workstreamsSignature = wsSig
+  elements.workstreamList.replaceChildren()
+  if (!rows.length) {
+    elements.workstreamList.append(emptyCard('No workstreams have been discovered yet.'))
+    return
+  }
+  for (const { project, activeCount, waitingCount, activity } of rows) {
     const status = waitingCount
       ? `${waitingCount} waiting`
       : activeCount
@@ -590,13 +625,26 @@ function renderQuickChoices(terminal) {
   const prompt = state.decision?.waiting && terminal?.needsInput ? state.decision.prompt : null
   const choices = prompt?.choices || []
   if (prompt && state.submittedDecisions.get(terminal.id) !== prompt.id) state.submittedDecisions.delete(terminal.id)
-  elements.choiceButtons.replaceChildren()
+  const disabled = Boolean(terminal && (state.deliveries.get(terminal.id)?.pending || (prompt && state.submittedDecisions.get(terminal.id) === prompt.id)))
+  const sig = JSON.stringify({
+    terminalId: terminal?.id || '',
+    promptId: prompt?.id || '',
+    choices: choices.map((c) => [c.value, c.label]),
+  })
   elements.quickChoices.hidden = choices.length === 0
+  if (sig === state.choicesSignature) {
+    for (const button of elements.choiceButtons.querySelectorAll('button')) {
+      button.disabled = disabled
+    }
+    return
+  }
+  state.choicesSignature = sig
+  elements.choiceButtons.replaceChildren()
   for (const choice of choices) {
     const button = document.createElement('button')
     button.type = 'button'
     button.className = 'choice-button'
-    button.disabled = Boolean(state.deliveries.get(terminal.id)?.pending || state.submittedDecisions.get(terminal.id) === prompt.id)
+    button.disabled = disabled
     button.textContent = choice.label
     button.addEventListener('click', () => sendResponse(choice.value, button, true, prompt.id))
     elements.choiceButtons.append(button)
@@ -649,9 +697,10 @@ function renderTerminalPanel() {
   elements.terminalPanel.hidden = false
   elements.terminalKind.textContent = `${kindLabel(terminal.kind)} agent`
   elements.terminalTitle.textContent = terminal.title || 'Terminal'
-  elements.terminalStatus.textContent = terminal.needsInput && terminal.status === 'running' && state.decision?.waiting !== false ? 'waiting' : terminal.status
-  elements.terminalStatus.className = `pill ${terminal.status}`
-  const output = state.terminalLog || 'No terminal output has been recorded yet.'
+  const statusLabel = terminal.needsInput && terminal.status === 'running' && state.decision?.waiting !== false ? 'waiting' : terminal.status
+  elements.terminalStatus.textContent = statusLabel
+  elements.terminalStatus.className = `pill ${statusLabel}`
+  const output = state.terminalLog || (state.logLoaded ? 'No terminal output has been recorded yet.' : 'Loading terminal output…')
   renderTerminalOutput(output)
   const delivery = state.deliveries.get(terminal.id)
   const canRespond = terminal.status === 'running' && terminal.kind !== 'shell' && !delivery?.pending
@@ -852,7 +901,9 @@ async function openContinuationReview() {
     if (state.selectedProjectId !== projectId || !elements.continuationDialog.open) return
     state.continuationReview = review
     renderStateEntries(elements.continuationState, review.project.state)
-    elements.continuationRepository.textContent = `Repository: ${review.repository.summary}`
+    const hideNonGit = review.repository.isRepository === false
+    elements.continuationRepository.hidden = hideNonGit
+    elements.continuationRepository.textContent = hideNonGit ? '' : `Repository: ${review.repository.summary}`
     for (const session of review.sessions) {
       const option = document.createElement('option')
       option.value = session.id
@@ -1151,6 +1202,7 @@ elements.stateForm.addEventListener('submit', async (event) => {
   submitButton.disabled = true
   setStatus(elements.stateFormStatus, 'Saving…')
   const projectId = state.selectedProjectId
+  const navVersion = state.navigationVersion
   const capsule = {
     goal: $('state-goal').value.trim(),
     currentState: $('state-current').value.trim(),
@@ -1164,7 +1216,7 @@ elements.stateForm.addEventListener('submit', async (event) => {
       body: JSON.stringify(capsule),
     })
     if (!response.project) throw new Error('The updated workstream was not returned')
-    if (state.selectedProjectId !== projectId) return
+    if (navVersion !== state.navigationVersion || state.selectedProjectId !== projectId || !state.projectDetail) return
     state.projectDetail.project = response.project
     renderStateSummary(state.projectDetail.project)
     elements.stateForm.hidden = true
@@ -1286,4 +1338,15 @@ async function boot() {
 }
 
 window.setInterval(() => refreshDashboard(), 3000)
+window.addEventListener('offline', () => {
+  if (state.paired) setConnection('Offline · waiting for network', 'error')
+})
+window.addEventListener('online', () => {
+  if (state.paired) {
+    setConnection('Reconnecting…')
+    void refreshDashboard(true)
+    if (state.selectedTerminalId) void refreshTerminalLog(state.selectedTerminalId)
+  }
+})
+
 boot()

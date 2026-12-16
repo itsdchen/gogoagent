@@ -1,10 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import { readFileSync } from 'node:fs'
-import { get as httpGet } from 'node:http'
+import { Agent as HttpAgent, get as httpGet, request as httpRequest } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import QRCode from 'qrcode'
-import type { AttentionItem, AutoDocumentSettings, DebugState, HealthResponse, HostSessionInfo, LinkedInvestigation, MessageSearchResponse, RemoteHostProfile, RepositoryState, SessionDetail, SidecarSnapshot, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamHandoffImportResult, WorkstreamReadableFile, WorkstreamState, WorkstreamTextFile, WorkspaceUiState, WorkspaceUiStatePatch } from '@gogoagent/shared'
+import type { ProjectMovePreview, ProjectMoveProgress, ProjectMoveRequest, ProjectMoveResult } from '@gogoagent/shared'
+import type { AgentHarnessKind, AttentionItem, AutoDocumentSettings, CrossCheckDossierPreview, CrossCheckFindingsReport, DebugState, HealthResponse, HostSessionInfo, LinkedInvestigation, MessageSearchResponse, RemoteHostProfile, RepositoryState, SessionDetail, SidecarSnapshot, SupervisorHudDeepCheckState, TerminalDecision, TerminalDecisionReceipt, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamHandoffImportResult, WorkstreamReadableFile, WorkstreamState, WorkstreamSupervisorHudState, WorkstreamTextFile, WorkspaceUiState, WorkspaceUiStatePatch } from '@gogoagent/shared'
 
 type TerminalKind = 'shell' | 'claude' | 'codex' | 'agy'
 
@@ -62,12 +63,14 @@ interface MobileGatewayControl {
 
 const port = Number(process.env.GOGOAGENT_PORT ?? 43111)
 const baseUrl = `http://127.0.0.1:${port}`
+const sidecarHttpAgent = new HttpAgent({ keepAlive: true, maxSockets: 16 })
 const SELECT_DIRECTORY_CHANNEL = 'gogoagent:select-directory'
 const HOSTS_LIST_CHANNEL = 'gogoagent:hosts:list'
 const HOSTS_SAVE_CHANNEL = 'gogoagent:hosts:save'
 const HOSTS_REMOVE_CHANNEL = 'gogoagent:hosts:remove'
 const HOSTS_OPEN_CHANNEL = 'gogoagent:hosts:open'
 const HOSTS_SEND_WORKSTREAM_CHANNEL = 'gogoagent:hosts:send-workstream'
+const SANDBOX_FRAME_CHANNEL = 'gogoagent:frames:register-sandboxed-html'
 const authTokenPath = process.env.GOGOAGENT_AUTH_TOKEN_FILE
   ?? path.join(os.homedir(), '.gogoagent', `sidecar-${port}.token`)
 function readAuthToken() {
@@ -96,18 +99,57 @@ interface SidecarRequestInit {
   body?: unknown
 }
 
+interface SidecarRawResponse {
+  status: number
+  text: string
+}
+
+function sendSidecarRequest(
+  path: string,
+  method: 'GET' | 'POST' | 'PATCH',
+  token: string,
+  payload?: string,
+): Promise<SidecarRawResponse> {
+  return new Promise((resolve, reject) => {
+    const bodyBuffer = payload === undefined ? undefined : Buffer.from(payload, 'utf8')
+    const req = httpRequest({
+      agent: sidecarHttpAgent,
+      hostname: '127.0.0.1',
+      port,
+      path,
+      method,
+      headers: {
+        authorization: `Bearer ${token}`,
+        ...(bodyBuffer === undefined ? {} : {
+          'content-type': 'application/json',
+          'content-length': String(bodyBuffer.length),
+        }),
+      },
+    }, (res) => {
+      const chunks: Buffer[] = []
+      res.on('data', (chunk: Buffer | string) => {
+        chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk)
+      })
+      res.once('end', () => {
+        resolve({
+          status: res.statusCode ?? 0,
+          text: Buffer.concat(chunks).toString('utf8'),
+        })
+      })
+      res.once('error', reject)
+    })
+    req.once('error', reject)
+    if (bodyBuffer !== undefined) req.write(bodyBuffer)
+    req.end()
+  })
+}
+
 async function requestJson<T>(path: string, init: SidecarRequestInit = {}): Promise<T> {
   if (!path.startsWith('/') || path.startsWith('//')) {
     throw new Error(`Invalid sidecar path: ${path}`)
   }
-  const makeRequest = (token: string) => fetch(`${baseUrl}${path}`, {
-    method: init.method ?? 'GET',
-    headers: {
-      authorization: `Bearer ${token}`,
-      ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
-    },
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  })
+  const method = init.method ?? 'GET'
+  const serializedBody = init.body === undefined ? undefined : JSON.stringify(init.body)
 
   if (!authToken) {
     try {
@@ -117,7 +159,7 @@ async function requestJson<T>(path: string, init: SidecarRequestInit = {}): Prom
     }
   }
   const requestToken = authToken
-  let response = await makeRequest(requestToken)
+  let response = await sendSidecarRequest(path, method, requestToken, serializedBody)
   if (response.status === 401) {
     let nextToken = ''
     try {
@@ -127,21 +169,20 @@ async function requestJson<T>(path: string, init: SidecarRequestInit = {}): Prom
     }
     if (nextToken && nextToken !== requestToken) {
       authToken = nextToken
-      await response.body?.cancel().catch(() => undefined)
-      response = await makeRequest(nextToken)
+      response = await sendSidecarRequest(path, method, nextToken, serializedBody)
     }
   }
-  if (!response.ok) {
+  if (response.status < 200 || response.status >= 300) {
     let detail = ''
     try {
-      const payload = await response.json() as { error?: string; detail?: string }
+      const payload = JSON.parse(response.text) as { error?: string; detail?: string }
       detail = payload.detail ?? payload.error ?? ''
     } catch {
       detail = ''
     }
     throw new Error(detail ? `${path} -> ${response.status}: ${detail}` : `${path} -> ${response.status}`)
   }
-  return response.json() as Promise<T>
+  return (response.text ? JSON.parse(response.text) : undefined) as T
 }
 
 async function getSnapshot(): Promise<SidecarSnapshot> {
@@ -342,6 +383,7 @@ contextBridge.exposeInMainWorld('gogoagent', {
   system: {
     homeDirectory: process.env.GOGOAGENT_REMOTE_HOME || os.homedir(),
     remote: process.env.GOGOAGENT_REMOTE_ATTACH === '1',
+    initialWorkstream: process.env.GOGOAGENT_REMOTE_ATTACH === '1' ? process.env.GOGOAGENT_REMOTE_WORKSTREAM : undefined,
   },
   getHealth,
   getSnapshot,
@@ -373,6 +415,10 @@ contextBridge.exposeInMainWorld('gogoagent', {
     selectDirectory: (defaultPath?: string) =>
       ipcRenderer.invoke(SELECT_DIRECTORY_CHANNEL, defaultPath) as Promise<string | null>,
   },
+  frames: {
+    registerSandboxedHtml: (input: { html: string; kind: 'hud' | 'preview-static' | 'preview-scripts' }) =>
+      ipcRenderer.invoke(SANDBOX_FRAME_CHANNEL, input) as Promise<string>,
+  },
   debug: {
     getState: getDebugState,
     rescan,
@@ -392,7 +438,19 @@ contextBridge.exposeInMainWorld('gogoagent', {
     save: (input: { id?: string; label?: string; target: string; port?: number; remoteDir?: string; ensureSidecar?: boolean }) =>
       ipcRenderer.invoke(HOSTS_SAVE_CHANNEL, input) as Promise<HostSessionInfo>,
     remove: (id: string) => ipcRenderer.invoke(HOSTS_REMOVE_CHANNEL, id) as Promise<HostSessionInfo>,
-    openWindow: (id: string) => ipcRenderer.invoke(HOSTS_OPEN_CHANNEL, id) as Promise<{ ok: true }>,
+    openWindow: (id: string, workstreamId?: string) => ipcRenderer.invoke(HOSTS_OPEN_CHANNEL, id, workstreamId) as Promise<{ ok: true }>,
+    previewMove: (workstreamId: string) =>
+      ipcRenderer.invoke('gogoagent:hosts:project-move', { workstreamId }) as Promise<ProjectMovePreview>,
+    moveProject: (input: ProjectMoveRequest) =>
+      ipcRenderer.invoke('gogoagent:hosts:project-move', input) as Promise<ProjectMoveResult>,
+    confirmMoveShortcuts: (receiptId: string, saved: boolean) =>
+      ipcRenderer.send('gogoagent:hosts:move-receipt', receiptId, saved),
+    stopMove: () => ipcRenderer.invoke('gogoagent:hosts:stop-move') as Promise<void>,
+    onMoveProgress: (callback: (progress: ProjectMoveProgress) => void) => {
+      const listener = (_event: Electron.IpcRendererEvent, progress: ProjectMoveProgress) => callback(progress)
+      ipcRenderer.on('gogoagent:hosts:move-progress', listener)
+      return () => { ipcRenderer.removeListener('gogoagent:hosts:move-progress', listener) }
+    },
     sendWorkstream: (input: { workstreamId: string; hostId: string; targetRepoRoot: string; includeUncommittedPatch?: boolean }) =>
       ipcRenderer.invoke(HOSTS_SEND_WORKSTREAM_CHANNEL, input) as Promise<WorkstreamHandoffImportResult>,
   },
@@ -433,6 +491,16 @@ contextBridge.exposeInMainWorld('gogoagent', {
       requestJson<{ removed: true }>(`/workstreams/${encodeURIComponent(id)}/investigations/${encodeURIComponent(itemId)}/remove`, { method: 'POST' }),
     startInvestigation: (id: string, itemId: string, kind: Exclude<TerminalKind, 'shell'>) =>
       requestJson<{ item: LinkedInvestigation; terminal: TerminalSessionRecord }>(`/workstreams/${encodeURIComponent(id)}/investigations/${encodeURIComponent(itemId)}/start`, { method: 'POST', body: { kind } }),
+    prepareCrossCheckDossier: (id: string, kind?: AgentHarnessKind) =>
+      requestJson<{ preview: CrossCheckDossierPreview; prompt: string }>(`/workstreams/${encodeURIComponent(id)}/cross-check/dossier`, { method: 'POST', body: kind ? { kind } : {} }),
+    startCrossCheck: (id: string, kind: AgentHarnessKind, options: { cols?: number; rows?: number } = {}) =>
+      requestJson<{ preview: CrossCheckDossierPreview; terminal: TerminalSessionRecord; prompt: string }>(`/workstreams/${encodeURIComponent(id)}/cross-check/start`, { method: 'POST', body: { kind, cols: options.cols, rows: options.rows } }),
+    getCrossCheckFindings: (id: string) =>
+      requestJson<{ findings: CrossCheckFindingsReport | null }>(`/workstreams/${encodeURIComponent(id)}/cross-check/findings`),
+    getHud: (id: string) =>
+      requestJson<WorkstreamSupervisorHudState>(`/workstreams/${encodeURIComponent(id)}/hud`),
+    runHudDeepCheck: (id: string, input: { kind?: AgentHarnessKind; trigger?: 'manual' | 'auto_risky_turn'; fingerprint?: string } = {}) =>
+      requestJson<{ deepCheck: SupervisorHudDeepCheckState }>(`/workstreams/${encodeURIComponent(id)}/hud/deep-check`, { method: 'POST', body: input }),
     label: (input: { projectIds?: string[]; force?: boolean }) =>
       requestJson<import('@gogoagent/shared').RefineJobStatus>('/workstreams/label', { method: 'POST', body: input }),
     getLabelStatus: (jobId: string) =>
@@ -453,10 +521,17 @@ contextBridge.exposeInMainWorld('gogoagent', {
     },
     readLog: (id: string, maxBytes?: number) =>
       requestJson<TerminalLogReplay>(`${terminalPath(id, 'log')}${maxBytes === undefined ? '' : `?maxBytes=${encodeURIComponent(String(maxBytes))}`}`),
+    getDecision: (id: string) =>
+      requestJson<TerminalDecision>(terminalPath(id, 'decision')),
+    respondDecision: (id: string, input: { text: string; choice?: boolean; decisionId?: string; submit?: boolean }) =>
+      requestJson<{ ok: boolean; submitted: boolean; receipt: TerminalDecisionReceipt | null }>(terminalPath(id, 'respond'), { method: 'POST', body: input }),
     write: (id: string, data: string) =>
       requestJson<void>(terminalPath(id, 'write'), { method: 'POST', body: { data } }),
-    resize: (id: string, cols: number, rows: number) =>
-      requestJson<void>(terminalPath(id, 'resize'), { method: 'POST', body: { cols, rows } }),
+    resize: (id: string, cols: number, rows: number, options?: { forceRedraw?: boolean }) =>
+      requestJson<void>(terminalPath(id, 'resize'), {
+        method: 'POST',
+        body: options?.forceRedraw ? { cols, rows, forceRedraw: true } : { cols, rows },
+      }),
     kill: (id: string) =>
       requestJson<void>(terminalPath(id, 'kill'), { method: 'POST' }),
     close: (id: string) =>

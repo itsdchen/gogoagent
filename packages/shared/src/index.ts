@@ -18,6 +18,186 @@ export interface ProjectRecord {
   lessonCount?: number
 }
 
+export type AgentHarnessKind = 'claude' | 'codex' | 'agy'
+
+export interface WorkstreamAgentUsageEntry {
+  kind: AgentHarnessKind
+  sessionCount: number
+  crossCheckCount?: number
+  messageCount: number
+  toolCallCount: number
+  runningTerminalCount: number
+  lastActiveAt?: string
+}
+
+export interface CrossCheckDossierPreview {
+  workstreamId: string
+  dossierPath: string
+  reportPath: string
+  recommendedAgents: AgentHarnessKind[]
+  primaryBuilder?: AgentHarnessKind
+  languages: Array<{ language: string; files: number; bytes: number }>
+  manifestCount: number
+  bridgeCount: number
+  hotspotCount: number
+  recentClaimCount: number
+  generatedAt: string
+}
+
+export interface CrossCheckDecisionOption {
+  label: string
+  prompt: string
+}
+
+export interface CrossCheckDecisionCard {
+  id: string
+  category: 'fake_done' | 'accretion' | 'compromise'
+  severity: 'high' | 'medium'
+  title: string
+  location?: string
+  proof: string
+  optionA: CrossCheckDecisionOption
+  optionB?: CrossCheckDecisionOption
+}
+
+export interface CrossCheckFindingsReport {
+  workstreamId: string
+  reviewerKind: AgentHarnessKind
+  terminalId?: string
+  status: 'running' | 'ready' | 'exited_without_cards'
+  verdict?: 'issues_found' | 'clean'
+  summary: string
+  cards: CrossCheckDecisionCard[]
+  reportPath?: string
+  updatedAt: string
+}
+
+export type SupervisorHudPhase =
+  | 'waiting_approval'
+  | 'verifying'
+  | 'editing'
+  | 'exploring'
+  | 'claimed_done'
+  | 'idle'
+
+export interface SupervisorHudStep {
+  title: string
+  status: 'done' | 'in_progress' | 'pending'
+}
+
+export interface SupervisorHudMilestone {
+  id: string
+  title: string
+  status: 'done' | 'in_progress' | 'upcoming'
+  details?: string[]
+}
+
+export interface SupervisorHudNarrative {
+  goal: string
+  steps: SupervisorHudMilestone[]
+  source: 'codex' | 'heuristic'
+  updating?: boolean
+  updatedAt: string
+}
+
+export interface SupervisorHudApprovalBrief {
+  terminalId: string
+  agentKind: AgentHarnessKind
+  promptId: string
+  headline: string
+  why?: string
+  impact?: string[]
+  previewKind?: 'command' | 'diff' | 'prompt'
+  question?: string
+  excerpt: string
+  diffOrCommandPreview?: string
+  riskLevel: 'low' | 'medium' | 'high'
+  riskReasons: string[]
+  precedingFailure?: string
+  choices: Array<{ value: string; label: string; shortLabel?: string }>
+  translating?: boolean
+}
+
+export interface SupervisorHudTouchedFile {
+  path: string
+  language: string
+  addedLines: number
+  removedLines: number
+  status: 'verified' | 'edited_after_check' | 'unverified' | 'new_unreferenced'
+  diffPreview?: string
+  lastTouchedAt?: string
+}
+
+export interface SupervisorHudCheckRun {
+  command: string
+  status: 'passed' | 'failed' | 'running'
+  exitCode?: number
+  snippet?: string
+  at: string
+}
+
+export interface SupervisorHudRegressionAlert {
+  id: string
+  source: 'tier1_live' | 'tier2_headless'
+  kind: 'dirty_done' | 'gate_retreat' | 'swallow_after_crash' | 'orphan_accretion' | 'fake_done' | 'accretion' | 'compromise'
+  severity: 'high' | 'medium'
+  title: string
+  location?: string
+  proof: string
+  diffPreview?: string
+  optionA: CrossCheckDecisionOption
+  optionB?: CrossCheckDecisionOption
+  detectedAt: string
+}
+
+export interface SupervisorHudDeepCheckState {
+  status: 'idle' | 'running' | 'clean' | 'issues_found' | 'error'
+  reviewerKind?: AgentHarnessKind
+  trigger?: 'manual' | 'auto_risky_turn'
+  summary?: string
+  startedAt?: string
+  finishedAt?: string
+  reportPath?: string
+}
+
+export interface WorkstreamSupervisorHudState {
+  workstreamId: string
+  workstreamName: string
+  repoRoot: string
+  branch?: string
+  updatedAt: string
+  activeBuilder?: AgentHarnessKind
+  recommendedVerifier: AgentHarnessKind
+  agentUsage: WorkstreamAgentUsageEntry[]
+  narrative?: SupervisorHudNarrative
+  whereWeAre: {
+    phase: SupervisorHudPhase
+    phaseLabel: string
+    currentPrompt?: string
+    latestAction?: string
+    steps: SupervisorHudStep[]
+    unverifiedEditFiles: string[]
+    lastGreenCheck?: { command: string; at: string }
+    unresolvedFailures: Array<{ command: string; snippet: string; at: string }>
+  }
+  whatsGoingOn: {
+    activeApproval: SupervisorHudApprovalBrief | null
+    touchedFiles: SupervisorHudTouchedFile[]
+    recentChecks: SupervisorHudCheckRun[]
+    architecture: {
+      languages: Array<{ language: string; files: number }>
+      manifests: string[]
+      bridgeCount: number
+    }
+  }
+  regressionWatch: {
+    alerts: SupervisorHudRegressionAlert[]
+    deepCheck: SupervisorHudDeepCheckState
+    riskyTurnReadyForAutoCheck: boolean
+    riskyTurnFingerprint?: string
+  }
+}
+
 export interface SessionRecord {
   id: string
   projectId: string
@@ -260,6 +440,44 @@ export interface WorkstreamHandoffBundle {
   files: WorkstreamHandoffFile[]
 }
 
+export interface ProjectMovePreview {
+  root: string
+  members: { id: string; name: string }[]
+  running: number
+  code: number
+  data: number
+  git: number
+  files: number
+  dataFiles: number
+  choices: { path: string; bytes: number; fingerprint: string; tracked?: boolean }[]
+  excluded: string[]
+  omittedGit: { path: string; files: string[] }[]
+  fingerprint: string
+  workingFingerprint: string
+}
+
+export interface ProjectMoveRequest {
+  workstreamId: string
+  fingerprint: string
+  hostId: string
+  target: string
+  scope: 'code' | 'all'
+  include?: { path: string; fingerprint: string }[]
+  acceptOmittedGit?: boolean
+}
+
+export interface ProjectMoveResult {
+  receiptId: string
+  moved: { id: string; remoteId: string }[]
+  target: string
+}
+
+export interface ProjectMoveProgress {
+  message: string
+  percent?: number
+  canStop: boolean
+}
+
 export interface WorkstreamHandoffImportResult {
   workstreamId: string
   handoffDir: string
@@ -398,6 +616,7 @@ export interface Project {
   handoffSourceHost?: string
   handoffImportedAt?: string
   handoffHasPatch?: boolean
+  agentUsage?: WorkstreamAgentUsageEntry[]
 }
 
 export interface ProjectDetail {

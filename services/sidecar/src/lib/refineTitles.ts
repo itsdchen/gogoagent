@@ -71,8 +71,8 @@ export async function suggestProjectTitle(
 ): Promise<SuggestedTitle> {
   const schemaDir = await mkdtemp(path.join(os.tmpdir(), 'gogoagent-title-schema-'))
   const schemaPath = path.join(schemaDir, 'schema.json')
-  await writeFile(schemaPath, JSON.stringify(OUTPUT_SCHEMA), 'utf8')
   try {
+    await writeFile(schemaPath, JSON.stringify(OUTPUT_SCHEMA), { encoding: 'utf8', mode: 0o600 })
     const prompt = buildPrompt(ctx)
     const raw = await runner({ prompt, schemaPath })
     const text = raw.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '')

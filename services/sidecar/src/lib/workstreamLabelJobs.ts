@@ -4,6 +4,7 @@ import type { TranscriptParseResult } from './parseTranscript.js'
 import type { CodexRunner } from './refineLessons.js'
 import {
   buildWorkstreamLabelInput,
+  createWorkstreamLabelLookupIndex,
   getCachedWorkstreamLabel,
   getManualWorkstreamLabel,
   labelWorkstreamsWithLlm,
@@ -11,9 +12,19 @@ import {
   type WorkstreamLabelInput,
 } from './workstreamLabels.js'
 
+const MAX_STORED_JOBS = 50
 const jobs = new Map<string, RefineJobStatus>()
 const activeJobsByKey = new Map<string, RefineJobStatus>()
 const startingJobsByKey = new Map<string, Promise<RefineJobStatus>>()
+
+function storeJob(status: RefineJobStatus) {
+  jobs.set(status.jobId, status)
+  while (jobs.size > MAX_STORED_JOBS) {
+    const oldest = jobs.keys().next().value
+    if (oldest === undefined) break
+    jobs.delete(oldest)
+  }
+}
 
 function makeStatus(total: number): RefineJobStatus {
   return {
@@ -51,8 +62,9 @@ async function prepareWorkstreamLabelJob(
   args: StartWorkstreamLabelJobArgs,
   jobKey: string,
 ): Promise<RefineJobStatus> {
+  const lookupIndex = createWorkstreamLabelLookupIndex(args.sessionResults, args.workLocations)
   const allInputs = args.workstreams.map((workstream) =>
-    buildWorkstreamLabelInput(workstream, args.sessionResults, args.workLocations),
+    buildWorkstreamLabelInput(workstream, args.sessionResults, args.workLocations, lookupIndex),
   )
 
   const uncached: WorkstreamLabelInput[] = []
@@ -68,7 +80,7 @@ async function prepareWorkstreamLabelJob(
   status.skipped = allInputs.length - uncached.length
   status.processed = status.skipped
   status.generated = 0
-  jobs.set(status.jobId, status)
+  storeJob(status)
 
   if (uncached.length === 0) {
     status.state = 'done'

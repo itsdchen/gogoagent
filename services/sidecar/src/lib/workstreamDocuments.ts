@@ -103,15 +103,17 @@ async function persistStore(nextStore: Record<string, WorkstreamDocument>) {
   }
 }
 
+const FORBIDDEN_DOC_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
 async function load() {
   if (documents) return documents
   if (loadPromise) return loadPromise
   loadPromise = (async () => {
     try {
       const parsed = JSON.parse(await readFile(file, 'utf8')) as { entries?: Record<string, WorkstreamDocument> }
-      const loaded: Record<string, WorkstreamDocument> = {}
+      const loaded: Record<string, WorkstreamDocument> = Object.create(null)
       for (const [id, raw] of Object.entries(parsed.entries ?? {})) {
-        if (!raw || typeof raw !== 'object') continue
+        if (FORBIDDEN_DOC_KEYS.has(id) || !raw || typeof raw !== 'object') continue
         const revision = Number.isSafeInteger(raw.revision) && raw.revision >= 0 ? raw.revision : 0
         const updatedBy = raw.updatedBy === 'auto' || raw.updatedBy === 'manual' ? raw.updatedBy : undefined
         const hasManualEdits = typeof raw.hasManualEdits === 'boolean'
@@ -138,9 +140,9 @@ async function load() {
         console.error(`[gogoagent/sidecar] failed to read ${file}: ${error instanceof Error ? error.message : String(error)}`)
         await copyFile(file, `${file}.corrupt.${Date.now()}`).catch(() => undefined)
       }
-      documents = {}
+      documents = Object.create(null)
     }
-    return documents
+    return documents!
   })().finally(() => {
     loadPromise = null
   })
@@ -148,7 +150,8 @@ async function load() {
 }
 
 export async function getWorkstreamDocument(workstreamId: string) {
-  const stored = (await load())[workstreamId]
+  const store = await load()
+  const stored = Object.hasOwn(store, workstreamId) ? store[workstreamId] : undefined
   return stored ? cloneDocument(stored) : emptyDocument(workstreamId)
 }
 
@@ -161,10 +164,11 @@ export async function saveWorkstreamDocument(
   sourceSessionIds: string[],
   evidenceThrough?: string,
 ) {
+  if (FORBIDDEN_DOC_KEYS.has(workstreamId)) throw new Error('Invalid workstream id.')
   let saved: WorkstreamDocument | null = null
   const operation = writes.then(async () => {
     const store = await load()
-    const previous = store[workstreamId] ?? emptyDocument(workstreamId)
+    const previous = Object.hasOwn(store, workstreamId) ? store[workstreamId] : emptyDocument(workstreamId)
     if (previous.revision !== expectedRevision) throw new DocumentConflictError('The document changed. Reload it before saving.')
     const next: WorkstreamDocument = {
       workstreamId,

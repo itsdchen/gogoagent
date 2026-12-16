@@ -8,7 +8,17 @@ import {
   refineLessonsForSession,
 } from './refineLessons.js'
 
+const MAX_STORED_JOBS = 50
 const jobs = new Map<string, RefineJobStatus>()
+
+function storeJob(status: RefineJobStatus) {
+  jobs.set(status.jobId, status)
+  while (jobs.size > MAX_STORED_JOBS) {
+    const oldest = jobs.keys().next().value
+    if (oldest === undefined) break
+    jobs.delete(oldest)
+  }
+}
 
 function makeStatus(total: number): RefineJobStatus {
   return {
@@ -59,7 +69,7 @@ export function startRefineJob(args: StartJobArgs): RefineJobStatus {
   })
 
   const status = makeStatus(filtered.length)
-  jobs.set(status.jobId, status)
+  storeJob(status)
 
   const runner = args.runner ?? defaultCodexRunner
   const concurrency = args.concurrency ?? 4

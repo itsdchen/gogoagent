@@ -1,21 +1,48 @@
-import { access, readFile, readdir } from 'node:fs/promises'
+import { access, open, readFile, readdir, stat } from 'node:fs/promises'
 import path from 'node:path'
 import type { HistoryEntry, ParseTranscriptDeps, SessionMeta, TranscriptParseResult } from './parseTranscript.js'
 import { parseTranscript } from './parseTranscript.js'
 import { safeJsonParse, stableId } from './utils.js'
 
+const MAX_JSONL_BYTES = 32 * 1024 * 1024
+
 export function projectIdForRoot(rootPath: string) {
   return stableId('project', rootPath)
 }
 
+const SKIP_JSONL_LINE_RE = /"type"\s*:\s*"(?:progress|file-history-snapshot)"/
+
 export async function readJsonlLines<T>(filePath: string) {
-  const text = await readFile(filePath, 'utf8')
-  return text
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => safeJsonParse<T>(line))
-    .filter((value): value is T => value !== null)
+  const handle = await open(filePath, 'r')
+  let text: string
+  try {
+    const info = await handle.stat()
+    if (!info.isFile() || info.size <= 0) return []
+    const toRead = Math.min(info.size, MAX_JSONL_BYTES)
+    const start = Math.max(0, info.size - toRead)
+    const buf = Buffer.allocUnsafe(toRead)
+    let offset = 0
+    while (offset < toRead) {
+      const { bytesRead } = await handle.read(buf, offset, toRead - offset, start + offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    text = buf.subarray(0, offset).toString('utf8')
+    if (start > 0) {
+      const nl = text.indexOf('\n')
+      text = nl >= 0 ? text.slice(nl + 1) : text
+    }
+  } finally {
+    await handle.close()
+  }
+  const results: T[] = []
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim()
+    if (!line || SKIP_JSONL_LINE_RE.test(line)) continue
+    const parsed = safeJsonParse<T>(line)
+    if (parsed !== null) results.push(parsed)
+  }
+  return results
 }
 
 export async function walkFiles(dirPath: string, predicate: (entryPath: string) => boolean) {
@@ -33,7 +60,7 @@ export async function walkFiles(dirPath: string, predicate: (entryPath: string) 
       const entryPath = path.join(currentPath, entry.name)
       if (entry.isDirectory()) {
         await walk(entryPath)
-      } else if (predicate(entryPath)) {
+      } else if (entry.isFile() && predicate(entryPath)) {
         results.push(entryPath)
       }
     }
@@ -92,9 +119,25 @@ export async function resolveProjectRoot(cwd: string) {
   return root
 }
 
+let historyIndexCache: {
+  path: string
+  size: number
+  mtimeMs: number
+  value: Map<string, HistoryEntry[]>
+} | null = null
+
 export async function loadHistoryIndex(historyPath: string) {
-  const bySessionId = new Map<string, HistoryEntry[]>()
   try {
+    const info = await stat(historyPath)
+    if (
+      historyIndexCache
+      && historyIndexCache.path === historyPath
+      && historyIndexCache.size === info.size
+      && historyIndexCache.mtimeMs === info.mtimeMs
+    ) {
+      return historyIndexCache.value
+    }
+    const bySessionId = new Map<string, HistoryEntry[]>()
     const entries = await readJsonlLines<HistoryEntry>(historyPath)
     for (const entry of entries) {
       if (!entry.sessionId) continue
@@ -102,10 +145,11 @@ export async function loadHistoryIndex(historyPath: string) {
       group.push(entry)
       bySessionId.set(entry.sessionId, group)
     }
+    historyIndexCache = { path: historyPath, size: info.size, mtimeMs: info.mtimeMs, value: bySessionId }
+    return bySessionId
   } catch {
-    // ignore missing history
+    return new Map<string, HistoryEntry[]>()
   }
-  return bySessionId
 }
 
 export async function loadSessionMeta(sessionsDir: string) {

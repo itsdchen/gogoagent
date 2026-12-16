@@ -34,8 +34,11 @@ function visibleText(data: string) {
 // Only the latest visible prompt may supply buttons. Older numbered plans and
 // approval menus remain in the log, so scanning the entire tail is unsafe.
 export function decisionPromptFromLog(data: string): DecisionPrompt {
-  const lines = visibleText(data.slice(-12_000)).split('\n').map((line) => line.trim()).filter(Boolean)
-  const tail = lines.slice(-14)
+  const lines = visibleText(data.slice(-12_000))
+    .split('\n')
+    .map((line) => line.replace(/^[ \t]*[│┃┆╎][ \t]?/, '').replace(/[ \t]*[│┃┆╎][ \t]*$/, '').trim())
+    .filter((line) => line.length > 0 && !/^[╭╮╰╯┌┐└┘├┤┬┴┼─━═┄┅┈┉\s]+$/.test(line))
+  const tail = lines.slice(-16)
   const excerpt = tail.slice(-8).join('\n').slice(-900)
   const numbered = /^(?:[›❯>•*-]\s*)?([1-9]\d?)[.)]\s+(.{1,140})$/
   let lastChoiceIndex = -1
@@ -46,9 +49,9 @@ export function decisionPromptFromLog(data: string): DecisionPrompt {
   const trailing = tail.slice(lastChoiceIndex + 1)
   const hasTrailingPrompt = trailing.every((line) => (
     /^(?:[›❯>](?:\s|$)|(?:enter|select|pick|press)\s+(?:a\s+)?(?:choice|option|number)\b)/i.test(line)
-    || /\b(?:esc\s+to\s+cancel|tab\s+to\s+amend|enter\s+to\s+(?:select|confirm)|arrow\s+keys?\s+to\s+navigate|ctrl\+e\s+to\s+explain)\b/i.test(line)
+    || /\b(?:esc\s+to\s+cancel|tab\s+to\s+amend|enter\s+to\s+(?:select|confirm)|arrow\s+keys?(?:\s+to\s+navigate)?|to\s+navigate|ctrl\+e\s+to\s+explain)\b/i.test(line)
   ))
-  if (lastChoiceIndex >= 0 && trailing.length <= 2 && hasTrailingPrompt) {
+  if (lastChoiceIndex >= 0 && trailing.length <= 4 && hasTrailingPrompt) {
     const found: DecisionChoice[] = []
     for (let index = lastChoiceIndex; index >= 0; index--) {
       const match = tail[index].match(numbered)

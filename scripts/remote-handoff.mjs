@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { spawn } from 'node:child_process'
+import { localSidecarRequest, ensureRemoteSidecar, importRemoteHandoff } from './remote-handoff-lib.mjs'
 import { readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -137,156 +137,6 @@ function compactHome(targetPath) {
   return targetPath
 }
 
-async function localSidecarRequest(localPort, routePath, init = {}) {
-  const tokenFile = process.env.GOGOAGENT_AUTH_TOKEN_FILE
-    ?? path.join(os.homedir(), '.gogoagent', `sidecar-${localPort}.token`)
-  const token = (await readFile(tokenFile, 'utf8')).trim()
-  if (!token) throw new Error(`Local sidecar auth token is empty: ${tokenFile}`)
-  const response = await fetch(`http://127.0.0.1:${localPort}${routePath}`, {
-    method: init.method ?? 'GET',
-    headers: {
-      authorization: `Bearer ${token}`,
-      ...(init.body === undefined ? {} : { 'content-type': 'application/json' }),
-    },
-    body: init.body === undefined ? undefined : JSON.stringify(init.body),
-  })
-  if (!response.ok) {
-    let detail = ''
-    try {
-      const err = await response.json()
-      detail = err.detail ?? err.error ?? ''
-    } catch {
-      detail = ''
-    }
-    throw new Error(detail ? `${routePath} -> ${response.status}: ${detail}` : `${routePath} -> ${response.status}`)
-  }
-  return response.json()
-}
-
-function buildEnsureSidecarScript(remotePort, remoteDir) {
-  const escapedDir = remoteDir ? `'${remoteDir.replace(/'/g, `'\\''`)}'` : `''`
-  return [
-    'set -e',
-    `PORT=${remotePort}`,
-    'TOKEN_FILE="$HOME/.gogoagent/sidecar-${PORT}.token"',
-    'is_healthy() {',
-    '  if command -v curl >/dev/null 2>&1; then',
-    '    curl -fsS --max-time 2 "http://127.0.0.1:${PORT}/health" 2>/dev/null | grep -q "gogoagent-sidecar"',
-    '  elif command -v node >/dev/null 2>&1; then',
-    '    node -e "fetch(process.argv[1]).then(r=>r.json()).then(d=>process.exit(d&&d.service===\'gogoagent-sidecar\'?0:1)).catch(()=>process.exit(1))" "http://127.0.0.1:${PORT}/health" 2>/dev/null',
-    '  else',
-    '    return 1',
-    '  fi',
-    '}',
-    'if is_healthy && [ -r "$TOKEN_FILE" ]; then exit 0; fi',
-    'CANDIDATES=()',
-    `CUSTOM_DIR=${escapedDir}`,
-    'if [ -n "$CUSTOM_DIR" ]; then',
-    '  case "$CUSTOM_DIR" in',
-    '    "~") CUSTOM_DIR="$HOME" ;;',
-    '    "~/"*) CUSTOM_DIR="$HOME/${CUSTOM_DIR#~/}" ;;',
-    '  esac',
-    '  CANDIDATES+=("$CUSTOM_DIR")',
-    'fi',
-    'CANDIDATES+=("$HOME/gogoagent" "$HOME/dev/gogoagent" "$HOME/src/gogoagent" "$HOME/projects/gogoagent" "$HOME/code/gogoagent")',
-    'REPO_DIR=""',
-    'for dir in "${CANDIDATES[@]}"; do',
-    '  if [ -f "$dir/services/sidecar/package.json" ]; then REPO_DIR="$dir"; break; fi',
-    'done',
-    'if [ -z "$REPO_DIR" ]; then',
-    '  echo "Remote sidecar is not running and gogoagent repo was not found. Pass --remote-dir PATH." >&2',
-    '  exit 2',
-    'fi',
-    'cd "$REPO_DIR"',
-    'if command -v tmux >/dev/null 2>&1; then',
-    '  tmux kill-session -t "gogoagent-sidecar-${PORT}" >/dev/null 2>&1 || true',
-    '  tmux new-session -d -s "gogoagent-sidecar-${PORT}" "GOGOAGENT_PORT=${PORT} corepack pnpm --filter @gogoagent/sidecar start"',
-    'else',
-    '  mkdir -p -m 700 "$HOME/.gogoagent"',
-    '  (umask 077 && GOGOAGENT_PORT="${PORT}" nohup corepack pnpm --filter @gogoagent/sidecar start >"$HOME/.gogoagent/sidecar-${PORT}.log" 2>&1 </dev/null &)',
-    'fi',
-    'for _i in $(seq 1 40); do',
-    '  if is_healthy && [ -r "$TOKEN_FILE" ]; then exit 0; fi',
-    '  sleep 0.5',
-    'done',
-    'echo "Started remote sidecar in $REPO_DIR, but port ${PORT} did not become healthy in time." >&2',
-    'exit 3',
-  ].join('\n')
-}
-
-function buildRemoteImportNodeScript() {
-  return `
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-(async () => {
-  const port = Number(process.argv[2] || 43111);
-  const tokenFile = process.env.GOGOAGENT_REMOTE_TOKEN_FILE || path.join(os.homedir(), '.gogoagent', 'sidecar-' + port + '.token');
-  const token = fs.readFileSync(tokenFile, 'utf8').trim();
-  const chunks = [];
-  for await (const chunk of process.stdin) chunks.push(chunk);
-  const payload = Buffer.concat(chunks).toString('utf8');
-  const res = await fetch('http://127.0.0.1:' + port + '/workstreams/import-handoff', {
-    method: 'POST',
-    headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
-    body: payload,
-  });
-  const text = await res.text();
-  if (!res.ok) {
-    process.stderr.write(text || ('HTTP ' + res.status));
-    process.exit(1);
-  }
-  process.stdout.write(text);
-})().catch((err) => {
-  process.stderr.write(err && err.message ? err.message : String(err));
-  process.exit(1);
-});
-`
-}
-
-function runSshCommand(target, remoteCommand, { stdinText, timeoutMs = 45_000 } = {}) {
-  return new Promise((resolve, reject) => {
-    const child = spawn('ssh', [
-      '-o', 'BatchMode=yes',
-      '-o', 'ConnectTimeout=15',
-      '-o', 'ServerAliveInterval=15',
-      '-o', 'ServerAliveCountMax=3',
-      target,
-      remoteCommand,
-    ], {
-      stdio: [stdinText !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
-    })
-    let stdout = ''
-    let stderr = ''
-    let settled = false
-    const timer = setTimeout(() => {
-      if (settled) return
-      settled = true
-      child.kill('SIGTERM')
-      reject(new Error(`SSH command timed out after ${Math.round(timeoutMs / 1000)}s.`))
-    }, timeoutMs)
-
-    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8') })
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8') })
-    child.once('error', (error) => {
-      clearTimeout(timer)
-      if (settled) return
-      settled = true
-      reject(error)
-    })
-    child.once('exit', (code) => {
-      clearTimeout(timer)
-      if (settled) return
-      settled = true
-      if (code === 0) resolve({ stdout, stderr })
-      else reject(new Error(stderr.trim() || stdout.trim() || `SSH exited with code ${code}`))
-    })
-    if (stdinText !== undefined && child.stdin) {
-      child.stdin.on('error', () => undefined)
-      child.stdin.end(stdinText)
-    }
-  })
-}
 
 async function main() {
   const options = parseArgs(process.argv.slice(2))
@@ -373,8 +223,11 @@ async function main() {
   if (!remoteTarget || remoteTarget.startsWith('-') || remoteTarget.length > 160 || !VALID_SSH_TARGET.test(remoteTarget)) {
     fail(`Invalid SSH host: ${remoteTarget}`, 2)
   }
-  const remotePort = options.port ?? matchedProfile?.port ?? 43111
+  const remotePort = parsePort(options.port ?? matchedProfile?.port ?? 43111, 'remote port')
   const remoteDir = options.remoteDir ?? matchedProfile?.remoteDir
+  if (remoteDir && (typeof remoteDir !== 'string' || /[\0\r\n]/.test(remoteDir))) {
+    fail('Remote directory contains invalid characters.', 2)
+  }
   const ensureSidecar = options.ensureSidecar ?? (matchedProfile ? matchedProfile.ensureSidecar !== false : true)
 
   if (!targetDir && selectedWorkstream) {
@@ -395,27 +248,13 @@ async function main() {
     if (!options.json) {
       process.stderr.write(`[gogoagent/handoff] Checking remote sidecar on ${remoteTarget}:${remotePort}...\n`)
     }
-    const ensureB64 = Buffer.from(buildEnsureSidecarScript(remotePort, remoteDir), 'utf8').toString('base64')
-    await runSshCommand(remoteTarget, `sh -c "printf %s ${ensureB64} | base64 -d | bash -l"`, { timeoutMs: 35_000 })
+    await ensureRemoteSidecar(remoteTarget, remotePort, remoteDir)
   }
 
   if (!options.json) {
     process.stderr.write(`[gogoagent/handoff] Sending "${bundle.workstream.name}" (${bundle.files.length} files) to ${remoteTarget}...\n`)
   }
-  const importScriptB64 = Buffer.from(buildRemoteImportNodeScript(), 'utf8').toString('base64')
-  const remoteImportCmd = `sh -c 'exec bash -lc "node -e \\"eval(Buffer.from(process.argv[1],process.argv[3]).toString())\\" ${importScriptB64} ${remotePort} base64"'`
-  const payload = JSON.stringify({ bundle, targetRepoRoot: targetDir })
-  const { stdout } = await runSshCommand(remoteTarget, remoteImportCmd, {
-    stdinText: payload,
-    timeoutMs: 45_000,
-  })
-
-  let result
-  try {
-    result = JSON.parse(stdout.trim())
-  } catch {
-    throw new Error(`Unexpected response from remote sidecar: ${stdout.trim()}`)
-  }
+  const result = await importRemoteHandoff(remoteTarget, remotePort, targetDir, bundle)
 
   if (options.json) {
     process.stdout.write(`${JSON.stringify(result)}\n`)

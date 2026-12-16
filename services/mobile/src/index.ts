@@ -23,8 +23,12 @@ const SESSION_COOKIE = 'gogoagent_mobile_session'
 const SESSION_MAX_AGE_SECONDS = 12 * 60 * 60
 const PAIR_WINDOW_MS = 10 * 60 * 1000
 const PAIR_ATTEMPT_LIMIT = 8
+const PAIR_GLOBAL_ROTATE_FAILURES = 24
+const MAX_PAIRING_IP_BUCKETS = 512
+const MAX_ACTIVE_SESSIONS = 64
 const PAIR_LINK_LIFETIME_MS = 10 * 60 * 1000
-const pairingCode = String(randomInt(100_000, 1_000_000))
+let pairingCode = String(randomInt(100_000, 1_000_000))
+let globalPairingFailures = 0
 let pairingToken = randomBytes(32).toString('base64url')
 let pairingTokenExpiresAt = Date.now() + PAIR_LINK_LIFETIME_MS
 const sessions = new Map<string, number>()
@@ -228,11 +232,22 @@ function beginPairingAttempt(req: http.IncomingMessage) {
 function recordPairingFailure(req: http.IncomingMessage) {
   const key = req.socket.remoteAddress ?? 'unknown'
   const now = Date.now()
+  prunePairingAttempts(now)
   const current = pairingAttempts.get(key)
   if (!current || now - current.startedAt > PAIR_WINDOW_MS) {
+    if (pairingAttempts.size >= MAX_PAIRING_IP_BUCKETS) {
+      const oldest = pairingAttempts.keys().next().value
+      if (oldest !== undefined) pairingAttempts.delete(oldest)
+    }
     pairingAttempts.set(key, { attempts: 1, startedAt: now })
   } else {
     current.attempts += 1
+  }
+  globalPairingFailures += 1
+  if (globalPairingFailures >= PAIR_GLOBAL_ROTATE_FAILURES) {
+    globalPairingFailures = 0
+    pairingCode = String(randomInt(100_000, 1_000_000))
+    emitControlState()
   }
 }
 
@@ -314,6 +329,12 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
       }
       const previousSession = cookies(req).get(SESSION_COOKIE)
       if (previousSession) sessions.delete(previousSession)
+      pruneSessions()
+      while (sessions.size >= MAX_ACTIVE_SESSIONS) {
+        const oldest = sessions.keys().next().value
+        if (oldest === undefined) break
+        sessions.delete(oldest)
+      }
       const session = randomBytes(32).toString('base64url')
       sessions.set(session, Date.now() + SESSION_MAX_AGE_SECONDS * 1000)
       sendJson(res, 200, { paired: true }, { 'set-cookie': cookieHeader(session) })

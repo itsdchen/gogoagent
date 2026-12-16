@@ -1,7 +1,9 @@
 import type {
+  AgentHarnessKind,
   AttentionItem,
   AutoDocumentSettings,
   ArtifactRecord,
+  CrossCheckDossierPreview,
   DebugState,
   ExtractionCandidate,
   HostSessionInfo,
@@ -15,16 +17,24 @@ import type {
   SessionDetail,
   SessionMessageRecord,
   SessionRecord,
+  WorkstreamAgentUsageEntry,
   WorkstreamDocument,
   WorkstreamChatResponse,
   WorkstreamDocumentSections,
   WorkLocationRecord,
   WorkstreamReadableFile,
+  WorkstreamSupervisorHudState,
   WorkstreamTextFile,
   WorkspaceUiState,
   WorkspaceUiStatePatch,
 } from '@gogoagent/shared'
 import { renderMarkdownReader } from './markdownReader.js'
+import { setupProjectMoves } from './projectMove.js'
+import {
+  createSupervisorHudController,
+  type HudWidthPreset,
+  type SupervisorHudController,
+} from './supervisorHud.js'
 
 type TerminalKind = 'shell' | 'claude' | 'codex' | 'agy'
 type AgentTerminalKind = Exclude<TerminalKind, 'shell'>
@@ -136,6 +146,8 @@ const attentionList = document.querySelector('#attention-list') as HTMLDivElemen
 const projectsList = document.querySelector('#projects-list') as HTMLDivElement
 const projectsSearch = document.querySelector('#projects-search') as HTMLInputElement
 const showArchivedButton = document.querySelector('#show-archived-button') as HTMLButtonElement
+const globalLaunchToggle = document.querySelector('#global-launch-toggle') as HTMLButtonElement
+const globalLaunchPanel = document.querySelector('#global-launch-panel') as HTMLElement
 const globalCwdInput = document.querySelector('#global-cwd-input') as HTMLInputElement
 const globalCwdSuggestions = document.querySelector('#global-cwd-suggestions') as HTMLDivElement
 const globalBrowseButton = document.querySelector('#global-browse-button') as HTMLButtonElement
@@ -148,6 +160,9 @@ const detailEmpty = document.querySelector('#project-detail-empty') as HTMLDivEl
 const detailEmptyText = detailEmpty.querySelector('p') as HTMLParagraphElement
 const detailRoot = document.querySelector('#project-detail') as HTMLElement
 const workstreamViewTabs = document.querySelector('#workstream-view-tabs') as HTMLElement
+const viewButtons = [...workstreamViewTabs.querySelectorAll<HTMLButtonElement>('.workstream-view-tab')]
+const workstreamActions = document.querySelector('.workstream-action-row') as HTMLElement
+const terminalLaunchControls = document.querySelector('#terminal-launch-controls') as HTMLElement
 const workstreamsToggle = document.querySelector('#workstreams-toggle') as HTMLButtonElement
 const workstreamsToggleCount = document.querySelector('#workstreams-toggle-count') as HTMLElement
 const overviewChatToggle = document.querySelector('#overview-chat-toggle') as HTMLButtonElement
@@ -177,6 +192,14 @@ const overviewChatSend = document.querySelector('#overview-chat-send') as HTMLBu
 const overviewChatStatus = document.querySelector('#overview-chat-status') as HTMLParagraphElement
 const investigationParent = document.querySelector('#investigation-parent') as HTMLDivElement
 const investigationList = document.querySelector('#investigation-list') as HTMLDivElement
+const terminalHudToggle = document.querySelector('#terminal-hud-toggle') as HTMLButtonElement
+const terminalHudToggleDot = document.querySelector('#terminal-hud-toggle-dot') as HTMLSpanElement
+const terminalHudToggleLabel = document.querySelector('#terminal-hud-toggle-label') as HTMLSpanElement
+const terminalWorkspaceRow = document.querySelector('#terminal-workspace-row') as HTMLDivElement
+const terminalHudResizer = document.querySelector('#terminal-hud-resizer') as HTMLDivElement
+const terminalHudPane = document.querySelector('#terminal-hud-pane') as HTMLElement
+const terminalHudDragShield = document.querySelector('#terminal-hud-drag-shield') as HTMLDivElement
+const terminalHudFrame = document.querySelector('#terminal-hud-frame') as HTMLIFrameElement
 const investigationTitle = document.querySelector('#investigation-new-title') as HTMLInputElement
 const investigationQuestion = document.querySelector('#investigation-new-question') as HTMLTextAreaElement
 const investigationAdd = document.querySelector('#investigation-add') as HTMLButtonElement
@@ -406,6 +429,7 @@ let selectedProjectId: string | null = null
 let currentDetail: ProjectDetail | null = null
 type WorkstreamView = 'overview' | 'reader' | 'activity' | 'terminal'
 let currentWorkstreamView: WorkstreamView = 'overview'
+const viewScrollPositions = new Map<WorkstreamView, number>()
 let refinePollTimer: number | null = null
 let labelPollTimer: number | null = null
 let labelJobInFlight = false
@@ -417,6 +441,7 @@ let loadAllProjectsInFlight = 0
 let sidecarWasUnreachable = false
 let activeRefineProjectId: string | null = null
 const projectDetailCache = new Map<string, CacheEntry<ProjectDetail>>()
+const projectDocumentCache = new Map<string, CacheEntry<WorkstreamDocument>>()
 const sessionDetailCache = new Map<string, CacheEntry<SessionDetail>>()
 const contextPreviewLoadedIds = new Set<string>()
 const contextPreviewFailedIds = new Set<string>()
@@ -480,6 +505,11 @@ const THEME_STORAGE_KEY = 'gogoagent.theme.v1'
 const READING_FILES_STORAGE_KEY = 'gogoagent.readingFiles.v1'
 const READER_SCRATCHPAD_STORAGE_KEY = 'gogoagent.readerScratchpad.v1'
 const READER_NOTES_OPEN_STORAGE_KEY = 'gogoagent.readerNotesOpen.v1'
+const HUD_OPEN_STORAGE_KEY = 'gogoagent.hudOpen.v1'
+const HUD_WIDTH_STORAGE_KEY = 'gogoagent.hudWidth.v1'
+const HUD_AUTO_RISKY_STORAGE_KEY = 'gogoagent.hudAutoRisky.v1'
+
+let hudController: SupervisorHudController | null = null
 
 type Appearance = 'dark' | 'light' | 'system'
 const systemLightTheme = window.matchMedia('(prefers-color-scheme: light)')
@@ -488,8 +518,13 @@ function readAppearance(): Appearance {
   return stored === 'light' || stored === 'system' ? stored : 'dark'
 }
 let appearance: Appearance = readAppearance()
+function currentResolvedTheme(): 'dark' | 'light' {
+  return appearance === 'light' || (appearance === 'system' && systemLightTheme.matches) ? 'light' : 'dark'
+}
 function applyAppearance() {
-  document.documentElement.dataset.theme = appearance === 'light' || (appearance === 'system' && systemLightTheme.matches) ? 'light' : 'dark'
+  const resolved = currentResolvedTheme()
+  document.documentElement.dataset.theme = resolved
+  hudController?.setTheme(resolved)
 }
 function setAppearance(next: Appearance) {
   appearance = next
@@ -518,9 +553,9 @@ function migrateSpoolLocalStorage() {
 
 migrateSpoolLocalStorage()
 
-const TERMINAL_FONT_FAMILY = 'ui-monospace, SFMono-Regular, Menlo, monospace'
+const TERMINAL_FONT_FAMILY = '"JetBrains Mono", "Fira Code", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, SFMono-Regular, Menlo, monospace'
 const TERMINAL_FONT_SIZE = 13
-const TERMINAL_LINE_HEIGHT = 1.25
+const TERMINAL_LINE_HEIGHT = 1.1
 const TERMINAL_BOTTOM_RESERVE_ROWS = 2
 const TERMINAL_BOTTOM_GUTTER_PX = 12
 const TERMINAL_SCROLLBAR_GUTTER_PX = 14
@@ -570,7 +605,7 @@ let readerWorkstreamId: string | null = null
 let readerTerminalId: string | null = null
 let readerFile: WorkstreamTextFile | null = null
 let readerHtmlViewMode: 'preview' | 'source' = 'preview'
-let readerHtmlAllowScripts = false
+let readerHtmlAllowScripts = true
 let readerSuggestedFiles: WorkstreamReadableFile[] = []
 let readerSuggestedVersion = 0
 interface ReaderPassageContext {
@@ -629,9 +664,14 @@ interface TerminalView {
   record: TerminalSessionRecord
   terminal: InstanceType<typeof window.Terminal>
   fitAddon?: FitAddonInstance
+  unicode11Addon?: Unicode11AddonInstance
+  webglAddon?: WebglAddonInstance
+  webglContextLossDisposable?: { dispose: () => void }
+  webglDisabled?: boolean
   onDataDisposable?: { dispose: () => void }
   linkProviderDisposable?: { dispose: () => void }
   element: HTMLDivElement
+  freshlyCreated?: boolean
   logRestoreStarted: boolean
   logRestored: boolean
   awaitingRedraw?: boolean
@@ -961,11 +1001,8 @@ function saveContextSharingSettings() {
   localStorage.setItem(CONTEXT_SHARING_STORAGE_KEY, JSON.stringify(contextSharingSettings))
 }
 
-function workstreamStatusNote(workstreamId: string) {
-  const project = currentDetail?.project.id === workstreamId
-    ? currentDetail.project
-    : projects.find((entry) => entry.id === workstreamId)
-  return project?.state?.currentState?.trim() ?? statusNotesByWorkstream.get(workstreamId)?.trim() ?? ''
+function workstreamStatusNote(project: Project) {
+  return project.state?.currentState?.trim() ?? statusNotesByWorkstream.get(project.id)?.trim() ?? ''
 }
 
 function readSessionOrder(): SessionOrder {
@@ -1008,7 +1045,7 @@ function buttonContent(icon: IconName, label: string): string {
 function fmtRelative(iso?: string): string {
   if (!iso) return '—'
   const then = Date.parse(iso)
-  if (!Number.isFinite(then)) return iso
+  if (!Number.isFinite(then)) return '—'
   const diff = Date.now() - then
   const min = 60 * 1000
   const hr = 60 * min
@@ -1030,8 +1067,14 @@ function compactPath(value: string): string {
 }
 
 function fmtDateRange(firstIso: string, lastIso: string): string {
-  const first = firstIso.slice(0, 10)
-  const last = lastIso.slice(0, 10)
+  const safeDate = (iso: string) => {
+    const parsed = Date.parse(iso)
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString().slice(0, 10)
+    const match = iso.match(/^\d{4}-\d{2}-\d{2}/)
+    return match ? match[0] : '—'
+  }
+  const first = safeDate(firstIso)
+  const last = safeDate(lastIso)
   return first === last ? first : `${first} → ${last}`
 }
 
@@ -1044,6 +1087,8 @@ function fmtBytes(value: number | undefined): string {
   if (!value) return '0 B'
   if (value < 1024) return `${value} B`
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
+  if (value >= 1024 ** 4) return `${(value / 1024 ** 4).toFixed(1)} TB`
+  if (value >= 1024 ** 3) return `${(value / 1024 ** 3).toFixed(1)} GB`
   return `${(value / (1024 * 1024)).toFixed(1)} MB`
 }
 
@@ -1060,9 +1105,41 @@ function renderEmpty(target: HTMLElement, text: string) {
   target.innerHTML = `<p class="empty">${esc(text)}</p>`
 }
 
-function setAppNotice(message: string) {
-  appNotice.textContent = message
-  appNotice.classList.toggle('hidden', message.length === 0)
+let appNoticeSource: 'health' | 'action' | null = null
+let appNoticeTimer: number | null = null
+
+function setAppNotice(message: string, options: { source?: 'health' | 'action'; tone?: 'error' | 'info' } = {}) {
+  const source = options.source ?? 'action'
+  const tone = options.tone ?? 'error'
+  if (appNoticeTimer !== null) {
+    window.clearTimeout(appNoticeTimer)
+    appNoticeTimer = null
+  }
+  if (!message) {
+    appNoticeSource = null
+    appNotice.replaceChildren()
+    appNotice.classList.remove('info')
+    appNotice.classList.add('hidden')
+    return
+  }
+  appNoticeSource = source
+  appNotice.classList.toggle('info', tone === 'info')
+  const text = document.createElement('span')
+  text.className = 'app-notice-text'
+  text.textContent = message
+  const dismiss = document.createElement('button')
+  dismiss.type = 'button'
+  dismiss.className = 'app-notice-dismiss'
+  dismiss.setAttribute('aria-label', 'Dismiss notice')
+  dismiss.textContent = '×'
+  dismiss.addEventListener('click', () => setAppNotice(''))
+  appNotice.replaceChildren(text, dismiss)
+  appNotice.classList.remove('hidden')
+  if (tone === 'info') {
+    appNoticeTimer = window.setTimeout(() => {
+      if (appNoticeSource === source) setAppNotice('')
+    }, 5500)
+  }
 }
 
 function compactReaderFilePath(filePath: string) {
@@ -1448,9 +1525,11 @@ async function loadWorkstreamReadableFiles(workstreamId: string) {
   try {
     const files = await window.gogoagent.workstreams.listReadableFiles(workstreamId)
     if (version !== readerSuggestedVersion || selectedProjectId !== workstreamId) return
+    if (JSON.stringify(files) === JSON.stringify(readerSuggestedFiles)) return
     readerSuggestedFiles = files
     if (!readerFile && files.length > 0) readerRecentFiles.open = true
     renderRecentReadableFiles()
+    if (currentDetail?.project.id === workstreamId) renderWorkstreamAgents(currentDetail)
   } catch {
     if (version !== readerSuggestedVersion || selectedProjectId !== workstreamId) return
     renderQuickReadButton()
@@ -1729,8 +1808,10 @@ function updateReaderHtmlControls() {
   if (!isHtml) return
   fileReaderHtmlMode.textContent = readerHtmlViewMode === 'preview' ? 'View source' : 'Preview HTML'
   fileReaderHtmlScripts.setAttribute('aria-pressed', readerHtmlAllowScripts ? 'true' : 'false')
-  fileReaderHtmlScripts.textContent = readerHtmlAllowScripts ? 'Scripts: On' : 'Enable scripts'
+  fileReaderHtmlScripts.textContent = readerHtmlAllowScripts ? 'Scripts: On' : 'Scripts: Off'
 }
+
+let readerHtmlPreviewVersion = 0
 
 function renderCurrentReaderFile() {
   const file = readerFile
@@ -1741,22 +1822,33 @@ function renderCurrentReaderFile() {
   }
   const isHtml = isReaderHtmlFile(file)
   if (isHtml && readerHtmlViewMode === 'preview') {
+    const previewVersion = ++readerHtmlPreviewVersion
     fileReaderContent.classList.add('html-preview')
     const shell = document.createElement('div')
     shell.className = 'reader-html-shell'
     const banner = document.createElement('div')
     banner.className = 'reader-html-banner'
     banner.textContent = readerHtmlAllowScripts
-      ? 'Isolated HTML preview · scripts enabled in an opaque sandbox (no access to gogoagent, storage, or local files).'
-      : 'Isolated HTML preview · scripts disabled. Click “Enable scripts” for interactive charts or tables.'
+      ? 'Isolated HTML preview · inline scripts enabled in an opaque sandbox (network, storage, and local file access blocked).'
+      : 'Isolated HTML preview · scripts disabled. Click “Scripts: Off” in the toolbar to allow inline interactive controls.'
     const frame = document.createElement('iframe')
     frame.className = 'reader-html-frame'
     frame.title = file.path.split(/[\\/]/).pop() || 'HTML preview'
     frame.setAttribute('sandbox', readerHtmlAllowScripts ? 'allow-scripts' : '')
     frame.setAttribute('referrerpolicy', 'no-referrer')
-    frame.srcdoc = file.content
     shell.append(banner, frame)
     fileReaderContent.replaceChildren(shell)
+    const kind = readerHtmlAllowScripts ? 'preview-scripts' : 'preview-static'
+    void window.gogoagent.frames.registerSandboxedHtml({ html: file.content, kind })
+      .then((frameUrl) => {
+        if (previewVersion !== readerHtmlPreviewVersion || !frame.isConnected) return
+        frame.src = frameUrl
+      })
+      .catch(() => {
+        if (previewVersion !== readerHtmlPreviewVersion || !frame.isConnected) return
+        frame.setAttribute('sandbox', '')
+        frame.srcdoc = file.content
+      })
   } else if (file.kind === 'markdown') {
     fileReaderContent.classList.remove('html-preview')
     fileReaderContent.innerHTML = renderMarkdownReader(file.content)
@@ -1833,7 +1925,7 @@ async function openFileReader(filePath: string, workstreamId: string | null, ter
     setAppNotice('Attach this terminal to a workstream to read its files here.')
     return
   }
-  if (selectedProjectId !== workstreamId) await selectProject(workstreamId)
+  if (selectedProjectId !== workstreamId) await selectProject(workstreamId, 'reader')
   if (selectedProjectId !== workstreamId) return
   readerWorkstreamId = workstreamId
   if (filePath.trim()) {
@@ -2021,13 +2113,17 @@ function copyTerminalSelection(view: TerminalView) {
 const DEC_PRIVATE_MODE_PATTERN = /\x1b\[\?([0-9;]+)([hl])/g
 
 function trackBracketedPasteMode(record: TerminalSessionRecord, data: string) {
-  if (!data.includes('2004')) return
+  if (!data.includes('\x1b[?')) return
   DEC_PRIVATE_MODE_PATTERN.lastIndex = 0
   let match: RegExpExecArray | null
   while ((match = DEC_PRIVATE_MODE_PATTERN.exec(data)) !== null) {
     const params = match[1].split(';')
+    const enabled = match[2] === 'h'
     if (params.includes('2004')) {
-      record.bracketedPasteMode = match[2] === 'h'
+      record.bracketedPasteMode = enabled
+    }
+    if (params.includes('1049') || params.includes('1047') || params.includes('47')) {
+      record.altScreenMode = enabled
     }
   }
 }
@@ -2037,6 +2133,12 @@ function syncXtermBracketedPasteMode(view: TerminalView) {
     || (view.record.bracketedPasteMode === undefined && view.record.status === 'running' && view.record.kind !== 'shell')
   if (shouldEnable) {
     view.terminal.write('\x1b[?2004h')
+  }
+}
+
+function syncXtermAltScreenMode(view: TerminalView) {
+  if (view.record.altScreenMode === true) {
+    view.terminal.write('\x1b[?1049h')
   }
 }
 
@@ -2199,8 +2301,7 @@ function bumpProjectActivity(workstreamId: string | undefined, timestamp = new D
 
   // Keep the sidebar stable while output is streaming. Re-sorting and
   // rebuilding every card here can move a click target or drop keyboard focus.
-  const card = [...projectsList.querySelectorAll<HTMLElement>('.project-card')]
-    .find((entry) => entry.dataset.projectId === workstreamId)
+  const card = projectRows.get(`card:${workstreamId}`)?.node
   const activity = card?.querySelector<HTMLElement>('.session-card-meta')
   if (activity) {
     activity.textContent = fmtRelative(timestamp)
@@ -2226,10 +2327,12 @@ function projectFirstNeedsInputTerminalId(project: Project | undefined) {
 }
 
 async function jumpToNeedsInputTerminal(projectId: string, terminalId?: string) {
+  setWorkstreamListOpen(false)
   const project = projects.find((entry) => entry.id === projectId)
   const targetId = terminalId ?? projectFirstNeedsInputTerminalId(project)
   if (selectedProjectId !== projectId) {
-    await selectProject(projectId)
+    await selectProject(projectId, 'terminal')
+    if (selectedProjectId !== projectId) return
   }
 
   const view = targetId ? terminalViews.get(targetId) : undefined
@@ -2419,7 +2522,7 @@ function latestRequestDigest(detail: ProjectDetail): WorkstreamDigestItem {
 }
 
 function renderWorkstreamDigest(detail: ProjectDetail) {
-  const statusNote = workstreamStatusNote(detail.project.id)
+  const statusNote = workstreamStatusNote(detail.project)
   const items: WorkstreamDigestItem[] = [
     statusNote
       ? { label: 'Status', value: statusNote }
@@ -2635,7 +2738,7 @@ function renderWorkstreamDocument() {
     documentPendingBanner.innerHTML = ''
   }
   if (!detail || !document) {
-    documentArticle.innerHTML = '<p class="meta">Loading working document…</p>'
+    documentArticle.innerHTML = documentStatus.textContent ? '' : '<p class="meta loading-document">Loading working document…</p>'
     return
   }
   if (documentEditing) return
@@ -2816,6 +2919,7 @@ async function loadInvestigations(workstreamId: string, selectionVersion: number
     investigationParentLink = links.parent
     investigationParentName = links.parentName ?? ''
     renderInvestigations()
+    renderWorkstreamAgents(currentDetail)
   } catch (error) {
     if (selectionVersion === projectSelectionVersion && currentDetail?.project.id === workstreamId) {
       investigationStatus.textContent = `Could not load investigations: ${(error as Error).message}`
@@ -2884,6 +2988,553 @@ async function startInvestigation(id: string, kind: AgentTerminalKind) {
   } finally { investigationBusy = false; if (currentDetail?.project.id === workstreamId) renderInvestigations() }
 }
 
+let crossCheckBusy = false
+let hudOpen = localStorage.getItem(HUD_OPEN_STORAGE_KEY) !== 'false'
+let hudAutoCheckRisky = localStorage.getItem(HUD_AUTO_RISKY_STORAGE_KEY) === 'true'
+let hudRefreshTimer: number | null = null
+let hudBusyClearTimer: number | null = null
+let hudRefreshInFlight = false
+
+function setHudTransientBusyMessage(message: string | null, clearAfterMs?: number) {
+  if (hudBusyClearTimer !== null) {
+    window.clearTimeout(hudBusyClearTimer)
+    hudBusyClearTimer = null
+  }
+  hudController?.setBusyMessage(message)
+  if (message !== null && clearAfterMs !== undefined) {
+    hudBusyClearTimer = window.setTimeout(() => {
+      hudBusyClearTimer = null
+      hudController?.setBusyMessage(null)
+    }, clearAfterMs)
+  }
+}
+let hudLastRefreshAtMs = 0
+const hudStateByWorkstream = new Map<string, WorkstreamSupervisorHudState>()
+const crossCheckPreviewByWorkstream = new Map<string, CrossCheckDossierPreview>()
+const autoCheckedFingerprints = new Set<string>()
+
+function readStoredHudWidth(): { preset: HudWidthPreset | null; cssValue: string } {
+  const raw = localStorage.getItem(HUD_WIDTH_STORAGE_KEY) ?? 'compact'
+  if (raw === 'split') return { preset: 'split', cssValue: 'calc(50% - 5px)' }
+  if (raw === 'wide') return { preset: 'wide', cssValue: 'calc(68% - 5px)' }
+  if (raw.endsWith('px')) {
+    const px = Number.parseInt(raw, 10)
+    if (Number.isFinite(px) && px >= 300 && px <= 2400) {
+      return { preset: null, cssValue: `${px}px` }
+    }
+  }
+  return { preset: 'compact', cssValue: '372px' }
+}
+
+function applyHudWidthPreset(preset: HudWidthPreset, persist = true) {
+  const cssValue = preset === 'split'
+    ? 'calc(50% - 5px)'
+    : preset === 'wide'
+      ? 'calc(68% - 5px)'
+      : '372px'
+  terminalWorkspaceRow.style.setProperty('--hud-pane-width', cssValue)
+  if (persist) {
+    try { localStorage.setItem(HUD_WIDTH_STORAGE_KEY, preset) } catch { /* ignore */ }
+  }
+  hudController?.setWidthPreset(preset)
+  scheduleTerminalFit()
+}
+
+function applyHudPixelWidth(px: number, persist = false) {
+  const clamped = Math.max(300, Math.round(px))
+  terminalWorkspaceRow.style.setProperty('--hud-pane-width', `${clamped}px`)
+  if (persist) {
+    try { localStorage.setItem(HUD_WIDTH_STORAGE_KEY, `${clamped}px`) } catch { /* ignore */ }
+  }
+  hudController?.setWidthPreset(null)
+  scheduleTerminalFit()
+}
+
+function setHudOpen(open: boolean, persist = true) {
+  hudOpen = open
+  if (persist) {
+    try { localStorage.setItem(HUD_OPEN_STORAGE_KEY, open ? 'true' : 'false') } catch { /* ignore */ }
+  }
+  const wasVisible = !terminalHudPane.classList.contains('hidden')
+  const visible = open && Boolean(selectedProjectId) && !detailRoot.classList.contains('terminal-only')
+  terminalHudPane.classList.toggle('hidden', !visible)
+  terminalHudResizer.classList.toggle('hidden', !visible)
+  terminalHudToggle.setAttribute('aria-expanded', visible ? 'true' : 'false')
+  terminalHudToggle.classList.toggle('active-toggle', visible)
+  if (wasVisible !== visible) {
+    scheduleTerminalFit()
+    if (visible && selectedProjectId) {
+      void refreshSupervisorHud(selectedProjectId)
+    } else if (!visible && hudRefreshTimer !== null) {
+      window.clearTimeout(hudRefreshTimer)
+      hudRefreshTimer = null
+    }
+  }
+}
+
+function isCrossCheckTitle(title: string | undefined): boolean {
+  if (!title) return false
+  const lower = title.toLowerCase()
+  return lower.includes('cross-check')
+    || lower.includes('verify (read-only)')
+    || lower.includes('cold-eye codebase')
+    || lower.startsWith('perform a strict, read-only cold-eye')
+}
+
+function shortAgentName(kind: AgentHarnessKind): string {
+  if (kind === 'claude') return 'Claude'
+  if (kind === 'codex') return 'Codex'
+  return 'AGY'
+}
+
+function resolveWorkstreamAgentUsage(detail: ProjectDetail | null, fallbackProject?: Project | null): WorkstreamAgentUsageEntry[] {
+  const allKinds: AgentHarnessKind[] = ['claude', 'codex', 'agy']
+  const baseByKind = new Map<AgentHarnessKind, WorkstreamAgentUsageEntry>()
+  const serverUsage = detail?.project.agentUsage ?? fallbackProject?.agentUsage
+  if (serverUsage?.length) {
+    for (const item of serverUsage) {
+      baseByKind.set(item.kind, { ...item })
+    }
+  } else if (detail) {
+    for (const kind of allKinds) {
+      baseByKind.set(kind, {
+        kind,
+        sessionCount: 0,
+        crossCheckCount: 0,
+        messageCount: 0,
+        toolCallCount: 0,
+        runningTerminalCount: 0,
+      })
+    }
+    for (const session of detail.sessions) {
+      const kind = sessionAgentKind(session)
+      if (!kind) continue
+      const cur = baseByKind.get(kind)!
+      if (isCrossCheckTitle(session.title)) {
+        cur.crossCheckCount = (cur.crossCheckCount ?? 0) + 1
+      } else {
+        cur.sessionCount += 1
+        cur.messageCount += session.messageCount ?? 0
+        cur.toolCallCount += session.toolCallCount ?? 0
+      }
+      if (session.updatedAt && (!cur.lastActiveAt || session.updatedAt > cur.lastActiveAt)) {
+        cur.lastActiveAt = session.updatedAt
+      }
+    }
+  }
+
+  for (const kind of allKinds) {
+    if (!baseByKind.has(kind)) {
+      baseByKind.set(kind, {
+        kind,
+        sessionCount: 0,
+        crossCheckCount: 0,
+        messageCount: 0,
+        toolCallCount: 0,
+        runningTerminalCount: 0,
+      })
+    }
+  }
+
+  const targetId = detail?.project.id ?? fallbackProject?.id
+  if (targetId && targetId === selectedProjectId) {
+    const liveCounts: Record<AgentHarnessKind, number> = { claude: 0, codex: 0, agy: 0 }
+    for (const view of currentWorkstreamTerminals()) {
+      const kind = view.record.kind
+      if ((kind === 'claude' || kind === 'codex' || kind === 'agy') && view.record.status === 'running') {
+        liveCounts[kind] += 1
+        const entry = baseByKind.get(kind)!
+        const ts = view.record.lastActivityAt ?? view.record.startedAt
+        if (ts && (!entry.lastActiveAt || ts > entry.lastActiveAt)) entry.lastActiveAt = ts
+      }
+    }
+    for (const kind of allKinds) {
+      baseByKind.get(kind)!.runningTerminalCount = liveCounts[kind]
+    }
+  }
+
+  return allKinds.map((kind) => baseByKind.get(kind)!)
+}
+
+function activeRunningBuilderView(): TerminalView | undefined {
+  return currentWorkstreamTerminals()
+    .filter((v) => v.record.status === 'running' && v.record.kind !== 'shell' && !isCrossCheckTitle(v.record.title))
+    .sort((a, b) => (b.record.lastActivityAt ?? b.record.startedAt).localeCompare(a.record.lastActivityAt ?? a.record.startedAt))[0]
+}
+
+function activeRunningVerifyView(): TerminalView | undefined {
+  return currentWorkstreamTerminals()
+    .filter((v) => v.record.status === 'running' && v.record.kind !== 'shell' && isCrossCheckTitle(v.record.title))
+    .sort((a, b) => (b.record.lastActivityAt ?? b.record.startedAt).localeCompare(a.record.lastActivityAt ?? a.record.startedAt))[0]
+}
+
+function updateHudToggleBadge(hud: WorkstreamSupervisorHudState | null) {
+  if (!hud) {
+    const terms = selectedProjectId ? currentWorkstreamTerminals() : []
+    const anyNeedsInput = terms.some((v) => v.record.status === 'running' && v.record.needsInput)
+    const anyRunning = terms.some((v) => v.record.status === 'running')
+    if (anyNeedsInput) {
+      terminalHudToggleLabel.textContent = 'HUD · Approval'
+      terminalHudToggleDot.dataset.tone = 'warn'
+    } else {
+      terminalHudToggleLabel.textContent = 'HUD'
+      terminalHudToggleDot.dataset.tone = anyRunning ? 'active' : 'muted'
+    }
+    return
+  }
+  if (hud.whatsGoingOn.activeApproval) {
+    terminalHudToggleLabel.textContent = 'HUD · Approval'
+    terminalHudToggleDot.dataset.tone = hud.whatsGoingOn.activeApproval.riskLevel === 'high' ? 'alert' : 'warn'
+  } else if (hud.narrative?.updating || hud.whereWeAre.phase !== 'idle') {
+    terminalHudToggleLabel.textContent = 'HUD'
+    terminalHudToggleDot.dataset.tone = 'active'
+  } else {
+    terminalHudToggleLabel.textContent = 'HUD'
+    terminalHudToggleDot.dataset.tone = 'muted'
+  }
+}
+
+function renderWorkstreamAgents(detail: ProjectDetail | null, fallbackProject?: Project | null) {
+  const project = detail?.project ?? fallbackProject ?? null
+  if (!project) {
+    setHudOpen(hudOpen, false)
+    updateHudToggleBadge(null)
+    return
+  }
+
+  setHudOpen(hudOpen, false)
+  const usage = resolveWorkstreamAgentUsage(detail, project)
+  const unusedEntries = usage.filter((u) => u.sessionCount === 0 && (u.crossCheckCount ?? 0) === 0)
+  const crossCheckedOnlyEntries = usage.filter((u) => u.sessionCount === 0 && (u.crossCheckCount ?? 0) > 0)
+  const builderEntries = usage.filter((u) => u.sessionCount > 0)
+
+  if (!detailRoot.classList.contains('terminal-only')) {
+    const ledgerParts: string[] = []
+    if (builderEntries.length > 0) {
+      ledgerParts.push(`Built with ${builderEntries.map((u) => `${shortAgentName(u.kind)} (${u.sessionCount})`).join(', ')}`)
+    } else {
+      ledgerParts.push('No build sessions yet')
+    }
+    if (crossCheckedOnlyEntries.length > 0) {
+      ledgerParts.push(`Verified by: ${crossCheckedOnlyEntries.map((u) => shortAgentName(u.kind)).join(', ')}`)
+    }
+    if (unusedEntries.length > 0) {
+      ledgerParts.push(`Fresh eyes: ${unusedEntries.map((u) => shortAgentName(u.kind)).join(', ')}`)
+    }
+    terminalHelp.textContent = ledgerParts.join(' · ')
+  }
+
+  updateHudToggleBadge(hudStateByWorkstream.get(project.id) ?? null)
+}
+
+function describeCrossCheckError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error)
+  if ((message.includes('/cross-check/') || message.includes('/hud')) && message.includes('404')) {
+    return 'Supervisor HUD route is missing from the running sidecar. Restart gogoagent so the sidecar loads the new routes.'
+  }
+  return message
+}
+
+async function prepareAndReadCrossCheckDossier(kind?: AgentHarnessKind) {
+  const project = currentDetail?.project
+  if (!project || crossCheckBusy) return
+  const workstreamId = project.id
+  crossCheckBusy = true
+  hudController?.setBusyMessage('Scanning repository anatomy & recent agent claims…')
+  try {
+    const { preview } = await window.gogoagent.workstreams.prepareCrossCheckDossier(workstreamId, kind)
+    crossCheckPreviewByWorkstream.set(workstreamId, preview)
+    if (selectedProjectId === workstreamId) {
+      void loadWorkstreamReadableFiles(workstreamId)
+      await openFileReader(preview.dossierPath, workstreamId)
+    }
+  } catch (error) {
+    if (selectedProjectId === workstreamId) {
+      setAppNotice(`Could not prepare dossier: ${describeCrossCheckError(error)}`)
+    }
+  } finally {
+    crossCheckBusy = false
+    hudController?.setBusyMessage(null)
+  }
+}
+
+async function runHeadlessHudDeepCheck(
+  workstreamId: string,
+  options: { kind?: AgentHarnessKind; trigger?: 'manual' | 'auto_risky_turn'; fingerprint?: string } = {},
+) {
+  try {
+    await window.gogoagent.workstreams.runHudDeepCheck(workstreamId, options)
+    if (selectedProjectId === workstreamId) {
+      await refreshSupervisorHud(workstreamId)
+    }
+  } catch (error) {
+    if (selectedProjectId === workstreamId && options.trigger !== 'auto_risky_turn') {
+      setAppNotice(`Could not start background deep check: ${describeCrossCheckError(error)}`)
+    }
+  }
+}
+
+async function refreshSupervisorHud(workstreamId: string) {
+  if (!workstreamId) return
+  if (!hudOpen) {
+    if (selectedProjectId === workstreamId) updateHudToggleBadge(null)
+    return
+  }
+  if (hudRefreshInFlight) {
+    scheduleHudRefresh(workstreamId, 800)
+    return
+  }
+  hudRefreshInFlight = true
+  hudLastRefreshAtMs = Date.now()
+  try {
+    const hud = await window.gogoagent.workstreams.getHud(workstreamId)
+    hudStateByWorkstream.set(workstreamId, hud)
+    if (selectedProjectId !== workstreamId) return
+
+    hudController?.updateState(hud)
+    updateHudToggleBadge(hud)
+
+    // Opt-in Tier-2 auto-check on risky settled turns.
+    if (
+      hudAutoCheckRisky
+      && hud.regressionWatch.riskyTurnReadyForAutoCheck
+      && hud.regressionWatch.riskyTurnFingerprint
+      && !autoCheckedFingerprints.has(`${workstreamId}:${hud.regressionWatch.riskyTurnFingerprint}`)
+    ) {
+      autoCheckedFingerprints.add(`${workstreamId}:${hud.regressionWatch.riskyTurnFingerprint}`)
+      void runHeadlessHudDeepCheck(workstreamId, {
+        kind: hud.recommendedVerifier,
+        trigger: 'auto_risky_turn',
+        fingerprint: hud.regressionWatch.riskyTurnFingerprint,
+      })
+    }
+
+    const anyRunningTerminal = currentWorkstreamTerminals().some((v) => v.record.status === 'running')
+    const fastUpdating = hud.narrative?.updating === true || hud.whatsGoingOn.activeApproval?.translating === true
+    if (
+      !document.hidden
+      && (anyRunningTerminal || fastUpdating || hud.regressionWatch.deepCheck.status === 'running')
+    ) {
+      scheduleHudRefresh(workstreamId, fastUpdating ? 1600 : 2600)
+    }
+  } catch {
+    // Sidecar may be restarting or older; ignore background HUD poll failure.
+  } finally {
+    hudRefreshInFlight = false
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && selectedProjectId) {
+    scheduleHudRefresh(selectedProjectId, 250)
+  }
+})
+
+function scheduleHudRefresh(workstreamId: string, delayMs = 1000) {
+  if (!workstreamId || selectedProjectId !== workstreamId || document.hidden) return
+  if (!hudOpen) {
+    updateHudToggleBadge(null)
+    return
+  }
+  const elapsed = Date.now() - hudLastRefreshAtMs
+  const effectiveDelay = Math.max(120, delayMs - Math.min(delayMs, Math.max(0, elapsed - 300)))
+  if (hudRefreshTimer !== null) window.clearTimeout(hudRefreshTimer)
+  hudRefreshTimer = window.setTimeout(() => {
+    hudRefreshTimer = null
+    if (selectedProjectId !== workstreamId || document.hidden || !hudOpen) return
+    void refreshSupervisorHud(workstreamId)
+  }, effectiveDelay)
+}
+
+async function sendHudPromptToBuilder(prompt: string, preferredBuilder?: AgentHarnessKind) {
+  const builderView = (preferredBuilder ? runningWorkstreamAgentTerminal(preferredBuilder) : undefined)
+    ?? activeRunningBuilderView()
+  if (builderView) {
+    selectTerminal(builderView.record.id)
+    const payload = builderView.record.bracketedPasteMode === false
+      ? prompt
+        .replace(/[\r\n]+/g, ' ')
+        .replace(/[\x00-\x1f\x7f-\x9f]/g, '')
+        .trim()
+      : terminalPastePayload(prompt)
+    if (!payload) return
+    await window.gogoagent.terminals.write(builderView.record.id, payload)
+    focusTerminalWithoutPageScroll(builderView)
+    const builderName = shortAgentName(builderView.record.kind as AgentHarnessKind)
+    terminalStatus.textContent = `Injected fix prompt into ${builderName} — review and press Enter.`
+    setHudTransientBusyMessage(`Injected fix prompt into ${builderName} — review and press Enter in terminal.`, 2600)
+    return
+  }
+
+  await copyText(prompt)
+  terminalStatus.textContent = `Copied fix prompt to clipboard (start or resume your builder tab and paste).`
+  setHudTransientBusyMessage('Copied prompt to clipboard — start or resume a builder terminal tab to paste.', 3200)
+}
+
+async function respondHudApproval(input: {
+  terminalId: string
+  promptId: string
+  value: string
+  isChoice: boolean
+}) {
+  if (!selectedProjectId) return
+  const activeHud = hudStateByWorkstream.get(selectedProjectId)
+  const expectedApproval = activeHud?.whatsGoingOn.activeApproval
+  const targetView = terminalViews.get(input.terminalId)
+  if (
+    !targetView
+    || targetView.record.workstreamId !== selectedProjectId
+    || targetView.record.status !== 'running'
+    || targetView.record.kind === 'shell'
+    || (expectedApproval && (expectedApproval.terminalId !== input.terminalId || expectedApproval.promptId !== input.promptId))
+  ) {
+    setAppNotice('Approval prompt changed or no longer belongs to this workstream.')
+    scheduleHudRefresh(selectedProjectId, 150)
+    return
+  }
+  try {
+    setHudTransientBusyMessage('Sending response to terminal…')
+    await window.gogoagent.terminals.respondDecision(input.terminalId, {
+      text: input.value,
+      choice: input.isChoice,
+      decisionId: input.isChoice ? input.promptId : undefined,
+      submit: true,
+    })
+    targetView.record.needsInput = false
+    renderTerminalTabs({ fit: false })
+    if (selectedProjectId) {
+      scheduleHudRefresh(selectedProjectId, 320)
+    }
+  } catch (error) {
+    setAppNotice(`Could not respond to approval prompt: ${(error as Error).message}`)
+  } finally {
+    setHudTransientBusyMessage(null)
+  }
+}
+
+async function startWorkstreamCrossCheck(kind: AgentHarnessKind) {
+  if (!currentDetail || crossCheckBusy || investigationBusy) return
+  const runningVerify = activeRunningVerifyView()
+  if (runningVerify && runningVerify.record.kind === kind) {
+    selectTerminal(runningVerify.record.id)
+    return
+  }
+  const workstreamId = currentDetail.project.id
+  crossCheckBusy = true
+  terminalStatus.textContent = `Preparing dossier and starting interactive read-only ${shortAgentName(kind)} tab…`
+  hudController?.setBusyMessage(`Launching interactive read-only ${shortAgentName(kind)} terminal…`)
+  try {
+    const size = preferredTerminalSize()
+    const { preview, terminal } = await window.gogoagent.workstreams.startCrossCheck(workstreamId, kind, {
+      cols: Math.max(60, size.cols),
+      rows: size.rows,
+    })
+    crossCheckPreviewByWorkstream.set(workstreamId, preview)
+    ensureTerminalView(terminal)
+    selectTerminal(terminal.id)
+    void loadWorkstreamReadableFiles(workstreamId)
+    terminalStatus.textContent = `${shortAgentName(kind)} running in enforced read-only/plan mode.`
+  } catch (error) {
+    if (currentDetail?.project.id === workstreamId) {
+      setAppNotice(`Could not start interactive verification: ${describeCrossCheckError(error)}`)
+    }
+  } finally {
+    crossCheckBusy = false
+    hudController?.setBusyMessage(null)
+    if (currentDetail?.project.id === workstreamId) renderWorkstreamAgents(currentDetail)
+  }
+}
+
+function setupSupervisorHud() {
+  const storedWidth = readStoredHudWidth()
+  terminalWorkspaceRow.style.setProperty('--hud-pane-width', storedWidth.cssValue)
+
+  hudController = createSupervisorHudController(terminalHudFrame, currentResolvedTheme(), {
+    onSelectPreset: (preset) => applyHudWidthPreset(preset, true),
+    onCloseHud: () => setHudOpen(false, true),
+    onOpenFileInReader: (relOrAbsPath) => {
+      if (!selectedProjectId) return
+      const cleanLoc = relOrAbsPath
+        .replace(/^[`"']+|[`"']+$/g, '')
+        .replace(/#L\d+(?:-L?\d+)?$/i, '')
+        .replace(/:\d+(?:-\d+)?(?::\d+)?$/, '')
+        .trim()
+      if (cleanLoc) void openFileReader(cleanLoc, selectedProjectId, activeTerminalId)
+    },
+    onSendPromptToBuilder: (prompt, preferredBuilder) => sendHudPromptToBuilder(prompt, preferredBuilder),
+    onRespondApproval: (input) => respondHudApproval(input),
+    onRunDeepCheck: async (kind) => {
+      if (!selectedProjectId) return
+      await runHeadlessHudDeepCheck(selectedProjectId, { kind, trigger: 'manual' })
+    },
+    onStartInteractiveVerify: (kind) => startWorkstreamCrossCheck(kind),
+    onOpenDossier: (kind) => prepareAndReadCrossCheckDossier(kind),
+    onToggleAutoCheckRisky: (enabled) => {
+      hudAutoCheckRisky = enabled
+      try { localStorage.setItem(HUD_AUTO_RISKY_STORAGE_KEY, enabled ? 'true' : 'false') } catch { /* ignore */ }
+      hudController?.setAutoCheckRisky(enabled)
+    },
+    onShortcut: (shortcut) => {
+      if (shortcut === 'workstreams') openSwitcher('workstreams')
+      else if (shortcut === 'views') openSwitcher('current')
+      else if (shortcut === 'notes') setReaderNotesOpen(readerNotesPanel.classList.contains('hidden'), true)
+      else if (shortcut === 'help') openKeyboardHelp()
+      else if (shortcut === 'focus-terminal') {
+        const view = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
+        if (view) focusTerminalWithoutPageScroll(view)
+      }
+    },
+  })
+  hudController.setWidthPreset(storedWidth.preset)
+  hudController.setAutoCheckRisky(hudAutoCheckRisky)
+  setHudOpen(hudOpen, false)
+
+  // Drag resizer with pointer capture + iframe drag shield for zero-stutter resizing beside xterm.
+  let dragging = false
+  terminalHudResizer.addEventListener('pointerdown', (event) => {
+    if (event.button !== 0) return
+    event.preventDefault()
+    dragging = true
+    try { terminalHudResizer.setPointerCapture(event.pointerId) } catch { /* ignore */ }
+    terminalHudResizer.classList.add('dragging')
+    terminalHudDragShield.classList.remove('hidden')
+  })
+  terminalHudResizer.addEventListener('pointermove', (event) => {
+    if (!dragging) return
+    const rowRect = terminalWorkspaceRow.getBoundingClientRect()
+    const maxHud = Math.max(320, Math.round(rowRect.width - 260))
+    const desired = Math.min(maxHud, Math.max(300, Math.round(rowRect.right - event.clientX)))
+    applyHudPixelWidth(desired, false)
+  })
+  const stopDrag = (event: PointerEvent) => {
+    if (!dragging) return
+    dragging = false
+    if (terminalHudResizer.hasPointerCapture(event.pointerId)) {
+      try { terminalHudResizer.releasePointerCapture(event.pointerId) } catch { /* ignore */ }
+    }
+    terminalHudResizer.classList.remove('dragging')
+    terminalHudDragShield.classList.add('hidden')
+    const paneWidth = Math.round(terminalHudPane.getBoundingClientRect().width)
+    if (paneWidth >= 300) {
+      try { localStorage.setItem(HUD_WIDTH_STORAGE_KEY, `${paneWidth}px`) } catch { /* ignore */ }
+    }
+    scheduleTerminalFit()
+  }
+  terminalHudResizer.addEventListener('pointerup', stopDrag)
+  terminalHudResizer.addEventListener('pointercancel', stopDrag)
+  terminalHudResizer.addEventListener('lostpointercapture', stopDrag)
+  terminalHudResizer.addEventListener('dblclick', () => applyHudWidthPreset('compact', true))
+  terminalHudResizer.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
+    event.preventDefault()
+    const rowRect = terminalWorkspaceRow.getBoundingClientRect()
+    const cur = terminalHudPane.getBoundingClientRect().width || 372
+    const delta = event.key === 'ArrowLeft' ? 28 : -28
+    const maxHud = Math.max(320, Math.round(rowRect.width - 260))
+    applyHudPixelWidth(Math.min(maxHud, Math.max(300, cur + delta)), true)
+  })
+}
+
 function reviewInvestigationStart(id: string, kind: AgentTerminalKind) {
   const item = investigations.find((entry) => entry.id === id && !entry.childWorkstreamId)
   if (!item || !currentDetail) return
@@ -2895,7 +3546,7 @@ function reviewInvestigationStart(id: string, kind: AgentTerminalKind) {
   investigationStartDirectory.textContent = currentDetail.project.repoRoot
   investigationStartWarning.textContent = currentWorkstreamTerminals().some((view) => view.record.status === 'running')
     ? 'An agent is already running in this workstream. Both agents will share the same working directory.' : ''
-  investigationStartDialog.showModal()
+  if (!investigationStartDialog.open) investigationStartDialog.showModal()
   investigationStartConfirm.focus()
 }
 
@@ -2972,17 +3623,19 @@ function showDocumentEditor(document: WorkstreamDocument, review?: { section: ke
 async function loadWorkstreamDocument(workstreamId: string, selectionVersion: number, quiet = false) {
   try {
     const document = await window.gogoagent.workstreams.getDocument(workstreamId)
-    if (selectionVersion !== projectSelectionVersion || currentDetail?.project.id !== workstreamId) return
-    if (documentEditing) return
+    if (selectionVersion !== projectSelectionVersion || selectedProjectId !== workstreamId || documentEditing) return
+    if (JSON.stringify(document) === JSON.stringify(currentWorkstreamDocument)) return
     currentWorkstreamDocument = document
     if (!quiet) documentStatus.textContent = ''
+    // Detail and document load concurrently. renderDetail draws both if the document arrives first.
+    if (!currentDetail) return
     renderWorkstreamDocument()
-    if (currentDetail) renderWorkstreamChanges(currentDetail)
+    renderWorkstreamChanges(currentDetail)
   } catch (error) {
-    if (selectionVersion !== projectSelectionVersion || currentDetail?.project.id !== workstreamId) return
+    if (selectionVersion !== projectSelectionVersion || selectedProjectId !== workstreamId) return
     if (documentEditing || quiet) return
     documentStatus.textContent = `Could not load working document: ${(error as Error).message}`
-    documentArticle.innerHTML = ''
+    if (!currentWorkstreamDocument) documentArticle.innerHTML = ''
   }
 }
 
@@ -3121,7 +3774,7 @@ function derivedWorkstreamState(detail: ProjectDetail): Record<WorkstreamStateFi
   const waiting = currentWorkstreamTerminals().find(terminalNeedsInput)
   return {
     goal: detail.project.name,
-    currentState: workstreamStatusNote(detail.project.id) || latest.value,
+    currentState: workstreamStatusNote(detail.project) || latest.value,
     blocker: waiting
       ? `${terminalLabel(waiting.record.kind)} is waiting for your input.`
       : '',
@@ -3354,8 +4007,19 @@ function runningWorkstreamAgentTerminal(kind: AgentTerminalKind) {
   ))
 }
 
+// Keep the same header on every tab. Only the primary agent action lives there.
+function placeLaunchButtons(primary?: AgentTerminalKind) {
+  const buttons = [newClaudeButton, newCodexButton, newAgyButton, newShellButton]
+  const quick = primary && { claude: newClaudeButton, codex: newCodexButton, agy: newAgyButton }[primary]
+  if (buttons.every(button => button.parentElement === (button === quick ? workstreamActions : terminalLaunchControls))) return
+  terminalLaunchControls.replaceChildren(...buttons.filter(button => button !== quick))
+  if (quick) workstreamActions.prepend(quick)
+}
+
 function renderWorkstreamLaunchLabels(detail: ProjectDetail | null) {
+  renderWorkstreamAgents(detail, selectedProjectId ? projects.find((p) => p.id === selectedProjectId) : null)
   if (!detail) {
+    placeLaunchButtons()
     setButtonLabel(newClaudeButton, 'Claude')
     setButtonLabel(newCodexButton, 'Codex')
     setButtonLabel(newAgyButton, 'AGY')
@@ -3392,6 +4056,7 @@ function renderWorkstreamLaunchLabels(detail: ProjectDetail | null) {
   ].filter((entry) => entry.session)
     .sort((a, b) => b.session!.updatedAt.localeCompare(a.session!.updatedAt))[0]
   const quickKind = quickRunning?.record.kind ?? quickResume?.kind
+  placeLaunchButtons(quickKind === 'shell' ? undefined : quickKind)
   const claudeVerb = runningClaude ? 'Show' : claudeResumeSession ? 'Resume' : 'Start'
   const codexVerb = runningCodex ? 'Show' : codexResumeSession ? 'Resume' : 'Start'
 
@@ -3432,7 +4097,14 @@ function renderWorkstreamLaunchLabels(detail: ProjectDetail | null) {
       : 'Start Antigravity CLI from this workstream repo. App conversations can be imported from its /resume picker.'
 }
 
+function setLauncherOpen(open: boolean) {
+  globalLaunchPanel.classList.toggle('hidden', !open)
+  globalLaunchToggle.setAttribute('aria-expanded', String(open))
+  if (!open) clearDirectorySuggestions()
+}
+
 function updateGlobalLaunchControls() {
+  globalLaunchToggle.disabled = globalLaunchInFlight
   globalCwdInput.disabled = globalLaunchInFlight
   globalBrowseButton.disabled = globalLaunchInFlight || window.gogoagent.system.remote
   globalUseCurrentButton.disabled = globalLaunchInFlight || !currentDetail
@@ -3483,6 +4155,71 @@ function createTerminalFitAddon(terminal: InstanceType<typeof window.Terminal>) 
   const addon = new FitAddon()
   terminal.loadAddon(addon)
   return addon
+}
+
+function createTerminalUnicode11Addon(terminal: InstanceType<typeof window.Terminal>) {
+  const Unicode11Addon = window.Unicode11Addon?.Unicode11Addon
+  if (!Unicode11Addon || !terminal.loadAddon) return undefined
+  try {
+    const addon = new Unicode11Addon()
+    terminal.loadAddon(addon)
+    if (terminal.unicode) terminal.unicode.activeVersion = '11'
+    return addon
+  } catch {
+    return undefined
+  }
+}
+
+function detachTerminalWebglAddon(view: TerminalView, disable = false) {
+  if (disable) view.webglDisabled = true
+  try {
+    view.webglContextLossDisposable?.dispose()
+  } catch {
+    // Ignore context-loss listener cleanup errors.
+  }
+  view.webglContextLossDisposable = undefined
+  if (view.webglAddon) {
+    try {
+      view.webglAddon.dispose()
+    } catch {
+      // Ignore already-disposed WebGL addon errors.
+    }
+    view.webglAddon = undefined
+  }
+}
+
+function syncActiveTerminalWebgl(activeView?: TerminalView) {
+  // Keep at most one active WebGL context in the window so many open workstream
+  // terminals never exhaust Chromium's WebGL context limit.
+  const target = activeView
+    && !activeView.element.classList.contains('hidden')
+    && !terminalHost.classList.contains('hidden')
+    && activeView.element.clientWidth >= 120
+    && activeView.element.clientHeight >= 120
+    ? activeView
+    : undefined
+
+  for (const view of terminalViews.values()) {
+    if (view !== target && view.webglAddon) {
+      detachTerminalWebglAddon(view, false)
+    }
+  }
+
+  if (!target || target.webglDisabled || target.webglAddon) return
+  const WebglAddon = window.WebglAddon?.WebglAddon
+  if (!WebglAddon || !target.terminal.loadAddon) return
+  try {
+    const addon = new WebglAddon()
+    target.webglAddon = addon
+    target.webglContextLossDisposable = addon.onContextLoss(() => {
+      detachTerminalWebglAddon(target, true)
+      target.terminal.refresh?.(0, Math.max(0, target.terminal.rows - 1))
+    })
+    target.terminal.loadAddon(addon)
+    target.terminal.refresh?.(0, Math.max(0, target.terminal.rows - 1))
+  } catch {
+    detachTerminalWebglAddon(target, true)
+  }
 }
 
 function isTerminalNearBottom(view: TerminalView) {
@@ -3616,9 +4353,13 @@ function preferredTerminalSize(view?: TerminalView) {
 
   if (width < 120) {
     const cardStyle = getComputedStyle(terminalCard)
+    const hudReserved = hudOpen && !terminalHudPane.classList.contains('hidden')
+      ? (terminalHudPane.getBoundingClientRect().width || 372) + 10
+      : 0
     width = terminalCard.clientWidth
       - parseFloat(cardStyle.paddingLeft || '0')
       - parseFloat(cardStyle.paddingRight || '0')
+      - hudReserved
   }
   if (width < 120) {
     const contentStyle = getComputedStyle(contentRoot)
@@ -3703,6 +4444,7 @@ function fitTerminalView(view: TerminalView | undefined) {
   if (view.element.classList.contains('hidden') || terminalHost.classList.contains('hidden')) return
   if (!view.element.getClientRects().length || view.element.clientWidth < 120 || view.element.clientHeight < 120) return
   const wasNearBottom = isTerminalNearBottom(view)
+  syncActiveTerminalWebgl(view)
   let fitted = fitTerminalWithAddon(view)
   if (!fitted) {
     const fallback = preferredTerminalSize(view)
@@ -3710,24 +4452,46 @@ function fitTerminalView(view: TerminalView | undefined) {
   }
   const sizeChanged = view.lastPtySize?.cols !== fitted.cols || view.lastPtySize?.rows !== fitted.rows
   if (wasNearBottom && (view.record.kind !== 'agy' || sizeChanged)) scrollTerminalToBottom(view)
+  let forceAgyRedraw = false
   if (!view.logRestoreStarted && view.record.kind === 'agy' && view.record.status === 'running') {
-    // AGY repeatedly redraws in place. Replaying its old cursor movements at
-    // a different window size can overwrite or clip text. Let the live PTY
-    // redraw the current screen after resize instead, while preserving
-    // bracketed-paste mode so Ctrl+V never sends raw newlines into AGY.
-    for (const chunk of view.pendingData) trackBracketedPasteMode(view.record, chunk.data)
     view.logRestoreStarted = true
     view.logRestored = true
-    view.awaitingRedraw = true
-    view.pendingData = []
-    view.pendingDataChars = 0
-    syncXtermBracketedPasteMode(view)
+    if (view.freshlyCreated) {
+      // Fresh AGY launch in this window: flush its startup ANSI modes (such as
+      // alt-screen & bracketed paste) and initial frame rather than dropping them.
+      const pending = view.pendingData.splice(0)
+      view.pendingDataChars = 0
+      for (const chunk of pending) {
+        trackBracketedPasteMode(view.record, chunk.data)
+        view.terminal.write(chunk.data)
+      }
+      if (pending.length === 0) {
+        syncXtermAltScreenMode(view)
+        syncXtermBracketedPasteMode(view)
+      }
+    } else {
+      // Re-attaching to an already-running AGY PTY (e.g. after frontend reload):
+      // restore alt-screen & paste modes and force a SIGWINCH repaint so AGY
+      // redraws cleanly at the visible dimensions even when cols/rows match.
+      for (const chunk of view.pendingData) trackBracketedPasteMode(view.record, chunk.data)
+      view.awaitingRedraw = true
+      view.pendingData = []
+      view.pendingDataChars = 0
+      syncXtermAltScreenMode(view)
+      syncXtermBracketedPasteMode(view)
+      forceAgyRedraw = true
+    }
     renderTerminalStatus()
   }
-  if (view.record.status === 'running' && sizeChanged) {
+  if (view.record.status === 'running' && (sizeChanged || forceAgyRedraw)) {
     const sentSize = { ...fitted }
     view.lastPtySize = sentSize
-    void window.gogoagent.terminals.resize(view.record.id, fitted.cols, fitted.rows).catch(() => {
+    void window.gogoagent.terminals.resize(
+      view.record.id,
+      fitted.cols,
+      fitted.rows,
+      forceAgyRedraw ? { forceRedraw: true } : undefined,
+    ).catch(() => {
       if (view.lastPtySize === sentSize) view.lastPtySize = undefined
     })
   }
@@ -3775,7 +4539,10 @@ async function restoreTerminalLog(view: TerminalView) {
     if (replay.data) {
       trackBracketedPasteMode(view.record, replay.data)
       view.terminal.write(replay.data)
-      if (updateTerminalNeedsInputSuppression(view, replay.data)) renderProjectsList()
+      if (updateTerminalNeedsInputSuppression(view, replay.data)) {
+        projects = sortProjectsByActivity(projects)
+        renderProjectsList()
+      }
     } else {
       view.terminal.write(`\x1b[90mgogoagent terminal · ${view.record.cwd}\x1b[0m\r\n`)
     }
@@ -3801,17 +4568,19 @@ async function restoreTerminalLog(view: TerminalView) {
   }
 }
 
-function ensureTerminalView(record: TerminalSessionRecord) {
+function ensureTerminalView(record: TerminalSessionRecord, options: { freshlyCreated?: boolean } = {}) {
   const existing = terminalViews.get(record.id)
   if (existing) {
     existing.record = record
+    if (options.freshlyCreated && !existing.logRestoreStarted) existing.freshlyCreated = true
     renderTerminalTabs()
     return existing
   }
 
   const terminal = new window.Terminal({
+    allowProposedApi: true,
     cursorBlink: true,
-    convertEol: true,
+    convertEol: false,
     fontFamily: TERMINAL_FONT_FAMILY,
     fontSize: TERMINAL_FONT_SIZE,
     lineHeight: TERMINAL_LINE_HEIGHT,
@@ -3831,12 +4600,14 @@ function ensureTerminalView(record: TerminalSessionRecord) {
   element.dataset.terminalId = record.id
   terminalHost.appendChild(element)
   const fitAddon = createTerminalFitAddon(terminal)
+  const unicode11Addon = createTerminalUnicode11Addon(terminal)
   terminal.open(element)
   const onDataDisposable = terminal.onData((data) => {
     const view = terminalViews.get(record.id)
     if (view) recordTerminalInput(view, data)
   })
   const linkProviderDisposable = registerTerminalFileLinkProvider(terminal, record.id)
+  const isMac = /mac/i.test(navigator.platform || navigator.userAgent)
   terminal.attachCustomKeyEventHandler?.((event) => {
     if (event.type !== 'keydown') return true
     if (event.altKey) return true
@@ -3852,11 +4623,12 @@ function ensureTerminalView(record: TerminalSessionRecord) {
       event.preventDefault()
       return false
     }
-    if (key === 'c' && copyTerminalSelection(view)) {
+    const copyPasteModifier = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey
+    if (copyPasteModifier && key === 'c' && copyTerminalSelection(view)) {
       event.preventDefault()
       return false
     }
-    if (key === 'v' && pasteClipboardIntoTerminal(view)) {
+    if (copyPasteModifier && key === 'v' && pasteClipboardIntoTerminal(view)) {
       event.preventDefault()
       return false
     }
@@ -3867,9 +4639,11 @@ function ensureTerminalView(record: TerminalSessionRecord) {
     record,
     terminal,
     fitAddon,
+    unicode11Addon,
     onDataDisposable,
     linkProviderDisposable,
     element,
+    freshlyCreated: options.freshlyCreated === true,
     logRestoreStarted: false,
     logRestored: false,
     pendingData: [],
@@ -3914,6 +4688,7 @@ function renderTerminalTabs(options: { fit?: boolean } = {}) {
   if (!terminals.length) {
     terminalTabs.innerHTML = ''
     activeTerminalId = null
+    syncActiveTerminalWebgl(undefined)
     renderTerminalStatus()
     if (currentDetail) renderWorkstreamDigest(currentDetail)
     renderWorkstreamLaunchLabels(currentDetail)
@@ -3934,12 +4709,13 @@ function renderTerminalTabs(options: { fit?: boolean } = {}) {
 
   terminalTabs.innerHTML = terminals
     .map((view) => {
-      const selected = view.record.id === activeTerminalId ? ' selected' : ''
+      const isSelected = view.record.id === activeTerminalId
+      const selected = isSelected ? ' selected' : ''
       const status = view.record.status === 'running'
         ? terminalNeedsInput(view) ? 'needs input' : 'running'
         : `exited${view.record.exitCode !== undefined ? ` ${view.record.exitCode}` : ''}`
       return `
-        <button class="terminal-tab${selected}" type="button" data-terminal-id="${esc(view.record.id)}" title="Show ${esc(view.record.title)}. Status: ${esc(status)}.">
+        <button class="terminal-tab${selected}" type="button" role="tab" aria-selected="${isSelected ? 'true' : 'false'}" data-terminal-id="${esc(view.record.id)}" title="Show ${esc(view.record.title)}. Status: ${esc(status)}.">
           <span class="terminal-tab-title">${iconMarkup(terminalKindIcon(view.record.kind), 'inline-icon')}${esc(view.record.title)}</span>
           <small>${esc(terminalLabel(view.record.kind))} · ${esc(status)}</small>
         </button>
@@ -3969,19 +4745,7 @@ function renderTerminalTabs(options: { fit?: boolean } = {}) {
   renderWorkstreamLaunchLabels(currentDetail)
 }
 
-function renderTerminalStatus() {
-  const view = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
-  if (!view) {
-    terminalStatus.textContent = 'No terminal selected.'
-    terminalCopyContextButton.disabled = !currentDetail
-    terminalPasteContextButton.disabled = true
-    terminalCopyLogButton.disabled = true
-    terminalCloseButton.disabled = true
-    terminalCloseButton.classList.remove('danger-button')
-    terminalCloseButton.innerHTML = buttonContent('x', 'Close')
-    return
-  }
-
+function renderTerminalLogStatus(view: TerminalView) {
   const pasteHint = view.record.kind === 'shell' || view.record.kind === 'agy'
     ? ' · paste context is only enabled for Claude/Codex tabs'
     : ''
@@ -3991,18 +4755,66 @@ function renderTerminalStatus() {
       ? ` · log ${fmtBytes(view.record.logBytes)}`
       : ''
   const redrawHint = view.awaitingRedraw ? ' · waiting for Antigravity to redraw' : ''
-  terminalStatus.textContent = `${view.record.status} · ${compactPath(view.record.cwd)}${logHint}${redrawHint}${pasteHint}`
+  const status = `${view.record.status} · ${compactPath(view.record.cwd)}${logHint}${redrawHint}${pasteHint}`
+  if (terminalStatus.textContent !== status) terminalStatus.textContent = status
+  const noLog = !view.record.logPath || view.record.logBytes === 0
+  if (terminalCopyLogButton.disabled !== noLog) terminalCopyLogButton.disabled = noLog
+}
+
+let terminalLogFrame: number | undefined
+function scheduleTerminalLogStatus(view: TerminalView) {
+  if (view.record.id !== activeTerminalId || terminalLogFrame !== undefined) return
+  terminalLogFrame = requestAnimationFrame(() => {
+    terminalLogFrame = undefined
+    const active = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
+    if (active) renderTerminalLogStatus(active)
+  })
+}
+
+let terminalEndArmedId: string | null = null
+let terminalEndArmedTimer: number | null = null
+
+function clearTerminalEndArm() {
+  terminalEndArmedId = null
+  if (terminalEndArmedTimer !== null) {
+    window.clearTimeout(terminalEndArmedTimer)
+    terminalEndArmedTimer = null
+  }
+}
+
+function renderTerminalStatus() {
+  const view = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
+  if (!view || view.record.id !== terminalEndArmedId || view.record.status !== 'running') {
+    clearTerminalEndArm()
+  }
   terminalCopyContextButton.disabled = !currentDetail
+  if (!view) {
+    terminalStatus.textContent = 'No terminal selected.'
+    terminalPasteContextButton.disabled = true
+    terminalCopyLogButton.disabled = true
+    terminalCloseButton.disabled = true
+    terminalCloseButton.classList.remove('danger-button', 'confirming')
+    terminalCloseButton.innerHTML = buttonContent('x', 'Close')
+    return
+  }
+
+  renderTerminalLogStatus(view)
   terminalPasteContextButton.disabled = !currentDetail || view.record.status !== 'running' || (view.record.kind !== 'claude' && view.record.kind !== 'codex')
-  terminalCopyLogButton.disabled = !view.record.logPath || view.record.logBytes === 0
   const isRunning = view.record.status === 'running'
+  const isArmed = isRunning && terminalEndArmedId === view.record.id
   terminalCloseButton.disabled = false
   terminalCloseButton.classList.toggle('danger-button', isRunning)
-  terminalCloseButton.innerHTML = buttonContent(isRunning ? 'square' : 'x', isRunning ? 'End' : 'Close')
+  terminalCloseButton.classList.toggle('confirming', isArmed)
+  terminalCloseButton.innerHTML = buttonContent(
+    isRunning ? 'square' : 'x',
+    isArmed ? 'Confirm end?' : isRunning ? 'End' : 'Close',
+  )
   terminalCloseButton.title = isRunning
-    ? view.record.kind === 'shell'
-      ? 'Terminate this shell process and close the terminal tab.'
-      : `Terminate the running ${terminalLabel(view.record.kind)} process and close the terminal tab.`
+    ? isArmed
+      ? `Click again to terminate the running ${terminalLabel(view.record.kind)} process and close this tab.`
+      : view.record.kind === 'shell'
+        ? 'Terminate this shell process and close the terminal tab (requires confirmation).'
+        : `Terminate the running ${terminalLabel(view.record.kind)} process and close the terminal tab (requires confirmation).`
     : view.record.userInteracted
       ? 'Close this terminal tab after saving its log metadata.'
       : 'Close this draft terminal tab. It will not be indexed unless it had user input.'
@@ -4016,9 +4828,16 @@ async function openTerminalWorkstream(record: TerminalSessionRecord) {
     return
   }
 
-  await loadAllProjects()
+  if (currentDetail?.project.id === record.workstreamId) {
+    selectTerminal(record.id)
+    return
+  }
+  const version = projectSelectionVersion
+  if (!projects.some((project) => project.id === record.workstreamId)) await loadAllProjects({ preserveActiveDetail: true })
+  if (version !== projectSelectionVersion) return
   if (projects.some((project) => project.id === record.workstreamId)) {
-    await selectProject(record.workstreamId)
+    await selectProject(record.workstreamId, 'terminal')
+    if (selectedProjectId !== record.workstreamId) return
   } else {
     showDraftWorkstream(view)
   }
@@ -4037,7 +4856,7 @@ async function activateOrCreateAgentTerminal(kind: AgentTerminalKind) {
 function continuationRepositoryMessage(review: ContinuationReview) {
   const { repository, detail } = review
   if (!repository.isRepository) {
-    return { warning: true, text: repository.summary }
+    return { warning: false, text: '' }
   }
   const warnings: string[] = []
   if (detail.project.branch && repository.branch && detail.project.branch !== repository.branch) {
@@ -4076,6 +4895,7 @@ function reviewContinuation(
     review.resumeSessionTitle,
   ].filter(Boolean).join(' · ')
   continuationRepositoryState.textContent = repositoryMessage.text
+  continuationRepositoryState.classList.toggle('hidden', !repositoryMessage.text)
   continuationRepositoryState.classList.toggle('warning', repositoryMessage.warning)
   continuationContext.value = review.context ?? ''
   continuationContextLabel.classList.toggle('hidden', !review.context)
@@ -4085,6 +4905,9 @@ function reviewContinuation(
     ? `Paste into ${label}`
     : review.context ? `${verb} ${label} and paste context` : `${verb} ${label}`
 
+  if (continuationDialog.open) {
+    return Promise.resolve({ decision: 'cancel' })
+  }
   return new Promise((resolve) => {
     let settled = false
     const finish = (decision: ContinuationDecision) => {
@@ -4102,7 +4925,7 @@ function reviewContinuation(
     continuationSecondaryButton.onclick = () => finish(mode === 'paste' ? 'copy' : 'without-context')
     continuationPrimaryButton.onclick = () => finish('with-context')
     continuationDialog.addEventListener('close', closed)
-    continuationDialog.showModal()
+    if (!continuationDialog.open) continuationDialog.showModal()
     window.setTimeout(() => (review.context ? continuationContext : continuationPrimaryButton).focus(), 0)
   })
 }
@@ -4201,12 +5024,14 @@ async function createTerminal(kind: TerminalKind, selectedNativeSessionId?: stri
         detailAtLaunch, kind, resumeSessionId, launchContextKind, claudeResumeSession?.title ?? codexResumeSession?.title ?? agyResumeSession?.title,
       )
       repository = review.repository
-      const result = await reviewContinuation(review)
-      if (result.decision === 'cancel') {
-        terminalStatus.textContent = 'Continuation canceled.'
-        return null
+      if (review.repository.isRepository || review.context) {
+        const result = await reviewContinuation(review)
+        if (result.decision === 'cancel') {
+          terminalStatus.textContent = 'Continuation canceled.'
+          return null
+        }
+        if (result.decision === 'with-context') reviewedContext = result.context
       }
-      if (result.decision === 'with-context') reviewedContext = result.context
     }
     terminalStatus.textContent = `${resumeSessionId ? 'Resuming' : 'Starting'} ${label}...`
     const size = preferredTerminalSize()
@@ -4220,7 +5045,7 @@ async function createTerminal(kind: TerminalKind, selectedNativeSessionId?: stri
       cols: size.cols,
       rows: size.rows,
     })
-    ensureTerminalView(record)
+    ensureTerminalView(record, { freshlyCreated: true })
     selectTerminal(record.id)
     if (repository) rememberContinuationRepository(detailAtLaunch, repository)
     if (reviewedContext) {
@@ -4255,6 +5080,7 @@ async function createTerminal(kind: TerminalKind, selectedNativeSessionId?: stri
 
 function showDraftWorkstream(view?: TerminalView) {
   projectSelectionVersion++
+  detailRoot.classList.remove('awaiting-detail')
   appShell.classList.add('detail-selected')
   appShell.classList.remove('sidebar-open', 'terminal-focused')
   setKnowledgeOpen(false)
@@ -4283,6 +5109,7 @@ function showDraftWorkstream(view?: TerminalView) {
     : `${cwd ? compactPath(cwd) : 'Default directory'} · not saved yet`
   detailMeta.title = view?.record.cwd ?? cwd
   terminalHelp.textContent = 'Choose Claude, Codex, AGY, or Shell to begin.'
+  hudController?.updateState(null)
   renderWorkstreamLaunchLabels(null)
   renderTerminalFocusButton(null)
   refineStatus.textContent = ''
@@ -4476,7 +5303,10 @@ async function startGlobalWorkstream() {
     globalLaunchStatus.textContent = `Starting ${label} in ${inspected.path}...`
     showDraftWorkstream()
     const record = await createTerminal(kind)
-    if (record) rememberDirectory(record.cwd)
+    if (record) {
+      rememberDirectory(record.cwd)
+      setLauncherOpen(false)
+    }
   } catch (error) {
     globalCwdInput.setAttribute('aria-invalid', 'true')
     globalLaunchStatus.textContent = `Could not start ${label}: ${(error as Error).message}`
@@ -4505,6 +5335,12 @@ function disposeTerminalView(id: string) {
   } catch {
     // Ignore disposal errors from already-torn-down link providers.
   }
+  detachTerminalWebglAddon(view, false)
+  try {
+    view.unicode11Addon?.dispose()
+  } catch {
+    // Ignore disposal errors from already-torn-down unicode addons.
+  }
   try {
     view.fitAddon?.dispose()
   } catch {
@@ -4529,6 +5365,18 @@ async function closeActiveTerminal() {
   const terminalId = activeTerminalId
   if (!terminalId) return
   const view = terminalViews.get(terminalId)
+  if (view?.record.status === 'running' && terminalEndArmedId !== terminalId) {
+    clearTerminalEndArm()
+    terminalEndArmedId = terminalId
+    terminalEndArmedTimer = window.setTimeout(() => {
+      clearTerminalEndArm()
+      renderTerminalStatus()
+    }, 4000)
+    renderTerminalStatus()
+    return
+  }
+  clearTerminalEndArm()
+  terminalCloseButton.disabled = true
   terminalStatus.textContent = view?.record.status === 'running'
     ? `Ending ${terminalLabel(view.record.kind)}...`
     : 'Closing terminal...'
@@ -4543,6 +5391,7 @@ async function closeActiveTerminal() {
       return
     }
     terminalStatus.textContent = `Could not close terminal: ${message}`
+    renderTerminalStatus()
   }
 }
 
@@ -4640,9 +5489,12 @@ async function loadExistingTerminals() {
 
 function setupTerminalEvents() {
   window.gogoagent.terminals.onCreated((record) => {
-    ensureTerminalView(record)
+    ensureTerminalView(record, { freshlyCreated: true })
     if (record.workstreamId === selectedProjectId && currentWorkstreamView === 'terminal' && !activeTerminalId) {
       selectTerminal(record.id)
+    }
+    if (record.workstreamId && record.workstreamId === selectedProjectId) {
+      scheduleHudRefresh(selectedProjectId, 300)
     }
     void refreshProjectsIfChanged()
     void loadAttention()
@@ -4660,7 +5512,10 @@ function setupTerminalEvents() {
       if (needsInput) view.needsInputSuppressed = false
     }
     const needsInputSuppressionChanged = writeTerminalData(view, data, logBytes)
-    renderTerminalStatus()
+    scheduleTerminalLogStatus(view)
+    if (view.record.workstreamId && view.record.workstreamId === selectedProjectId) {
+      scheduleHudRefresh(selectedProjectId, needsInputChanged ? 150 : 1400)
+    }
     if (needsInputChanged || needsInputSuppressionChanged) {
       if (terminalNeedsInput(view) && view.record.id === activeTerminalId) {
         settleTerminalAtBottom(view)
@@ -4684,6 +5539,7 @@ function setupTerminalEvents() {
     void loadAttention()
     if (record.workstreamId === selectedProjectId) {
       void loadWorkstreamReadableFiles(selectedProjectId)
+      scheduleHudRefresh(selectedProjectId, 300)
       window.setTimeout(() => void loadAllProjects({ preserveActiveDetail: true }), 1500)
     } else {
       window.setTimeout(() => void refreshProjectsIfChanged(), 1500)
@@ -4709,7 +5565,9 @@ async function checkHealth() {
     const health = await window.gogoagent.getHealth()
     const recovered = sidecarWasUnreachable
     sidecarWasUnreachable = false
-    setAppNotice('')
+    if (recovered || appNoticeSource === 'health') {
+      setAppNotice('')
+    }
     if (recovered) {
       if (typeof health.workstreamViewRevision === 'number') {
         lastWorkstreamViewRevision = health.workstreamViewRevision
@@ -4734,7 +5592,7 @@ async function checkHealth() {
       footerActivity.textContent = `${health.lastActivity.label} · ${fmtRelative(health.lastActivity.at)}`
       if (lastActivityRenderedAt !== health.lastActivity.at) {
         lastActivityRenderedAt = health.lastActivity.at
-        if (/title|Renamed|Scanned|terminal/i.test(health.lastActivity.label)) {
+        if (/title|Renamed|terminal|Updated|Imported|Auto-updated|Staged|Deep check|Cross-check/i.test(health.lastActivity.label)) {
           void refreshProjectsIfChanged()
         }
       }
@@ -4744,7 +5602,7 @@ async function checkHealth() {
     return true
   } catch (error) {
     sidecarWasUnreachable = true
-    setAppNotice(`Sidecar unreachable: ${(error as Error).message}`)
+    setAppNotice(`Sidecar unreachable: ${(error as Error).message}`, { source: 'health', tone: 'error' })
     footerActivity.textContent = ''
     return false
   }
@@ -4807,43 +5665,33 @@ function projectBelongsInCurrentList(project: Project) {
   return showArchivedWorkstreams ? Boolean(project.archivedAt) : !project.archivedAt
 }
 
-function pinnedWorkstreamRank(projectId: string) {
-  let rank = 0
-  for (const pinnedId of pinnedWorkstreamIds) {
-    if (pinnedId === projectId) return rank
-    rank += 1
-  }
-  return Number.POSITIVE_INFINITY
+function isRunningAgent(id: string) {
+  const record = terminalViews.get(id)?.record
+  return record?.status === 'running' && record.kind !== 'shell'
 }
 
-function projectAttentionRank(project: Project) {
-  const activeAgents = [...terminalViews.values()].filter((view) =>
-    view.record.workstreamId === project.id && view.record.kind !== 'shell' && view.record.status === 'running')
-  if (activeAgents.some(terminalNeedsInput)) return 0
-  if (activeAgents.length > 0) return 1
-  if (projectNeedsInputTerminalIds(project).length > 0) return 2
-  if ((project.activeTerminalIds?.length ?? 0) > 0) return 3
-  return 4
+function projectActivity(project: Project, waiting = projectNeedsInputTerminalIds(project)) {
+  if (waiting.length) return { group: 'Waiting', status: waiting.some(isRunningAgent) ? 'Agent needs input' : 'Terminal needs input' }
+  if (project.activeTerminalIds?.length) {
+    return { group: 'Running', status: project.activeTerminalIds.some(isRunningAgent) ? 'Agent running' : 'Terminal running' }
+  }
+  return { group: 'Recent', status: '' }
 }
 
 function sortProjectsByActivity(items: Project[]) {
-  return items.slice().sort((a, b) => {
-    const aPinned = pinnedWorkstreamIds.has(a.id)
-    const bPinned = pinnedWorkstreamIds.has(b.id)
-    if (aPinned || bPinned) {
-      if (aPinned !== bPinned) return aPinned ? -1 : 1
-      return pinnedWorkstreamRank(a.id) - pinnedWorkstreamRank(b.id)
-    }
-    const attentionDelta = projectAttentionRank(a) - projectAttentionRank(b)
-    if (attentionDelta !== 0) return attentionDelta
-    return b.lastUpdatedAt.localeCompare(a.lastUpdatedAt)
-  })
+  const pins = new Map([...pinnedWorkstreamIds].map((id, index) => [id, index]))
+  const groups = ['Waiting', 'Running', 'Recent']
+  const ranks = new Map(items.map(project => [
+    project.id, pins.get(project.id) ?? pins.size + groups.indexOf(projectActivity(project).group),
+  ]))
+  return items.slice().sort((a, b) =>
+    ranks.get(a.id)! - ranks.get(b.id)! || b.lastUpdatedAt.localeCompare(a.lastUpdatedAt))
 }
 
 function archivedViewEmptyMessage() {
   return showArchivedWorkstreams
     ? 'No archived workstreams.'
-    : 'No workstreams yet. In the sidebar, enter a working directory and choose Start, or work with Claude Code and Reload.'
+    : 'Choose New workstream to start in a directory, or reload after working with an agent.'
 }
 
 function togglePinnedWorkstream(projectId: string) {
@@ -4873,21 +5721,15 @@ function movePinnedWorkstream(projectId: string, direction: -1 | 1, focus: 'card
   void pushWorkspaceUiPatch({ pinnedWorkstreamIds: [...pinnedWorkstreamIds] })
   projects = sortProjectsByActivity(projects)
   renderProjectsList()
-  const card = [...projectsList.querySelectorAll<HTMLElement>('.project-card')]
-    .find((item) => item.dataset.projectId === projectId)
+  const card = projectRows.get(`card:${projectId}`)?.node
   if (focus === 'card') card?.focus()
-  else if (focus === 'button') card?.querySelector<HTMLButtonElement>(`button[data-move-direction="${direction}"]`)?.focus()
+  else if (focus === 'button') (card?.querySelector<HTMLButtonElement>(`button[data-move-direction="${direction}"]:enabled`) ?? card)?.focus()
 }
 
 function markWorkstreamUnread(workstreamId: string | undefined) {
   if (!workstreamId || workstreamId === selectedProjectId) return
   if (unreadWorkstreamIds.has(workstreamId)) return
   unreadWorkstreamIds.add(workstreamId)
-  renderProjectsList()
-}
-
-function clearWorkstreamUnread(workstreamId: string) {
-  if (!unreadWorkstreamIds.delete(workstreamId)) return
   renderProjectsList()
 }
 
@@ -4902,13 +5744,19 @@ function filterProjects(): Project[] {
   if (!q) return projects
   return projects.filter((p) => {
     const state = p.state
-    const haystack = `${p.name} ${p.repoRoot} ${p.branch ?? ''} ${workstreamStatusNote(p.id)} ${state?.goal ?? ''} ${state?.blocker ?? ''} ${state?.nextAction ?? ''}`.toLowerCase()
+    const haystack = `${p.name} ${p.repoRoot} ${p.branch ?? ''} ${workstreamStatusNote(p)} ${state?.goal ?? ''} ${state?.blocker ?? ''} ${state?.nextAction ?? ''}`.toLowerCase()
     return haystack.includes(q)
   })
 }
 
 async function openAttentionItem(item: AttentionItem) {
-  if (selectedProjectId !== item.workstreamId) await selectProject(item.workstreamId)
+  if (projectMoves.route(item.workstreamId)) return
+  setWorkstreamListOpen(false)
+  if (selectedProjectId !== item.workstreamId) {
+    const view = item.terminalId && terminalViews.has(item.terminalId) ? 'terminal' : item.kind === 'blocked' ? 'overview' : undefined
+    await selectProject(item.workstreamId, view)
+    if (selectedProjectId !== item.workstreamId) return
+  }
   if (item.terminalId && terminalViews.has(item.terminalId)) {
     selectTerminal(item.terminalId)
     return
@@ -4921,7 +5769,9 @@ async function openAttentionItem(item: AttentionItem) {
     }
     workstreamHandoff.open = true
     workstreamHandoff.scrollIntoView({ behavior: 'smooth', block: 'start' })
+    return
   }
+  setWorkstreamView('overview')
 }
 
 function renderAttention() {
@@ -4970,6 +5820,36 @@ async function loadAttention() {
   }
 }
 
+function editingMovingProject(ids: string[]) {
+  return selectedProjectId && ids.includes(selectedProjectId) &&
+    (stateEditing || documentEditing || !renameInput.classList.contains('hidden'))
+}
+
+const projectMoves = setupProjectMoves({
+  find: id => projects.find(project => project.id === id),
+  openLocal: id => { void selectProject(id) },
+  refresh: ids => {
+    if (selectedProjectId && ids.includes(selectedProjectId) && !editingMovingProject(ids)) {
+      showEmptyDetail('Project moved. Select a workstream to open it on the desktop.')
+    } else {
+      if (editingMovingProject(ids)) setAppNotice('Editing the local copy. Changes made here stay on this machine.', { tone: 'info' })
+      renderProjectsList()
+    }
+  },
+  save: async ids => {
+    if (editingMovingProject(ids)) {
+      throw new Error('Save your edits before moving this project.')
+    }
+    ids.forEach(id => flushPendingScratchpadSync(id))
+    await workspaceUiPatchQueue
+  },
+  notice: (message) => setAppNotice(message, { tone: /^Could not/i.test(message) ? 'error' : 'info' }),
+  bytes: fmtBytes,
+  compact: compactPath,
+})
+
+let projectRows = new Map<string, { html: string; node: HTMLElement }>()
+
 function renderProjectsList() {
   renderArchivedToggle()
   const filtered = filterProjects()
@@ -4977,6 +5857,7 @@ function renderProjectsList() {
   footerStats.textContent = `${projects.length} ${modeLabel} workstreams · ${projects.reduce((acc, p) => acc + p.sessionCount, 0)} sessions`
 
   if (!filtered.length) {
+    projectRows.clear()
     renderEmpty(projectsList, projects.length === 0 ? archivedViewEmptyMessage() : 'No matches.')
     return
   }
@@ -4984,123 +5865,125 @@ function renderProjectsList() {
   const visiblePinnedIds = projects.filter((project) => pinnedWorkstreamIds.has(project.id)).map((project) => project.id)
   const showOrderControls = !projectsSearch.value.trim()
 
-  projectsList.innerHTML = filtered
-    .map((project) => {
-      const selected = project.id === selectedProjectId ? ' selected' : ''
-      const pinned = pinnedWorkstreamIds.has(project.id)
-      const pinnedIndex = visiblePinnedIds.indexOf(project.id)
-      const unread = unreadWorkstreamIds.has(project.id) || (project.newSinceLastView && project.id !== selectedProjectId)
-      const statusNote = workstreamStatusNote(project.id)
-      const branch = project.branch ? `<span class="badge subtle">${esc(project.branch)}</span>` : ''
-      const nameOrigin = project.nameSource === 'generated'
-        ? '<span class="badge name-origin-badge generated" title="Generated by local Codex; edit the name to make it manual.">Generated</span>'
-        : project.nameSource === 'manual'
-          ? '<span class="badge name-origin-badge" title="Saved manually; automatic naming will not overwrite it.">Manual</span>'
-          : ''
-      const liveCount = project.activeTerminalIds?.length ?? 0
-      const needsInputIds = projectNeedsInputTerminalIds(project)
-      const needsInputCount = needsInputIds.length
-      const liveTitle = `${liveCount} live terminal${liveCount === 1 ? '' : 's'} attached.${needsInputCount > 0 ? ` ${needsInputCount} waiting for user input.` : ''}`
-      const liveIndicator = liveCount > 0
-        ? `
-          <span class="project-live-indicator${needsInputCount > 0 ? ' needs-input' : ''}" title="${esc(liveTitle)}" aria-label="${esc(liveTitle)}">
-            <span class="project-live-dot" aria-hidden="true"></span>
-            ${needsInputCount > 0 ? `<button class="project-input-indicator" type="button" data-input-project-id="${esc(project.id)}" data-input-terminal-id="${esc(needsInputIds[0] ?? '')}" title="Jump to waiting terminal." aria-label="Jump to waiting terminal">&gt;</button>` : ''}
-          </span>
-        `
-        : ''
-      const pinTitle = pinned ? 'Unpin workstream.' : 'Pin workstream.'
-      const lastActive = fmtRelative(project.lastUpdatedAt)
-      const pathLabel = compactPath(project.repoRoot)
-      return `
-        <div class="project-card${selected}${project.archivedAt ? ' archived' : ''}${pinned ? ' pinned' : ''}${unread ? ' unread' : ''}" data-project-id="${esc(project.id)}" role="button" tabindex="0" title="Open ${esc(project.name)}. Last active ${esc(lastActive)}. ${esc(project.repoRoot)}.">
-          <span class="project-card-title-row">
-            <span class="project-title-with-origin">
-              <span class="session-card-title">${esc(project.name)}</span>
-              ${nameOrigin}
-              ${unread ? '<span class="badge subtle">New</span>' : ''}
-            </span>
-            <span class="project-card-controls">
-              ${pinned && showOrderControls && visiblePinnedIds.length > 1 ? `
-                <button class="project-move-button icon-button secondary-button" type="button" data-move-project-id="${esc(project.id)}" data-move-direction="-1" title="Move pinned workstream up (Alt+↑ when focused)." aria-label="Move ${esc(project.name)} up" ${pinnedIndex === 0 ? 'disabled' : ''}>${iconMarkup('arrow-up')}</button>
-                <button class="project-move-button icon-button secondary-button" type="button" data-move-project-id="${esc(project.id)}" data-move-direction="1" title="Move pinned workstream down (Alt+↓ when focused)." aria-label="Move ${esc(project.name)} down" ${pinnedIndex === visiblePinnedIds.length - 1 ? 'disabled' : ''}>${iconMarkup('arrow-down')}</button>
-              ` : ''}
-              <button class="project-pin-button icon-button secondary-button${pinned ? ' pinned' : ''}" type="button" data-pin-project-id="${esc(project.id)}" title="${esc(pinTitle)}" aria-label="${esc(pinTitle)}" aria-pressed="${pinned ? 'true' : 'false'}">
-                ${iconMarkup('pin')}
-              </button>
-              ${liveIndicator}
-            </span>
-          </span>
-          <span class="project-card-meta-row">
-            <span class="session-card-path" title="${esc(project.repoRoot)}">${esc(pathLabel)}</span>
-            <span class="session-card-meta" title="${esc(project.lastUpdatedAt)}">${esc(lastActive)}</span>
-          </span>
-          ${statusNote ? `<span class="project-status-note" title="${esc(statusNote)}">${esc(statusNote)}</span>` : ''}
-          ${branch ? `<span class="chip-row">${branch}</span>` : ''}
-        </div>
-      `
-    })
-    .join('')
-
-  projectsList.querySelectorAll<HTMLButtonElement>('.project-pin-button').forEach((button) => {
-    button.addEventListener('keydown', (event) => {
-      event.stopPropagation()
-    })
-    button.addEventListener('click', (event) => {
-      event.stopPropagation()
-      const id = button.dataset.pinProjectId
-      if (!id) return
-      togglePinnedWorkstream(id)
-    })
-  })
-
-  projectsList.querySelectorAll<HTMLButtonElement>('.project-move-button').forEach((button) => {
-    button.addEventListener('keydown', (event) => event.stopPropagation())
-    button.addEventListener('click', (event) => {
-      event.stopPropagation()
-      const id = button.dataset.moveProjectId
-      const direction = Number(button.dataset.moveDirection)
-      if (id && (direction === -1 || direction === 1)) movePinnedWorkstream(id, direction)
-    })
-  })
-
-  projectsList.querySelectorAll<HTMLButtonElement>('.project-input-indicator').forEach((button) => {
-    button.addEventListener('keydown', (event) => {
-      event.stopPropagation()
-      if (event.key !== 'Enter' && event.key !== ' ') return
-      event.preventDefault()
-      const projectId = button.dataset.inputProjectId
-      if (!projectId) return
-      void jumpToNeedsInputTerminal(projectId, button.dataset.inputTerminalId || undefined)
-    })
-    button.addEventListener('click', (event) => {
-      event.stopPropagation()
-      const projectId = button.dataset.inputProjectId
-      if (!projectId) return
-      void jumpToNeedsInputTerminal(projectId, button.dataset.inputTerminalId || undefined)
-    })
-  })
-
-  projectsList.querySelectorAll<HTMLElement>('.project-card').forEach((card) => {
-    const open = () => {
-      const id = card.dataset.projectId
-      if (!id) return
-      selectProject(id)
+  // Retain unchanged cards across syncs, searches and selection changes.
+  const nextRows = new Map<string, { html: string; node: HTMLElement }>()
+  const template = document.createElement('template')
+  function addRow(key: string, html: string) {
+    let row = projectRows.get(key)
+    if (row?.html !== html) {
+      template.innerHTML = html.trim()
+      row = { html, node: template.content.firstElementChild as HTMLElement }
     }
-    card.addEventListener('click', open)
-    card.addEventListener('keydown', (event) => {
-      if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
-        event.preventDefault()
-        const id = card.dataset.projectId
-        if (id && pinnedWorkstreamIds.has(id) && showOrderControls) movePinnedWorkstream(id, event.key === 'ArrowUp' ? -1 : 1, 'card')
-        return
-      }
-      if (event.key !== 'Enter' && event.key !== ' ') return
-      event.preventDefault()
-      open()
-    })
-  })
+    nextRows.set(key, row)
+  }
+
+  let previousGroup = ''
+  for (const project of filtered) {
+    const needsInputIds = projectNeedsInputTerminalIds(project)
+    const group = pinnedWorkstreamIds.has(project.id) ? 'Pinned' : projectActivity(project, needsInputIds).group
+    if (group !== previousGroup && !showArchivedWorkstreams) {
+      addRow(group, `<h3 class="project-group-label">${group}</h3>`)
+      previousGroup = group
+    }
+    const selected = project.id === selectedProjectId ? ' selected' : ''
+    const pinned = pinnedWorkstreamIds.has(project.id)
+    const pinnedIndex = pinned ? visiblePinnedIds.indexOf(project.id) : -1
+    const unread = unreadWorkstreamIds.has(project.id) || (project.newSinceLastView && project.id !== selectedProjectId)
+    const statusNote = workstreamStatusNote(project)
+    const branch = project.branch ? `<span class="project-branch"> · ${esc(project.branch)}</span>` : ''
+    const nameOrigin = project.nameSource === 'generated'
+      ? '<span class="badge name-origin-badge generated" title="Generated by local Codex; edit the name to make it manual.">Generated</span>'
+      : project.nameSource === 'manual'
+        ? '<span class="badge name-origin-badge" title="Saved manually; automatic naming will not overwrite it.">Manual</span>'
+        : ''
+    const liveCount = project.activeTerminalIds?.length ?? 0
+    const needsInputCount = needsInputIds.length
+    const liveTitle = `${liveCount} live terminal${liveCount === 1 ? '' : 's'} attached.${needsInputCount > 0 ? ` ${needsInputCount} waiting for user input.` : ''}`
+    const liveIndicator = liveCount > 0
+      ? `
+        <span class="project-live-indicator${needsInputCount > 0 ? ' needs-input' : ''}" title="${esc(liveTitle)}" aria-label="${esc(liveTitle)}">
+          <span class="project-live-dot" aria-hidden="true"></span>
+          ${needsInputCount > 0 ? `<button class="project-input-indicator" type="button" data-input-project-id="${esc(project.id)}" data-input-terminal-id="${esc(needsInputIds[0] ?? '')}" title="Jump to waiting terminal." aria-label="Jump to waiting terminal">&gt;</button>` : ''}
+        </span>
+      `
+      : ''
+    const pinTitle = pinned ? 'Unpin workstream.' : 'Pin workstream.'
+    const lastActive = fmtRelative(project.lastUpdatedAt)
+    const pathLabel = compactPath(project.repoRoot)
+    const desktop = projectMoves.label(project.id)
+    addRow(`card:${project.id}`, `
+      <div class="project-card${selected}${project.archivedAt ? ' archived' : ''}${pinned ? ' pinned' : ''}${unread ? ' unread' : ''}" data-project-id="${esc(project.id)}" role="button" tabindex="0" title="Open ${esc(project.name)}. Last active ${esc(lastActive)}. ${esc(project.repoRoot)}.">
+        <span class="project-card-title-row">
+          <span class="project-title-with-origin">
+            <span class="session-card-title">${esc(project.name)}</span>
+            ${nameOrigin}
+            ${unread ? '<span class="badge subtle">New</span>' : ''}
+          </span>
+          <span class="project-card-controls">
+            ${pinned && showOrderControls && visiblePinnedIds.length > 1 ? `
+              <button class="project-move-button icon-button secondary-button" type="button" data-move-project-id="${esc(project.id)}" data-move-direction="-1" title="Move pinned workstream up (Alt+↑ when focused)." aria-label="Move ${esc(project.name)} up" ${pinnedIndex === 0 ? 'disabled' : ''}>${iconMarkup('arrow-up')}</button>
+              <button class="project-move-button icon-button secondary-button" type="button" data-move-project-id="${esc(project.id)}" data-move-direction="1" title="Move pinned workstream down (Alt+↓ when focused)." aria-label="Move ${esc(project.name)} down" ${pinnedIndex === visiblePinnedIds.length - 1 ? 'disabled' : ''}>${iconMarkup('arrow-down')}</button>
+            ` : ''}
+            <button class="project-pin-button icon-button secondary-button${pinned ? ' pinned' : ''}" type="button" data-pin-project-id="${esc(project.id)}" title="${esc(pinTitle)}" aria-label="${esc(pinTitle)}" aria-pressed="${pinned ? 'true' : 'false'}">
+              ${iconMarkup('pin')}
+            </button>
+            ${liveIndicator}
+          </span>
+        </span>
+        <span class="project-card-meta-row">
+          ${desktop ? `<span class="project-desktop" title="Open on ${esc(desktop)}. Right-click for the local copy.">↗ ${esc(desktop)}</span>` : ''}
+          <span class="session-card-path" title="${esc(project.repoRoot)}${project.branch ? ` · ${esc(project.branch)}` : ''}">${esc(pathLabel)}${branch}</span>
+          <span class="session-card-meta" title="${esc(project.lastUpdatedAt)}">${esc(lastActive)}</span>
+        </span>
+        ${statusNote ? `<span class="project-status-note" title="${esc(statusNote)}">${esc(statusNote)}</span>` : ''}
+      </div>
+    `)
+  }
+
+  if (!projectRows.size) projectsList.replaceChildren()
+  for (const [key, row] of projectRows) {
+    if (nextRows.get(key) !== row) row.node.remove()
+  }
+  let cursor = projectsList.firstElementChild
+  for (const { node } of nextRows.values()) {
+    if (node !== cursor) projectsList.insertBefore(node, cursor)
+    else cursor = cursor.nextElementSibling
+  }
+  projectRows = nextRows
 }
+
+projectsList.addEventListener('click', (event) => {
+  if (!(event.target instanceof Element)) return
+  const id = event.target.closest<HTMLElement>('.project-card')?.dataset.projectId
+  if (!id) return
+  const button = event.target.closest('button')
+  if (!button) {
+    if (!projectMoves.route(id)) void selectProject(id)
+  }
+  else if (button.dataset.pinProjectId) {
+    togglePinnedWorkstream(id)
+    const card = projectRows.get(`card:${id}`)?.node
+    card?.querySelector<HTMLButtonElement>('.project-pin-button')?.focus({ preventScroll: true })
+    card?.scrollIntoView({ block: 'nearest' })
+  } else if (button.dataset.moveProjectId) {
+    movePinnedWorkstream(id, button.dataset.moveDirection === '-1' ? -1 : 1)
+  } else if (button.dataset.inputProjectId) {
+    void jumpToNeedsInputTerminal(id, button.dataset.inputTerminalId || undefined)
+  }
+})
+
+projectsList.addEventListener('keydown', (event) => {
+  if (!(event.target instanceof HTMLElement)) return
+  const id = event.target.dataset.projectId
+  if (!id) return // Nested buttons handle Enter and Space natively.
+  if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
+    event.preventDefault()
+    if (pinnedWorkstreamIds.has(id) && !projectsSearch.value.trim()) movePinnedWorkstream(id, event.key === 'ArrowUp' ? -1 : 1, 'card')
+  } else if (event.key === 'Enter' || event.key === ' ') {
+    event.preventDefault()
+    if (!projectMoves.route(id)) void selectProject(id)
+  }
+})
 
 function syncProjectFromDetail(project: Project) {
   const existing = projects.find((entry) => entry.id === project.id)
@@ -5128,6 +6011,7 @@ function syncProjectFromDetail(project: Project) {
     existing.lastUpdatedAt === project.lastUpdatedAt &&
     existing.draft === project.draft &&
     JSON.stringify(existing.state ?? null) === JSON.stringify(project.state ?? null) &&
+    JSON.stringify(existing.agentUsage ?? null) === JSON.stringify(project.agentUsage ?? null) &&
     sameStringArray(existing.activeTerminalIds, project.activeTerminalIds) &&
     sameStringArray(existing.needsInputTerminalIds, project.needsInputTerminalIds) &&
     existing.archivedAt === project.archivedAt
@@ -5158,6 +6042,8 @@ function showEmptyDetail(message = 'Select a workstream.') {
   detailEmptyText.textContent = message
   detailMeta.title = ''
   workstreamDigest.innerHTML = ''
+  hudController?.updateState(null)
+  renderWorkstreamAgents(null)
   renderTerminalFocusButton(null)
   renderProjectsList()
   updateTimelineControls()
@@ -5165,7 +6051,7 @@ function showEmptyDetail(message = 'Select a workstream.') {
 }
 
 // ---------- Project detail ----------
-async function selectProject(projectId: string) {
+async function selectProject(projectId: string, initialView?: WorkstreamView) {
   const selectionVersion = ++projectSelectionVersion
   appShell.classList.add('detail-selected')
   appShell.classList.remove('sidebar-open', 'terminal-focused')
@@ -5180,13 +6066,14 @@ async function selectProject(projectId: string) {
     changeSessionDetails = []
     changeSessionCount = 0
     changeSessionLoad = 'loading'
-    currentWorkstreamView = rememberedWorkstreamView(projectId)
-    detailRoot.dataset.view = currentWorkstreamView
-    workstreamViewTabs.querySelectorAll<HTMLButtonElement>('.workstream-view-tab').forEach((button) => {
-      button.setAttribute('aria-pressed', button.dataset.view === currentWorkstreamView ? 'true' : 'false')
-    })
+    viewScrollPositions.clear()
+    currentWorkstreamView = initialView ?? rememberedWorkstreamView(projectId)
+    renderViewTabs()
     refineButton.disabled = activeRefineProjectId === projectId
-    currentWorkstreamDocument = null
+    if (currentWorkstreamDocument) {
+      setCachedValue(projectDocumentCache, currentWorkstreamDocument.workstreamId, currentWorkstreamDocument)
+    }
+    currentWorkstreamDocument = getCachedValue(projectDocumentCache, projectId, PROJECT_DETAIL_CACHE_MS) ?? null
     pendingWorkstreamDocument = null
     documentEditing = false
     documentStatus.textContent = ''
@@ -5198,12 +6085,16 @@ async function selectProject(projectId: string) {
     investigationStatus.textContent = ''
     investigationList.innerHTML = '<p class="meta">Loading linked investigations…</p>'
     investigationParent.classList.add('hidden')
+    hudController?.updateState(hudStateByWorkstream.get(projectId) ?? null)
   }
   if (switchedWorkstreams && selectedProjectId) {
     void window.gogoagent.projects.markViewed(selectedProjectId, activeTerminalId ?? undefined).catch(() => undefined)
   }
-  const cachedDetail = getCachedValue(projectDetailCache, projectId, PROJECT_DETAIL_CACHE_MS)
+  const cachedDetail = !switchedWorkstreams && currentDetail
+    ? currentDetail
+    : getCachedValue(projectDetailCache, projectId, PROJECT_DETAIL_CACHE_MS)
   selectedProjectId = projectId
+  setHudOpen(hudOpen, false)
   disarmReaderNotesClear()
   readerNotesStatus.textContent = ''
   renderReadingList()
@@ -5211,9 +6102,10 @@ async function selectProject(projectId: string) {
   renderRecentReadableFiles()
   if (switchedWorkstreams && fileReaderPath.value) void readReaderPath()
   void loadWorkstreamReadableFiles(projectId)
+  void refreshSupervisorHud(projectId)
   setStateEditing(false)
   workstreamStateStatus.textContent = ''
-  clearWorkstreamUnread(projectId)
+  unreadWorkstreamIds.delete(projectId)
   setRenameEditing(false)
   renameStatus.textContent = ''
   renderProjectsList() // re-render to update .selected
@@ -5224,19 +6116,23 @@ async function selectProject(projectId: string) {
   detailRoot.classList.remove('terminal-focus')
   if (switchedWorkstreams) contentRoot.scrollTop = 0
 
-  if (cachedDetail) {
+  detailRoot.classList.toggle('awaiting-detail', !cachedDetail)
+  if (cachedDetail && switchedWorkstreams) {
     currentDetail = cachedDetail
     renderDetail(cachedDetail)
     renderOverviewChat()
     renderInvestigations()
-  } else {
+  } else if (!cachedDetail) {
     currentDetail = null
-    detailTitle.textContent = 'Loading…'
+    const listed = projects.find(project => project.id === projectId)
+    detailTitle.textContent = listed?.name ?? 'Workstream'
     detailMeta.textContent = ''
     detailMeta.title = ''
+    if (listed) renderDetailMeta(listed)
     detailSubtitle.textContent = 'Workstream'
-    renderWorkstreamLaunchLabels(null)
-    renderTerminalFocusButton(null)
+    renderWorkstreamDocument()
+    renderTerminalTabs()
+    applyTerminalFocus(listed ?? null)
     renderEmpty(workstreamDigest, 'Loading…')
     renderEmpty(detailTimeline, 'Loading timeline…')
     renderEmpty(detailRefined, 'Loading…')
@@ -5249,6 +6145,7 @@ async function selectProject(projectId: string) {
   updateGlobalLaunchControls()
 
   const terminalBeforeFetch = activeTerminalId
+  void loadWorkstreamDocument(projectId, selectionVersion)
   try {
     const freshDetail = await getProjectDetail(projectId)
     if (selectionVersion !== projectSelectionVersion || selectedProjectId !== projectId) return
@@ -5265,9 +6162,8 @@ async function selectProject(projectId: string) {
       lastViewedTerminalIdsByWorkstream.set(projectId, freshDetail.project.view.terminalId)
     }
     syncProjectFromDetail(currentDetail.project)
-    renderDetail(currentDetail)
+    renderDetail(currentDetail, switchedWorkstreams ? cachedDetail : null)
     renderOverviewChat()
-    void loadWorkstreamDocument(projectId, selectionVersion)
     void loadWorkstreamChanges(currentDetail, selectionVersion)
     void loadInvestigations(projectId, selectionVersion)
     void loadWorkstreamContextPreview(currentDetail, selectionVersion)
@@ -5284,9 +6180,12 @@ async function selectProject(projectId: string) {
     }
   } catch (error) {
     if (selectionVersion !== projectSelectionVersion || selectedProjectId !== projectId) return
-    detailTitle.textContent = 'Error'
+    detailRoot.classList.remove('awaiting-detail')
+    detailTitle.textContent = 'Could not load workstream'
     detailMeta.textContent = (error as Error).message
-    detailMeta.title = ''
+    detailMeta.title = (error as Error).message
+    setAppNotice(`Could not load workstream: ${(error as Error).message}`)
+    renderEmpty(detailTimeline, 'Failed to load this workstream. Refresh or re-select it from the sidebar to retry.')
   }
 }
 
@@ -5310,7 +6209,16 @@ function renderTerminalFocusButton(project: Project | null) {
   terminalFocusButton.setAttribute('aria-label', focused ? 'Exit focused terminal' : 'Focus terminal')
 }
 
+function renderViewTabs() {
+  detailRoot.dataset.view = currentWorkstreamView
+  for (const button of viewButtons) {
+    button.setAttribute('aria-pressed', String(button.dataset.view === currentWorkstreamView))
+  }
+}
+
 function setWorkstreamView(view: WorkstreamView) {
+  const changed = currentWorkstreamView !== view
+  if (changed) viewScrollPositions.set(currentWorkstreamView, contentRoot.scrollTop)
   if (view !== 'overview') setKnowledgeOpen(false)
   if (view !== 'reader') hideReaderSelectionBar()
   currentWorkstreamView = view
@@ -5318,31 +6226,28 @@ function setWorkstreamView(view: WorkstreamView) {
     lastWorkstreamViews.set(selectedProjectId, view)
     saveStringRecord(LAST_WORKSTREAM_VIEWS_STORAGE_KEY, lastWorkstreamViews)
   }
-  detailRoot.dataset.view = view
-  workstreamViewTabs.querySelectorAll<HTMLButtonElement>('.workstream-view-tab').forEach((button) => {
-    button.setAttribute('aria-pressed', button.dataset.view === view ? 'true' : 'false')
-  })
+  renderViewTabs()
   applyTerminalFocus(currentDetail?.project ?? null)
-  if (view === 'terminal') {
-    const terminal = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
-    scheduleTerminalFit(terminal)
-  } else if (view === 'overview') {
+  if (changed) contentRoot.scrollTop = viewScrollPositions.get(view) ?? 0
+  if (view === 'overview') {
     if (selectedProjectId && !documentEditing) void loadWorkstreamDocument(selectedProjectId, projectSelectionVersion, true)
   } else if (view === 'reader') {
     if (selectedProjectId) void loadWorkstreamReadableFiles(selectedProjectId)
     ;(fileReaderForm.classList.contains('hidden') ? fileReaderContent : fileReaderPath).focus({ preventScroll: true })
+  } else if (view === 'terminal') {
+    if (selectedProjectId) void refreshSupervisorHud(selectedProjectId)
+    scheduleTerminalFit()
   }
-  contentRoot.scrollTop = 0
 }
 
 function switcherTargets(query: string): SwitcherTarget[] {
   const workstream = currentDetail?.project
   const views: SwitcherTarget[] = switcherScope === 'current' && workstream
-    ? (['overview', 'reader', 'activity', 'terminal'] as const).map((view) => ({
+    ? viewButtons.map((button) => ({
         kind: 'view',
-        title: view[0].toUpperCase() + view.slice(1),
+        title: button.textContent ?? '',
         detail: workstream.name,
-        view,
+        view: button.dataset.view as WorkstreamView,
       }))
     : []
   const terminals: SwitcherTarget[] = (switcherScope === 'current' ? currentWorkstreamTerminals() : [])
@@ -5357,9 +6262,6 @@ function switcherTargets(query: string): SwitcherTarget[] {
       const status = terminalNeedsInput(view) ? 'Needs input' : record.status === 'running' ? 'Running' : 'Ended'
       return { kind: 'terminal', title: record.title, detail: `${owner} · ${terminalLabel(record.kind)} · ${status}`, id: record.id }
     })
-  const activeAgentIds = new Set([...terminalViews.values()]
-    .filter((view) => view.record.kind !== 'shell' && view.record.status === 'running')
-    .map((view) => view.record.id))
   const hasQuery = Boolean(query.trim())
   const rawDocs = switcherScope === 'current' && workstream ? readerSuggestedFiles : []
   const docs: SwitcherTarget[] = (hasQuery
@@ -5371,23 +6273,17 @@ function switcherTargets(query: string): SwitcherTarget[] {
     detail: `${readableFileSourceLabel(file.source)} · ${file.displayPath} · ${fmtRelative(file.modifiedAt)}`,
     path: file.path,
   }))
-  const currentTargets: SwitcherTarget[] = []
-  if (views[0]) currentTargets.push(views[0])
-  currentTargets.push(...terminals.filter((target) => target.kind === 'terminal' && activeAgentIds.has(target.id)))
+  const currentTargets = [...views]
+  currentTargets.push(...terminals.filter((target) => target.kind === 'terminal' && isRunningAgent(target.id)))
   currentTargets.push(...docs)
-  currentTargets.push(...views.slice(1))
-  currentTargets.push(...terminals.filter((target) => target.kind === 'terminal' && !activeAgentIds.has(target.id)))
+  currentTargets.push(...terminals.filter((target) => target.kind === 'terminal' && !isRunningAgent(target.id)))
   const workstreams: SwitcherTarget[] = (switcherScope === 'workstreams' ? projects : [])
     .map((project) => {
-      const attention = projectAttentionRank(project)
-      const status = attention === 0 ? 'Agent needs input · '
-        : attention === 1 ? 'Agent running · '
-          : attention === 2 ? 'Terminal needs input · '
-            : attention === 3 ? 'Terminal running · ' : ''
+      const { status } = projectActivity(project)
       return {
         kind: 'workstream',
         title: project.name,
-        detail: `${pinnedWorkstreamIds.has(project.id) ? 'Pinned · ' : ''}${status}${compactPath(project.repoRoot)}${project.archivedAt ? ' · Archived' : ''}`,
+        detail: [pinnedWorkstreamIds.has(project.id) && 'Pinned', projectMoves.label(project.id), status, compactPath(project.repoRoot), project.archivedAt && 'Archived'].filter(Boolean).join(' · '),
         id: project.id,
       }
     })
@@ -5468,10 +6364,19 @@ function openSwitcher(scope: 'workstreams' | 'current') {
   switcherQuery.focus()
 }
 
+let keyboardHelpReturnFocus: HTMLElement | null = null
+
 function openKeyboardHelp() {
   if (keyboardHelpDialog.open || document.querySelector('dialog[open]')) return
-  keyboardHelpDialog.showModal()
+  keyboardHelpReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
+  if (!keyboardHelpDialog.open) keyboardHelpDialog.showModal()
 }
+
+keyboardHelpDialog.addEventListener('close', () => {
+  const target = keyboardHelpReturnFocus
+  keyboardHelpReturnFocus = null
+  if (target?.isConnected) target.focus()
+})
 
 async function chooseSwitcherTarget(index: number) {
   const target = switcherItems[index]
@@ -5485,7 +6390,9 @@ async function chooseSwitcherTarget(index: number) {
     } else if (target.kind === 'doc') {
       await openFileReader(target.path, selectedProjectId, activeTerminalId)
     } else if (target.kind === 'workstream') {
+      if (projectMoves.route(target.id)) return
       if (selectedProjectId !== target.id) await selectProject(target.id)
+      if (selectedProjectId !== target.id) return
       if (currentWorkstreamView === 'terminal') {
         const view = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
         if (view && !view.element.classList.contains('hidden')) focusTerminalWithoutPageScroll(view)
@@ -5493,13 +6400,13 @@ async function chooseSwitcherTarget(index: number) {
       } else if (currentWorkstreamView === 'reader') {
         (fileReaderForm.classList.contains('hidden') ? fileReaderContent : fileReaderPath).focus({ preventScroll: true })
       } else {
-        workstreamViewTabs.querySelector<HTMLButtonElement>(`[data-view="${currentWorkstreamView}"]`)?.focus()
+        workstreamViewTabs.querySelector<HTMLButtonElement>(`[data-view="${currentWorkstreamView}"]`)?.focus({ preventScroll: true })
       }
     } else if (target.view === 'terminal' && activeTerminalId && terminalViews.has(activeTerminalId)) {
       selectTerminal(activeTerminalId)
     } else {
       setWorkstreamView(target.view)
-      if (target.view !== 'reader') workstreamViewTabs.querySelector<HTMLButtonElement>(`[data-view="${target.view}"]`)?.focus()
+      if (target.view !== 'reader') workstreamViewTabs.querySelector<HTMLButtonElement>(`[data-view="${target.view}"]`)?.focus({ preventScroll: true })
     }
   } catch (error) {
     setAppNotice(`Could not switch: ${(error as Error).message}`)
@@ -5533,17 +6440,13 @@ function toggleTerminalFocus() {
   }
 }
 
-function renderDetail(detail: ProjectDetail) {
+function renderDetail(detail: ProjectDetail, previous?: ProjectDetail | null) {
   const { project } = detail
   setRenameEditing(false)
   renameStatus.textContent = ''
-  detailRoot.classList.remove('terminal-only')
-  detailRoot.dataset.view = currentWorkstreamView
-  workstreamViewTabs.querySelectorAll<HTMLButtonElement>('.workstream-view-tab').forEach((button) => {
-    button.setAttribute('aria-pressed', button.dataset.view === currentWorkstreamView ? 'true' : 'false')
-  })
+  detailRoot.classList.remove('terminal-only', 'awaiting-detail')
+  renderViewTabs()
   terminalHelp.textContent = ''
-  renderWorkstreamLaunchLabels(detail)
   detailTitle.textContent = project.name
   const nameOrigin = project.nameSource === 'generated'
     ? 'Generated name'
@@ -5565,10 +6468,17 @@ function renderDetail(detail: ProjectDetail) {
   archiveWorkstreamButton.classList.toggle('danger-button', !project.archivedAt)
 
   renderTerminalTabs()
-  renderWorkstreamDocument()
-  renderWorkstreamDigest(detail)
+  // Keep the article and already loaded timeline in place when revalidating a cached workstream.
+  const sessionsChanged = !previous || previous.sessions.length !== detail.sessions.length
+    || detail.sessions.some((session, index) => {
+      const old = previous.sessions[index]
+      return session.id !== old.id || session.updatedAt !== old.updatedAt || session.title !== old.title
+    })
+  if (sessionsChanged || previous?.project.name !== project.name || previous?.project.lastUpdatedAt !== project.lastUpdatedAt) {
+    renderWorkstreamDocument()
+  }
   updateTimelineControls()
-  void renderTimeline(detail)
+  if (sessionsChanged) renderTimeline(detail)
   renderRefinedLessons(detail.refinedLessons)
   renderTouchedPaths(detail.touchedPaths)
   renderSessions(detail.sessions)
@@ -5824,7 +6734,7 @@ function renderTimelineSession(detail: SessionDetail, index: number) {
               ${detail.session.metadataOnly ? '' : `<button class="small-button timeline-session-button" type="button" data-session-id="${esc(detail.session.id)}" title="Open the full transcript for this session.">${buttonContent('book-open', 'Transcript')}</button>`}
             </div>
           </div>
-          <p class="meta">${detail.session.metadataOnly ? `${fmtDateRange(detail.session.startedAt, detail.session.updatedAt)} · CLI conversation metadata; message history stays in Antigravity` : `${fmtDateRange(detail.session.startedAt, detail.session.updatedAt)} · ${detail.session.messageCount} msgs · ${detail.session.toolCallCount} tools · ${fmtNumber(detail.session.tokenCount)} tokens`}</p>
+          <p class="meta">${detail.session.metadataOnly ? `${esc(fmtDateRange(detail.session.startedAt, detail.session.updatedAt))} · CLI conversation metadata; message history stays in Antigravity` : `${esc(fmtDateRange(detail.session.startedAt, detail.session.updatedAt))} · ${detail.session.messageCount} msgs · ${detail.session.toolCallCount} tools · ${fmtNumber(detail.session.tokenCount)} tokens`}</p>
           <p class="meta mono" title="${esc(detail.session.cwd)}">${esc(compactPath(detail.session.cwd))}</p>
           ${renderCandidatePills(sessionCandidates)}
           ${renderSessionEvidence(detail.artifacts)}
@@ -5890,7 +6800,7 @@ function renderTimelineSessionPlaceholder(session: SessionRecord, index: number)
               ${session.metadataOnly ? '' : `<button class="small-button timeline-session-button" type="button" data-session-id="${esc(session.id)}" title="Open the full transcript for this session.">${buttonContent('book-open', 'Transcript')}</button>`}
             </div>
           </div>
-          <p class="meta">${fmtDateRange(session.startedAt, session.updatedAt)} · ${session.metadataOnly ? 'CLI conversation metadata; message history stays in Antigravity' : collapsed ? `${session.messageCount} messages hidden; expand to load.` : 'loading when visible...'}</p>
+          <p class="meta">${esc(fmtDateRange(session.startedAt, session.updatedAt))} · ${session.metadataOnly ? 'CLI conversation metadata; message history stays in Antigravity' : collapsed ? `${session.messageCount} messages hidden; expand to load.` : 'loading when visible...'}</p>
           <p class="meta mono" title="${esc(session.cwd)}">${esc(compactPath(session.cwd))}</p>
         </div>
       </article>
@@ -6132,7 +7042,7 @@ function renderSessions(sessions: SessionRecord[]) {
             <h3>${esc(s.title || s.id)}</h3>
             <button class="small-button session-transcript-button" type="button" data-session-id="${esc(s.id)}" title="Open the full transcript for this session.">${buttonContent('book-open', 'Transcript')}</button>
           </div>
-          <p class="meta">${fmtRelative(s.updatedAt)} · ${s.messageCount} msgs · ${s.toolCallCount} tools · ${fmtNumber(s.tokenCount)} tokens${lessonBadge}</p>
+          <p class="meta">${esc(fmtRelative(s.updatedAt))} · ${s.messageCount} msgs · ${s.toolCallCount} tools · ${fmtNumber(s.tokenCount)} tokens${lessonBadge}</p>
           <p class="meta mono" title="${esc(s.transcriptPath)}">${esc(compactPath(s.transcriptPath))}</p>
         </div>
       `
@@ -6617,7 +7527,7 @@ function renderTranscriptDialog() {
           <header class="transcript-session-header">
             <div>
               <h3>${esc(section.session.title || section.session.id)}</h3>
-              <p class="meta">${fmtDateRange(section.session.startedAt, section.session.updatedAt)} · ${section.session.messageCount} msgs · ${section.session.toolCallCount} tools · ${fmtNumber(section.session.tokenCount)} tokens</p>
+              <p class="meta">${esc(fmtDateRange(section.session.startedAt, section.session.updatedAt))} · ${section.session.messageCount} msgs · ${section.session.toolCallCount} tools · ${fmtNumber(section.session.tokenCount)} tokens</p>
             </div>
             <span class="badge subtle">${esc(section.session.gitBranch ?? 'no branch')}</span>
           </header>
@@ -6724,7 +7634,7 @@ async function openSessionTranscript(sessionId: string) {
   transcriptSearch.value = ''
   activeTranscript = null
   transcriptBody.innerHTML = '<p class="empty">Loading transcript…</p>'
-  transcriptDialog.showModal()
+  if (!transcriptDialog.open) transcriptDialog.showModal()
   try {
     const detail = await getSessionDetail(sessionId)
     if (requestVersion !== transcriptRequestVersion || !transcriptDialog.open) return
@@ -6753,7 +7663,7 @@ async function openWorkstreamTranscript() {
   transcriptRequestVersion += 1
   resetTranscriptPagination()
   transcriptSearch.value = ''
-  transcriptDialog.showModal()
+  if (!transcriptDialog.open) transcriptDialog.showModal()
   const sessions = currentDetail.sessions
     .slice()
     .sort((a, b) => a.startedAt.localeCompare(b.startedAt))
@@ -7001,7 +7911,7 @@ async function loadDebugState() {
     debugStepsList.innerHTML = state.steps
       .map(
         (step) =>
-          `<li><span class="debug-pill ${step.status}">${step.status}</span> ${esc(step.name)}${step.count !== undefined ? ` · ${step.count}` : ''}${step.durationMs ? ` · ${step.durationMs}ms` : ''}${step.error ? ` <span class="meta">· ${esc(step.error)}</span>` : ''}</li>`,
+          `<li><span class="debug-pill ${esc(step.status)}">${esc(step.status)}</span> ${esc(step.name)}${step.count !== undefined ? ` · ${step.count}` : ''}${step.durationMs ? ` · ${step.durationMs}ms` : ''}${step.error ? ` <span class="meta">· ${esc(step.error)}</span>` : ''}</li>`,
       )
       .join('')
 
@@ -7100,7 +8010,7 @@ function startPhoneStatusPolling() {
 phoneToggle.addEventListener('click', () => {
   setPhoneStatus('')
   void refreshMobileStatus(true)
-  phoneDialog.showModal()
+  if (!phoneDialog.open) phoneDialog.showModal()
   startPhoneStatusPolling()
 })
 phoneDialog.addEventListener('close', () => {
@@ -7168,6 +8078,7 @@ async function loadAllProjects(options: { preserveActiveDetail?: boolean } = {})
   loadAllProjectsInFlight += 1
   try {
     pruneCache(projectDetailCache, PROJECT_DETAIL_CACHE_MS)
+    pruneCache(projectDocumentCache, PROJECT_DETAIL_CACHE_MS)
     pruneCache(sessionDetailCache, SESSION_DETAIL_CACHE_MS)
     const listedProjects = await window.gogoagent.projects.list({ archived: requestedArchived })
     if (version !== projectsListVersion || requestedArchived !== showArchivedWorkstreams) return
@@ -7230,6 +8141,7 @@ async function loadAllProjects(options: { preserveActiveDetail?: boolean } = {})
     if (version !== projectsListVersion) return
     const message = `Failed to load workstreams: ${(error as Error).message}`
     setAppNotice(message)
+    projectRows.clear()
     renderEmpty(projectsList, message)
   } finally {
     loadAllProjectsInFlight = Math.max(0, loadAllProjectsInFlight - 1)
@@ -7242,6 +8154,11 @@ refreshButton.addEventListener('click', () => {
   void loadAllProjects()
 })
 projectsSearch.addEventListener('input', renderProjectsList)
+globalLaunchToggle.addEventListener('click', () => {
+  const open = globalLaunchPanel.classList.contains('hidden')
+  setLauncherOpen(open)
+  if (open) globalCwdInput.focus()
+})
 showArchivedButton.addEventListener('click', () => void toggleArchivedWorkstreams())
 timelineToggleAllButton.addEventListener('click', () => toggleAllTimelineSessions())
 detailTimeline.addEventListener('click', handleTimelineClick)
@@ -7254,13 +8171,17 @@ globalCwdInput.addEventListener('keydown', (event) => {
     if (moveDirectorySuggestion(event.key === 'ArrowDown' ? 1 : -1)) event.preventDefault()
     return
   }
-  if (event.key === 'Tab' && cwdCompletionState?.completions.length) {
+  if (event.key === 'Tab' && cwdCompletionState?.completions.length && ((cwdCompletionState.index ?? -1) >= 0 || globalCwdInput.value.trim().length > 0)) {
     event.preventDefault()
     acceptDirectorySuggestion()
     return
   }
   if (event.key === 'Escape') {
-    clearDirectorySuggestions()
+    if (!globalCwdSuggestions.classList.contains('hidden')) clearDirectorySuggestions()
+    else {
+      setLauncherOpen(false)
+      globalLaunchToggle.focus()
+    }
     return
   }
   if (event.key === 'Enter' && !event.isComposing) {
@@ -7347,9 +8268,11 @@ sidebarReturnButton.addEventListener('click', () => setWorkstreamListOpen(false)
 overviewChatToggle.addEventListener('click', () => setKnowledgeOpen(!detailRoot.classList.contains('knowledge-open')))
 overviewChatClose.addEventListener('click', () => setKnowledgeOpen(false))
 overviewChatBackdrop.addEventListener('click', () => setKnowledgeOpen(false))
-window.matchMedia('(max-width: 1320px)').addEventListener('change', (event) => {
+window.matchMedia('(max-width: 1499px)').addEventListener('change', (event) => {
+  if (!event.matches) setKnowledgeOpen(false)
+})
+window.matchMedia('(max-width: 1119px)').addEventListener('change', (event) => {
   if (!event.matches) {
-    setKnowledgeOpen(false)
     appShell.classList.remove('sidebar-open')
     workstreamsToggle.setAttribute('aria-expanded', 'false')
   }
@@ -7389,6 +8312,7 @@ overviewChatHistory.addEventListener('click', (event) => {
   }
 })
 investigationAdd.addEventListener('click', () => void addInvestigation())
+terminalHudToggle.addEventListener('click', () => setHudOpen(!hudOpen, true))
 investigationList.addEventListener('click', (event) => {
   const target = event.target
   if (!(target instanceof Element)) return
@@ -7912,7 +8836,7 @@ document.addEventListener('keydown', (event) => {
 settingsToggle.addEventListener('click', () => {
   renderSettingsControls()
   void loadAutoDocumentSettings()
-  settingsDialog.showModal()
+  if (!settingsDialog.open) settingsDialog.showModal()
 })
 for (const input of appearanceInputs) input.addEventListener('change', () => {
   if (input.checked && (input.value === 'dark' || input.value === 'light' || input.value === 'system')) setAppearance(input.value)
@@ -8044,12 +8968,12 @@ async function openHostWindowFromUi(id: string, label: string) {
 
 debugToggle.addEventListener('click', () => {
   void loadDebugState()
-  debugDialog.showModal()
+  if (!debugDialog.open) debugDialog.showModal()
 })
 hostsToggle.addEventListener('click', () => {
   hostsStatus.textContent = ''
   void loadHostSessionInfo()
-  hostsDialog.showModal()
+  if (!hostsDialog.open) hostsDialog.showModal()
 })
 hostsOpenLocal.addEventListener('click', () => {
   void openHostWindowFromUi('local', 'Local')
@@ -8230,7 +9154,7 @@ async function openHandoffDialog() {
   await loadHostSessionInfo()
   renderHandoffHostOptions()
   syncSuggestedHandoffTargetDir()
-  handoffDialog.showModal()
+  if (!handoffDialog.open) handoffDialog.showModal()
 }
 
 handoffHostSelect.addEventListener('change', () => {
@@ -8238,10 +9162,15 @@ handoffHostSelect.addEventListener('change', () => {
 })
 
 handoffManageHosts.addEventListener('click', () => {
-  handoffDialog.close()
+  hostsDialog.addEventListener('close', () => {
+    void loadHostSessionInfo().then(() => {
+      renderHandoffHostOptions()
+      syncSuggestedHandoffTargetDir()
+    })
+  }, { once: true })
   hostsStatus.textContent = ''
   void loadHostSessionInfo()
-  hostsDialog.showModal()
+  if (!hostsDialog.open) hostsDialog.showModal()
 })
 
 handoffOpenRemoteButton.addEventListener('click', () => {
@@ -8337,6 +9266,7 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refitActiveTerminalForDisplayChange()
 })
 
+setupSupervisorHud()
 setupTerminalEvents()
 updateGlobalLaunchControls()
 
@@ -8348,6 +9278,9 @@ async function boot() {
     await syncWorkspaceUiStateFromSidecar(true)
     await loadExistingTerminals()
     await loadAllProjects()
+    const initial = window.gogoagent.system.initialWorkstream
+    if (initial && !selectedProjectId && projects.some(project => project.id === initial)) await selectProject(initial)
+    if (!projects.length && !showArchivedWorkstreams) setLauncherOpen(true)
   } else {
     renderEmpty(projectsList, 'Sidecar is not reachable yet. Click Reload after it starts.')
   }

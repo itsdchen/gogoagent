@@ -169,7 +169,15 @@ try {
   assert.equal(after.workstreams.find((entry) => entry.id === workstream.id)?.sessionIds.includes(sessionId), true)
   assert.equal(after.sessions.filter((entry) => entry.id.startsWith('terminal-')).length, 0,
     'terminal log should attach to the native Codex session')
-  assert.equal((await readFile(path.join(testHome, 'codex-args.txt'), 'utf8')).trim(), `resume\n${sessionId}`)
+  let codexArgs = ''
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    try {
+      codexArgs = (await readFile(path.join(testHome, 'codex-args.txt'), 'utf8')).trim()
+      if (codexArgs) break
+    } catch { /* wait for login shell to launch fake codex */ }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+  assert.equal(codexArgs, `resume\n${sessionId}`)
   console.log('Codex sessions smoke test passed: discovery, reviewed phone resume, shared view, selected older session resume, and deduplication.')
 } finally {
   await stop(sidecar)

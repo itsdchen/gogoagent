@@ -267,6 +267,8 @@ export async function listWorkstreamReadableFiles(input: {
     }
   }
 
+  const explicitExtraRoots = validRoots.filter((root) => root !== realWorkstreamRoot)
+  const sensitiveRoots = await resolveSensitiveRoots()
   const resolvedMap = new Map<string, WorkstreamReadableFile>()
   const entries = [...dedupedByInput.entries()].slice(0, 140)
   for (let start = 0; start < entries.length; start += 24) {
@@ -275,6 +277,7 @@ export async function listWorkstreamReadableFiles(input: {
         const resolved = await realpath(candidatePath)
         if (!validRoots.some((root) => within(root, resolved))) return
         if (isIgnoredReadableCandidate(resolved)) return
+        if (isSensitiveReadablePath(resolved, explicitExtraRoots, sensitiveRoots)) return
         const info = await stat(resolved)
         if (!info.isFile() || info.size <= 0 || info.size > MAX_TEXT_FILE_BYTES) return
         const name = path.basename(resolved)
@@ -311,6 +314,53 @@ export async function listWorkstreamReadableFiles(input: {
     .slice(0, limit)
 }
 
+const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube'])
+const AGENT_HOME_DIR_SEGMENTS = new Set(['.gogoagent', '.claude', '.codex', '.gemini'])
+const SAFE_ENV_TEMPLATE_RE = /^\.env\.(?:example|sample|template|dist)$/i
+const SENSITIVE_FILE_RE = /^(?:\.env(?:\..+)?|\.envrc|\.npmrc|\.pypirc|\.netrc|\.git-credentials|\.vault-token|credentials\.json|id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?(?:\.pub)?|hosts\.json|sidecar(?:-\d+)?\.token)$/i
+const SENSITIVE_EXT_RE = /\.(?:pem|key|p12|pfx|jks|p8)$/i
+
+interface SensitiveRoots {
+  authTokenFiles: string[]
+  gogoagentDirs: string[]
+}
+
+async function resolveSensitiveRoots(): Promise<SensitiveRoots> {
+  const authTokenFiles: string[] = []
+  if (process.env.GOGOAGENT_AUTH_TOKEN_FILE) {
+    const resolved = path.resolve(process.env.GOGOAGENT_AUTH_TOKEN_FILE)
+    authTokenFiles.push(resolved)
+    const real = await realpath(resolved).catch(() => null)
+    if (real && real !== resolved) authTokenFiles.push(real)
+  }
+  const gogoagentRaw = path.resolve(os.homedir(), '.gogoagent')
+  const gogoagentDirs = [gogoagentRaw]
+  const gogoagentReal = await realpath(gogoagentRaw).catch(() => null)
+  if (gogoagentReal && gogoagentReal !== gogoagentRaw) gogoagentDirs.push(gogoagentReal)
+  return { authTokenFiles, gogoagentDirs }
+}
+
+function isSensitiveReadablePath(candidate: string, explicitExtraRoots: string[], sensitiveRoots: SensitiveRoots): boolean {
+  const resolvedCandidate = path.resolve(candidate)
+  if (sensitiveRoots.authTokenFiles.some((tokenFile) => resolvedCandidate === tokenFile)) return true
+
+  const insideAllowedExtra = explicitExtraRoots.some((root) => within(root, resolvedCandidate))
+  if (sensitiveRoots.gogoagentDirs.some((dir) => within(dir, resolvedCandidate)) && !insideAllowedExtra) {
+    return true
+  }
+
+  const parts = resolvedCandidate.split(path.sep).filter(Boolean)
+  const lowerParts = parts.map((segment) => segment.toLowerCase())
+  const base = parts[parts.length - 1] ?? ''
+  const lowerBase = base.toLowerCase()
+  if (lowerParts.some((segment) => SENSITIVE_DIR_SEGMENTS.has(segment))) return true
+  if (!insideAllowedExtra && lowerParts.some((segment) => AGENT_HOME_DIR_SEGMENTS.has(segment))) return true
+  if (lowerParts.length >= 2 && lowerParts[lowerParts.length - 2] === '.git' && lowerBase === 'config') return true
+  if (SENSITIVE_FILE_RE.test(base) && !SAFE_ENV_TEMPLATE_RE.test(base)) return true
+  if (SENSITIVE_EXT_RE.test(base)) return true
+  return false
+}
+
 export async function readWorkstreamTextFile(input: {
   selectedPath: string
   workstreamRoot: string
@@ -321,9 +371,11 @@ export async function readWorkstreamTextFile(input: {
   const selected = input.selectedPath.trim()
   if (!selected || selected.length > 4096 || selected.includes('\0')) throw new Error('Choose a file path to read.')
   const variants = pathLookupVariants(selected)
-  const roots = [input.workstreamRoot, input.agyBrainRoot, ...(input.agyBrainRoots ?? [])].filter((root): root is string => Boolean(root))
-  const allowedRoots = (await Promise.all(roots.map(async (root) => realpath(root).catch(() => null))))
+  const extraRootsRaw = [input.agyBrainRoot, ...(input.agyBrainRoots ?? [])].filter((root): root is string => Boolean(root))
+  const explicitExtraRoots = (await Promise.all(extraRootsRaw.map(async (root) => realpath(root).catch(() => null))))
     .filter((root): root is string => Boolean(root))
+  const workstreamRealRoot = await realpath(input.workstreamRoot).catch(() => null)
+  const allowedRoots = [...(workstreamRealRoot ? [workstreamRealRoot] : []), ...explicitExtraRoots]
   const isAllowed = (candidate: string) => allowedRoots.some((root) => within(root, candidate))
   const baseDirs = [...new Set([
     input.terminalCwd,
@@ -366,6 +418,10 @@ export async function readWorkstreamTextFile(input: {
     throw new Error(foundOutside
       ? 'This file is outside the workstream and its agent documents.'
       : 'File not found. Check the path.')
+  }
+  const sensitiveRoots = await resolveSensitiveRoots()
+  if (isSensitiveReadablePath(resolved, explicitExtraRoots, sensitiveRoots)) {
+    throw new Error('This file is protected and cannot be opened in the reader.')
   }
   const handle = await open(
     resolved,

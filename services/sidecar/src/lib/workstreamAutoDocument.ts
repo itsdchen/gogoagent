@@ -72,10 +72,12 @@ function defaultConfig(): AutoDocumentConfig {
 const directory = process.env.GOGOAGENT_STATE_DIR ?? path.join(os.homedir(), '.gogoagent', 'state')
 const file = path.join(directory, 'workstream-auto-document.json')
 
+const FORBIDDEN_AUTO_DOC_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 let store: AutoDocumentStoreData | null = null
 let loadPromise: Promise<AutoDocumentStoreData> | null = null
 let writes = Promise.resolve()
-let dirty = false
+let dirtyVersion = 0
+let persistedVersion = 0
 let lastPersistAtMs = 0
 let runningWorkstreamId: string | null = null
 let tickInFlight = false
@@ -84,7 +86,7 @@ function emptyStore(): AutoDocumentStoreData {
   return {
     version: 'v1',
     enabled: defaultEnabledFromEnv(),
-    entries: {},
+    entries: Object.create(null),
   }
 }
 
@@ -117,8 +119,9 @@ async function loadStore(): Promise<AutoDocumentStoreData> {
   loadPromise = (async () => {
     try {
       const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<AutoDocumentStoreData>
-      const entries: Record<string, WorkstreamActivityLedgerEntry> = {}
+      const entries: Record<string, WorkstreamActivityLedgerEntry> = Object.create(null)
       for (const [id, raw] of Object.entries(parsed.entries ?? {})) {
+        if (FORBIDDEN_AUTO_DOC_KEYS.has(id)) continue
         const cleaned = cleanEntry(raw)
         if (cleaned) entries[id] = cleaned
       }
@@ -160,6 +163,7 @@ function pruneEntries(entries: Record<string, WorkstreamActivityLedgerEntry>) {
 
 async function persistStoreNow(data: AutoDocumentStoreData) {
   pruneEntries(data.entries)
+  const targetVersion = dirtyVersion
   const snapshot: AutoDocumentStoreData = {
     version: 'v1',
     enabled: data.enabled,
@@ -174,7 +178,7 @@ async function persistStoreNow(data: AutoDocumentStoreData) {
     try {
       await writeFile(temporary, JSON.stringify(snapshot, null, 2), { encoding: 'utf8', mode: 0o600 })
       await rename(temporary, file)
-      dirty = false
+      if (targetVersion > persistedVersion) persistedVersion = targetVersion
       lastPersistAtMs = Date.now()
     } catch (error) {
       await rm(temporary, { force: true }).catch(() => undefined)
@@ -188,7 +192,7 @@ async function persistStoreNow(data: AutoDocumentStoreData) {
 export function measureVisibleTerminalBytes(raw: string): number {
   if (!raw) return 0
   const cleaned = raw
-    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
+    .replace(/\x1b\](?:[^\x07\x1b]|\x1b(?!\\)){0,4096}(?:\x07|\x1b\\)/g, '')
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
     .replace(/\x1b[PX^_].*?\x1b\\/gs, '')
     .replace(/\x1b[@-_]/g, '')
@@ -242,14 +246,15 @@ export function isWorkstreamReadyForAutoDocument(
   return entry.activeMs >= config.minActiveMs && entry.outputBytes >= config.minOutputBytes
 }
 
-export function syncTranscriptActivityIntoLedger(args: {
+export async function syncTranscriptActivityIntoLedger(args: {
   entry: WorkstreamActivityLedgerEntry
   project: Project
   sessionResults: TranscriptParseResult[]
   document: WorkstreamDocument
   idleGapMs: number
-}): boolean {
-  const { entry, project, sessionResults, document, idleGapMs } = args
+  hydrateSession?: (result: TranscriptParseResult) => Promise<TranscriptParseResult>
+}): Promise<boolean> {
+  const { entry, project, sessionResults, document, idleGapMs, hydrateSession } = args
   const docTimestamps = [
     document.updatedAt,
     document.evidenceThrough,
@@ -268,11 +273,17 @@ export function syncTranscriptActivityIntoLedger(args: {
 
   const events: Array<{ atMs: number; bytes: number }> = []
   let maxSeenMs = entry.lastTranscriptAtMs ?? 0
-  for (const result of sessionResults) {
-    if (!project.sessionIds.includes(result.session.id)) continue
+  for (const rawResult of sessionResults) {
+    if (!project.sessionIds.includes(rawResult.session.id)) continue
     // Terminal log chunks share the terminal's latest updatedAt rather than per-chunk
     // timestamps; live PTY output is tracked directly via recordLiveWorkstreamActivity.
-    if (result.session.id.startsWith('terminal-')) continue
+    if (rawResult.session.id.startsWith('terminal-')) continue
+    // Skip hydrating historical sessions that have no activity newer than the ledger baseline.
+    const sessionUpdatedMs = Date.parse(rawResult.session.updatedAt)
+    if (Number.isFinite(sessionUpdatedMs) && sessionUpdatedMs <= baselineMs) continue
+    const result = hydrateSession && rawResult.contentMode === 'index'
+      ? await hydrateSession(rawResult)
+      : rawResult
     for (const message of result.messages) {
       if (message.role !== 'user' && message.role !== 'assistant') continue
       const atMs = Date.parse(message.timestamp || result.session.updatedAt)
@@ -302,16 +313,16 @@ export function recordLiveWorkstreamActivity(args: {
   isUserInput?: boolean
   atMs?: number
 }) {
-  if (!args.workstreamId) return
+  if (!args.workstreamId || FORBIDDEN_AUTO_DOC_KEYS.has(args.workstreamId)) return
   const bytes = args.rawOutput ? measureVisibleTerminalBytes(args.rawOutput) : 0
   if (!args.isUserInput && bytes < MIN_MEANINGFUL_OUTPUT_BYTES) return
   const atMs = args.atMs ?? Date.now()
   const config = defaultConfig()
   const applyTo = (data: AutoDocumentStoreData) => {
-    const entry = data.entries[args.workstreamId!] ?? emptyEntry()
+    const entry = Object.hasOwn(data.entries, args.workstreamId!) ? data.entries[args.workstreamId!] : emptyEntry()
     data.entries[args.workstreamId!] = entry
     applyActivitySample(entry, atMs, bytes, config.idleGapMs, { allowSameTimestamp: true })
-    dirty = true
+    dirtyVersion += 1
     if (atMs - lastPersistAtMs >= PERSIST_DEBOUNCE_MS) {
       lastPersistAtMs = atMs
       void persistStoreNow(data).catch(() => undefined)
@@ -364,7 +375,7 @@ export async function setAutoDocumentEnabled(enabled: boolean): Promise<AutoDocu
 }
 
 export async function flushAutoDocumentStore() {
-  if (!store || !dirty) return
+  if (!store || dirtyVersion <= persistedVersion) return
   await persistStoreNow(store).catch(() => undefined)
 }
 
@@ -374,6 +385,7 @@ export async function runAutoDocumentPass(args: {
   nowMs?: number
   config?: Partial<AutoDocumentConfig>
   runner?: CodexRunner
+  hydrateSession?: (result: TranscriptParseResult) => Promise<TranscriptParseResult>
   onActivity?: (message: string) => void
 }): Promise<{ draftedWorkstreamId?: string; outcome?: 'saved' | 'staged' | 'conflict' | 'skipped' | 'error'; error?: string }> {
   if (tickInFlight) return { outcome: 'skipped' }
@@ -392,18 +404,19 @@ export async function runAutoDocumentPass(args: {
 
     const candidates: Array<{ project: Project; document: WorkstreamDocument; entry: WorkstreamActivityLedgerEntry }> = []
     for (const project of args.workstreams) {
-      if (project.archivedAt || project.draft || project.sessionIds.length === 0) continue
-      const entry = data.entries[project.id] ?? emptyEntry()
+      if (project.archivedAt || project.draft || project.sessionIds.length === 0 || FORBIDDEN_AUTO_DOC_KEYS.has(project.id)) continue
+      const entry = Object.hasOwn(data.entries, project.id) ? data.entries[project.id] : emptyEntry()
       data.entries[project.id] = entry
       const document = await getWorkstreamDocument(project.id)
-      const changed = syncTranscriptActivityIntoLedger({
+      const changed = await syncTranscriptActivityIntoLedger({
         entry,
         project,
         sessionResults: args.sessionResults,
         document,
         idleGapMs: config.idleGapMs,
+        hydrateSession: args.hydrateSession,
       })
-      if (changed) dirty = true
+      if (changed) dirtyVersion += 1
       if (entry.lastFailureAtMs && nowMs - entry.lastFailureAtMs < FAILURE_COOLDOWN_MS) continue
       if (isWorkstreamReadyForAutoDocument(entry, config)) {
         candidates.push({ project, document, entry })
@@ -411,23 +424,38 @@ export async function runAutoDocumentPass(args: {
     }
 
     if (candidates.length === 0) {
-      if (dirty) await persistStoreNow(data).catch(() => undefined)
+      if (dirtyVersion > persistedVersion) await persistStoreNow(data).catch(() => undefined)
       return { outcome: 'skipped' }
     }
 
     // Prioritize the workstream with the most accumulated active work.
     candidates.sort((a, b) => b.entry.activeMs - a.entry.activeMs || b.entry.outputBytes - a.entry.outputBytes)
     const chosen = candidates[0]
-    const activeMinutes = Math.round(chosen.entry.activeMs / 60_000)
-    const outputBytes = chosen.entry.outputBytes
+    const preDraftActiveMs = chosen.entry.activeMs
+    const preDraftOutputBytes = chosen.entry.outputBytes
+    const activeMinutes = Math.round(preDraftActiveMs / 60_000)
+    const outputBytes = preDraftOutputBytes
     runningWorkstreamId = chosen.project.id
     try {
+      const chosenSessions = args.sessionResults.filter((entry) => chosen.project.sessionIds.includes(entry.session.id))
+      const hydratedChosenSessions = args.hydrateSession
+        ? await Promise.all(
+            chosenSessions
+              .slice()
+              .sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt))
+              .slice(0, 22)
+              .map((entry) => (entry.contentMode === 'index' ? args.hydrateSession!(entry) : Promise.resolve(entry))),
+          )
+        : chosenSessions
       const draft = await draftWorkstreamDocument({
         project: chosen.project,
-        sessionResults: args.sessionResults,
+        sessionResults: hydratedChosenSessions,
         current: chosen.document,
         runner: args.runner,
       })
+      if (!data.enabled) {
+        return { outcome: 'skipped' }
+      }
       const applied = await applyAutoDraftWorkstreamDocument({
         workstreamId: chosen.project.id,
         expectedRevision: chosen.document.revision,
@@ -437,17 +465,21 @@ export async function runAutoDocumentPass(args: {
         activeMinutes,
         outputBytes,
       })
-      const evidenceMs = draft.evidenceThrough ? Date.parse(draft.evidenceThrough) : 0
-      data.entries[chosen.project.id] = {
-        activeMs: 0,
-        outputBytes: 0,
-        lastEventAtMs: 0,
-        lastTranscriptAtMs: Number.isFinite(evidenceMs) && evidenceMs > nowMs ? evidenceMs : nowMs,
-        lastAutoDraftAtMs: nowMs,
+      if (applied.outcome !== 'conflict') {
+        const evidenceMs = draft.evidenceThrough ? Date.parse(draft.evidenceThrough) : 0
+        const currentEntry = data.entries[chosen.project.id]
+        data.entries[chosen.project.id] = {
+          activeMs: Math.max(0, (currentEntry?.activeMs ?? 0) - preDraftActiveMs),
+          outputBytes: Math.max(0, (currentEntry?.outputBytes ?? 0) - preDraftOutputBytes),
+          lastEventAtMs: currentEntry?.lastEventAtMs && currentEntry.lastEventAtMs > nowMs ? currentEntry.lastEventAtMs : 0,
+          lastTranscriptAtMs: Number.isFinite(evidenceMs) && evidenceMs > nowMs ? evidenceMs : nowMs,
+          lastAutoDraftAtMs: nowMs,
+        }
+        data.lastRunAt = new Date(nowMs).toISOString()
+        data.lastError = undefined
+        dirtyVersion += 1
+        await persistStoreNow(data)
       }
-      data.lastRunAt = new Date(nowMs).toISOString()
-      data.lastError = undefined
-      await persistStoreNow(data)
       if (applied.outcome === 'saved') {
         args.onActivity?.(`Auto-updated working document for ${chosen.project.name}`)
       } else if (applied.outcome === 'staged') {

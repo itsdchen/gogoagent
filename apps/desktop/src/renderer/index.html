@@ -3,13 +3,9 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self' data:; frame-src 'self' gogoagent-sandbox:; connect-src 'none'; base-uri 'none'; object-src 'none'; form-action 'self'" />
     <title>gogoagent</title>
-    <script>
-      try {
-        const choice = localStorage.getItem('gogoagent.theme.v1')
-        document.documentElement.dataset.theme = choice === 'light' || (choice === 'system' && matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark'
-      } catch { document.documentElement.dataset.theme = 'dark' }
-    </script>
+    <script src="./themeInit.js"></script>
     <link rel="stylesheet" href="./vendor/xterm.css" />
     <link rel="stylesheet" href="./styles.css" />
     <link rel="stylesheet" href="./light.css" />
@@ -20,42 +16,16 @@
         <div class="brand">
           <h1>gogoagent</h1>
           <button id="sidebar-return-button" class="secondary-button" type="button">Return to workstream →</button>
+          <button id="refresh-button" class="icon-button secondary-button" type="button" title="Refresh workstreams and terminals" aria-label="Reload">
+            <span class="button-icon" data-icon="refresh-cw" aria-hidden="true"></span>
+          </button>
+          <button id="global-launch-toggle" type="button" aria-expanded="false" aria-controls="global-launch-panel">
+            <span class="button-icon" data-icon="plus" aria-hidden="true"></span>
+            <span class="button-label">New workstream</span>
+          </button>
         </div>
 
-        <div class="sidebar-actions">
-          <div class="button-row">
-            <button
-              id="label-workstreams-button"
-              class="secondary-button"
-              type="button"
-              title="Use the local Codex CLI to improve workstream names that are missing or out of date."
-            >
-              <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
-              <span class="button-label">Improve names</span>
-            </button>
-            <button
-              id="label-workstreams-retry-button"
-              class="secondary-button hidden"
-              type="button"
-              title="Retry the workstream names that failed."
-            >
-              <span class="button-icon" data-icon="refresh-cw" aria-hidden="true"></span>
-              <span class="button-label">Retry</span>
-            </button>
-            <button
-              id="refresh-button"
-              class="icon-button secondary-button"
-              type="button"
-              title="Reload local Claude history, terminal logs, and cached workstream data."
-              aria-label="Reload"
-            >
-              <span class="button-icon" data-icon="refresh-cw" aria-hidden="true"></span>
-            </button>
-          </div>
-          <p class="meta" id="label-workstreams-status"></p>
-        </div>
-
-        <section class="global-launch-panel" aria-labelledby="global-launch-label">
+        <section id="global-launch-panel" class="global-launch-panel hidden" aria-labelledby="global-launch-label">
           <p id="global-launch-label" class="label">Start a workstream</p>
           <div class="directory-picker">
             <div class="new-workstream-row">
@@ -127,6 +97,11 @@
         <div class="projects-column">
           <div class="mini-section-header">
             <p class="label">Workstreams</p>
+            <button id="label-workstreams-button" class="link-button" type="button" title="Use the local Codex CLI to improve workstream names that are missing or out of date.">
+              <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
+              <span class="button-label">Improve names</span>
+            </button>
+            <button id="label-workstreams-retry-button" class="link-button hidden" type="button" title="Retry the workstream names that failed.">Retry</button>
             <button
               id="show-archived-button"
               class="link-button"
@@ -137,6 +112,7 @@
               <span class="button-label">Archived</span>
             </button>
           </div>
+          <p class="meta" id="label-workstreams-status"></p>
           <input id="projects-search" type="search" placeholder="Search workstreams…" />
           <div id="projects-list" class="list"></div>
         </div>
@@ -235,30 +211,14 @@
                 <span class="button-icon" data-icon="send" aria-hidden="true"></span>
                 <span class="button-label">Send to remote</span>
               </button>
-              <button id="new-claude-button" class="secondary-button" type="button" title="Start Claude Code from this directory.">
-                <span class="button-icon" data-icon="bot" aria-hidden="true"></span>
-                <span class="button-label">Claude</span>
-              </button>
-              <button id="new-codex-button" class="secondary-button" type="button" title="Start Codex from this directory.">
-                <span class="button-icon" data-icon="code-2" aria-hidden="true"></span>
-                <span class="button-label">Codex</span>
-              </button>
-              <button id="new-agy-button" class="secondary-button" type="button" title="Start Antigravity CLI from this directory.">
-                <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
-                <span class="button-label">AGY</span>
-              </button>
-              <button id="new-shell-button" class="secondary-button" type="button" title="Start a shell attached to this workstream.">
-                <span class="button-icon" data-icon="terminal" aria-hidden="true"></span>
-                <span class="button-label">Shell</span>
-              </button>
             </div>
           </header>
 
           <nav id="workstream-view-tabs" class="workstream-view-tabs project-only" aria-label="Workstream views">
             <button type="button" class="workstream-view-tab" data-view="overview" aria-pressed="true">Overview</button>
+            <button type="button" class="workstream-view-tab" data-view="terminal" aria-pressed="false">Terminal</button>
             <button type="button" class="workstream-view-tab" data-view="reader" aria-pressed="false">Reader</button>
             <button type="button" class="workstream-view-tab" data-view="activity" aria-pressed="false">Activity</button>
-            <button type="button" class="workstream-view-tab" data-view="terminal" aria-pressed="false">Terminal</button>
             <div class="workstream-view-tab-actions">
               <button id="reader-notes-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="reader-notes-panel" title="Toggle workstream scratchpad notes (Ctrl/Cmd+Shift+N).">Notes</button>
               <button id="overview-chat-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="overview-chat-card">Ask this workstream</button>
@@ -409,12 +369,51 @@
                 <p class="label">Terminals</p>
                 <p id="terminal-help" class="meta"></p>
               </div>
+              <div class="terminal-toolbar-right">
+                <div id="terminal-launch-controls" class="button-row">
+                  <button id="new-claude-button" class="secondary-button" type="button" title="Start Claude Code from this directory.">
+                    <span class="button-icon" data-icon="bot" aria-hidden="true"></span>
+                    <span class="button-label">Claude</span>
+                  </button>
+                  <button id="new-codex-button" class="secondary-button" type="button" title="Start Codex from this directory.">
+                    <span class="button-icon" data-icon="code-2" aria-hidden="true"></span>
+                    <span class="button-label">Codex</span>
+                  </button>
+                  <button id="new-agy-button" class="secondary-button" type="button" title="Start Antigravity CLI from this directory.">
+                    <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
+                    <span class="button-label">AGY</span>
+                  </button>
+                  <button id="new-shell-button" class="secondary-button" type="button" title="Start a shell attached to this workstream.">
+                    <span class="button-icon" data-icon="terminal" aria-hidden="true"></span>
+                    <span class="button-label">Shell</span>
+                  </button>
+                </div>
+                <button id="terminal-hud-toggle" class="secondary-button project-only" type="button" aria-expanded="true" aria-controls="terminal-hud-pane" title="Toggle Supervisor HUD beside the terminal.">
+                  <span id="terminal-hud-toggle-dot" class="hud-toggle-dot" aria-hidden="true"></span>
+                  <span id="terminal-hud-toggle-label" class="button-label">HUD</span>
+                </button>
+              </div>
             </div>
             <div id="terminal-tabs" class="terminal-tabs"></div>
-            <div id="terminal-empty" class="terminal-empty">
-              <p>No terminal running.</p>
+            <div id="terminal-workspace-row" class="terminal-workspace-row">
+              <div class="terminal-main-column">
+                <div id="terminal-empty" class="terminal-empty">
+                  <p>No terminal running.</p>
+                </div>
+                <div id="terminal-host" class="terminal-host"></div>
+              </div>
+              <div id="terminal-hud-resizer" class="terminal-hud-resizer project-only" role="separator" aria-orientation="vertical" aria-label="Resize Supervisor HUD" tabindex="0" title="Drag to resize Supervisor HUD (double-click to reset)"></div>
+              <aside id="terminal-hud-pane" class="terminal-hud-pane project-only" aria-label="Supervisor HUD">
+                <div id="terminal-hud-drag-shield" class="terminal-hud-drag-shield hidden" aria-hidden="true"></div>
+                <iframe
+                  id="terminal-hud-frame"
+                  class="terminal-hud-frame"
+                  title="Supervisor HUD"
+                  sandbox="allow-scripts"
+                  referrerpolicy="no-referrer"
+                ></iframe>
+              </aside>
             </div>
-            <div id="terminal-host" class="terminal-host"></div>
             <div id="terminal-actions" class="terminal-actions hidden">
               <span id="terminal-status" class="meta">—</span>
               <div class="button-row">
@@ -473,7 +472,7 @@
               <span id="file-reader-meta" class="meta">Read-only</span>
               <div class="button-row">
                 <button id="file-reader-html-mode" class="secondary-button hidden" type="button">View source</button>
-                <button id="file-reader-html-scripts" class="secondary-button hidden" type="button" aria-pressed="false" title="Allow JavaScript inside the isolated HTML preview (cannot access gogoagent, storage, or local files).">Enable scripts</button>
+                <button id="file-reader-html-scripts" class="secondary-button hidden" type="button" aria-pressed="false" title="Toggle JavaScript inside the isolated HTML preview (runs in an opaque sandbox with network, storage, and local file access blocked).">Scripts: Off</button>
                 <button id="file-reader-refresh" class="secondary-button hidden" type="button">Refresh</button>
                 <button id="file-reader-keep" class="secondary-button hidden" type="button">Add to Files to read</button>
               </div>
@@ -541,6 +540,7 @@
     <footer class="app-footer">
       <span id="footer-stats" class="meta">—</span>
       <span id="footer-activity" class="meta footer-activity"></span>
+      <button id="move-task" class="link-button hidden" type="button">Moving project…</button>
       <button id="hosts-toggle" class="link-button" type="button" title="Switch or open windows for local and remote SSH machines.">
         <span class="button-icon" data-icon="terminal" aria-hidden="true"></span>
         <span id="hosts-toggle-label" class="button-label">Host: Local</span>
@@ -870,6 +870,56 @@
       </section>
     </dialog>
 
+    <div id="project-menu" popover="auto" class="terminal-context-menu" role="menu" aria-label="Workstream actions">
+      <button id="move-action" type="button" role="menuitem">Move to desktop…</button>
+      <button id="move-local" type="button" role="menuitem">Open local copy</button>
+      <button id="move-unlink" type="button" role="menuitem">Use local copy by default</button>
+    </div>
+
+    <dialog id="move-dialog" class="settings-dialog handoff-dialog" aria-labelledby="move-title">
+      <div class="debug-dialog-header">
+        <div>
+          <p class="eyebrow">Project transfer</p>
+          <h2 id="move-title">Move to desktop</h2>
+        </div>
+        <button id="move-close" class="secondary-button" type="button">Cancel</button>
+      </div>
+      <p id="move-source" class="meta"></p>
+      <form id="move-form" class="hosts-form">
+        <div class="handoff-host-row">
+          <label>Destination<select id="move-host" required></select></label>
+          <button id="move-manage" class="secondary-button small-button" type="button">Manage hosts…</button>
+        </div>
+        <label>New folder on desktop<input id="move-target" placeholder="~/code/my-project" required maxlength="1024" spellcheck="false" /></label>
+        <div id="move-preview" hidden>
+          <p id="move-summary"></p>
+          <div id="move-git-warning" class="move-git-warning" hidden>
+            <p class="meta error" role="alert" id="move-git-sensitive"></p>
+            <label class="settings-checkbox"><input type="checkbox" id="move-omit-git" /><span>Move working files without the affected Git history and staging area</span></label>
+          </div>
+          <div id="move-options">
+            <label><input type="radio" name="scope" value="code" checked />Code &amp; working files<strong id="move-code-size"></strong></label>
+            <label><input type="radio" name="scope" value="all" />Include datasets &amp; large files<strong id="move-all-size"></strong></label>
+          </div>
+          <details id="move-details">
+            <summary>What travels with the project?</summary>
+            <div id="move-examples"></div>
+            <p id="move-breakdown"></p>
+            <p>The working copy excludes common keys, .env files, dependencies, caches and external links. Check Git history and saved context for secrets before moving.</p>
+          </details>
+        </div>
+        <p class="meta">Use a trusted host. The move includes any listed Git data, saved notes, linked docs, recent transcripts and terminal logs. The local copy stays intact.</p>
+      </form>
+      <progress id="move-progress" max="100" hidden></progress>
+      <p id="move-status" role="status" aria-live="polite"></p>
+      <div class="button-row" id="move-actions">
+        <button id="move-rescan" type="button" class="secondary-button">Scan again</button>
+        <button id="move-stop" type="button" class="secondary-button hidden">Stop transfer</button>
+        <button id="move-submit" type="submit" form="move-form" disabled>Move to desktop</button>
+        <button id="move-open" type="button" class="hidden">Open desktop copy</button>
+      </div>
+    </dialog>
+
     <dialog id="handoff-dialog" class="settings-dialog handoff-dialog" aria-labelledby="handoff-dialog-title">
       <form method="dialog" class="debug-dialog-header">
         <div>
@@ -1046,6 +1096,8 @@
 
     <script src="./vendor/xterm.js"></script>
     <script src="./vendor/addon-fit.js"></script>
+    <script src="./vendor/addon-unicode11.js"></script>
+    <script src="./vendor/addon-webgl.js"></script>
     <script type="module" src="./renderer.js"></script>
   </body>
 </html>

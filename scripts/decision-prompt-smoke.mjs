@@ -18,4 +18,17 @@ assert.equal(decisionQuestion(decisionPromptFromLog('Old request?\nThe agent fin
 const binary = decisionPromptFromLog('Allow the operation? [y/n]')
 assert.deepEqual(binary.choices.map((choice) => choice.value), ['y', 'n'])
 
+const boxedNarrow = decisionPromptFromLog([
+  '╭────────────────────────────────────╮',
+  '│ Do you want to proceed?            │',
+  '│ ❯ 1. Yes                           │',
+  '│   2. No                            │',
+  '│ Enter to confirm                   │',
+  '│ Arrow keys to navigate             │',
+  '│ Esc to cancel                      │',
+  '╰────────────────────────────────────╯',
+].join('\n'))
+assert.deepEqual(boxedNarrow.choices.map((choice) => choice.value), ['1', '2'])
+assert.equal(decisionQuestion(boxedNarrow), 'Do you want to proceed?')
+
 console.log('Decision prompt checks passed')

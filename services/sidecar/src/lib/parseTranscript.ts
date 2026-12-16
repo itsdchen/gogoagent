@@ -27,13 +27,116 @@ export interface SessionMeta {
   startedAt?: number
 }
 
+export interface TranscriptCandidateCounts {
+  decision: number
+  rule: number
+  todo: number
+  lesson: number
+}
+
 export interface TranscriptParseResult {
   session: SessionRecord
   artifacts: ArtifactRecord[]
   messages: SessionMessageRecord[]
   candidates: ExtractionCandidate[]
+  candidateCounts?: TranscriptCandidateCounts
+  contentMode?: 'full' | 'index'
+  mentionedUuids?: string[]
+  terminalMetadataPath?: string
   terminalResumeSessionId?: string
   terminalEndedAt?: string
+}
+
+const INDEX_OPENER_LIMIT = 5
+const INDEX_OPENER_CHARS = 400
+const INDEX_MAX_ARTIFACTS = 200
+const INDEX_MAX_MENTIONED_UUIDS = 64
+const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
+
+function clipIndexOpenerText(text: string): string {
+  const normalized = text.replace(/\s+/g, ' ').trim()
+  if (normalized.length <= INDEX_OPENER_CHARS) return normalized
+  return `${normalized.slice(0, INDEX_OPENER_CHARS - 1).trimEnd()}…`
+}
+
+export function extractMentionedUuidsFromText(text: string): string[] {
+  const found: string[] = []
+  const seen = new Set<string>()
+  UUID_RE.lastIndex = 0
+  for (const match of text.matchAll(UUID_RE)) {
+    const id = match[0].toLowerCase()
+    if (seen.has(id)) continue
+    seen.add(id)
+    found.push(id)
+    if (found.length >= INDEX_MAX_MENTIONED_UUIDS) break
+  }
+  return found
+}
+
+export function computeCandidateCounts(candidates: ExtractionCandidate[]): TranscriptCandidateCounts {
+  const counts: TranscriptCandidateCounts = { decision: 0, rule: 0, todo: 0, lesson: 0 }
+  for (const candidate of candidates) {
+    if (candidate.kind === 'decision') counts.decision += 1
+    else if (candidate.kind === 'rule') counts.rule += 1
+    else if (candidate.kind === 'todo') counts.todo += 1
+    else if (candidate.kind === 'lesson') counts.lesson += 1
+  }
+  return counts
+}
+
+/**
+ * Strips bulky per-session message bodies, noisy `mentioned` path artifacts, and
+ * extraction candidates so the global in-memory & disk index stays a few KB per
+ * session. Full content is hydrated on demand from the durable transcript/log file.
+ */
+export function compactTranscriptParseResult(full: TranscriptParseResult): TranscriptParseResult {
+  if (full.contentMode === 'index') return full
+
+  const candidateCounts = full.candidateCounts ?? computeCandidateCounts(full.candidates)
+  const indexArtifacts = full.artifacts
+    .filter((artifact) => (
+      artifact.evidence === 'workspace_root'
+      || artifact.evidence === 'touched'
+      || artifact.evidence === 'inspected'
+      || artifact.kind === 'terminal_log'
+    ))
+    .slice(0, INDEX_MAX_ARTIFACTS)
+
+  // Retain the exact opener slice needed by workstream label hashing & fallback titles.
+  const openerCandidates = full.messages.filter((message) => message.role === 'user' || message.role === 'terminal')
+  const indexMessages: SessionMessageRecord[] = openerCandidates
+    .slice(0, INDEX_OPENER_LIMIT)
+    .map((message) => ({
+      ...message,
+      text: clipIndexOpenerText(message.text),
+    }))
+  const hasNonCaveatUser = indexMessages.some(
+    (message) => message.role === 'user' && message.text && !message.text.startsWith('<local-command-caveat>'),
+  )
+  if (!hasNonCaveatUser) {
+    const firstRealUser = openerCandidates
+      .slice(INDEX_OPENER_LIMIT)
+      .find((message) => message.role === 'user' && message.text && !message.text.startsWith('<local-command-caveat>'))
+    if (firstRealUser) {
+      indexMessages.push({
+        ...firstRealUser,
+        text: clipIndexOpenerText(firstRealUser.text),
+      })
+    }
+  }
+
+  return {
+    session: full.session,
+    artifacts: indexArtifacts,
+    messages: indexMessages,
+    candidates: [],
+    candidateCounts,
+    contentMode: 'index',
+    ...(full.mentionedUuids?.length ? { mentionedUuids: full.mentionedUuids } : {}),
+    ...(full.terminalMetadataPath ? { terminalMetadataPath: full.terminalMetadataPath } : {}),
+    ...(full.terminalResumeSessionId ? { terminalResumeSessionId: full.terminalResumeSessionId } : {}),
+    ...(full.terminalEndedAt ? { terminalEndedAt: full.terminalEndedAt } : {}),
+  }
 }
 
 function sumUsage(usage: Record<string, unknown> | undefined) {
@@ -44,6 +147,23 @@ function sumUsage(usage: Record<string, unknown> | undefined) {
 
 function artifactKey(sessionId: string, kind: ArtifactKind, value: string) {
   return `${sessionId}::${kind}::${value}`
+}
+
+const MAX_MESSAGE_TEXT_CHARS = 32_000
+const MAX_SESSION_MESSAGES = 1_500
+const HEAD_MESSAGES_KEEP = 20
+const MAX_MENTIONED_ARTIFACTS = 400
+const MAX_TOTAL_ARTIFACTS = 2_000
+
+function clampMessageText(text: string): string {
+  if (text.length <= MAX_MESSAGE_TEXT_CHARS) return text
+  return `${text.slice(0, MAX_MESSAGE_TEXT_CHARS)}\n… [truncated]`
+}
+
+function capSessionMessages(messages: SessionMessageRecord[]): SessionMessageRecord[] {
+  if (messages.length <= MAX_SESSION_MESSAGES) return messages
+  const tailCount = MAX_SESSION_MESSAGES - HEAD_MESSAGES_KEEP
+  return [...messages.slice(0, HEAD_MESSAGES_KEEP), ...messages.slice(-tailCount)]
 }
 
 const evidenceRank: Record<ArtifactEvidence, number> = {
@@ -63,7 +183,11 @@ function withArtifactEvent<T extends ArtifactRecord>(artifact: T, timestamp?: st
   return artifact
 }
 
-function upsertArtifact(artifactMap: Map<string, ArtifactRecord>, artifact: ArtifactRecord) {
+function upsertArtifact(
+  artifactMap: Map<string, ArtifactRecord>,
+  artifact: ArtifactRecord,
+  counters?: { mentioned: number },
+) {
   const key = artifactKey(
     artifact.sessionId,
     artifact.kind,
@@ -71,6 +195,12 @@ function upsertArtifact(artifactMap: Map<string, ArtifactRecord>, artifact: Arti
   )
   const existing = artifactMap.get(key)
   if (!existing) {
+    const evidence = artifact.evidence ?? 'mentioned'
+    if (evidence !== 'workspace_root') {
+      if (artifactMap.size >= MAX_TOTAL_ARTIFACTS) return
+      if (evidence === 'mentioned' && counters && counters.mentioned >= MAX_MENTIONED_ARTIFACTS) return
+    }
+    if (evidence === 'mentioned' && counters) counters.mentioned += 1
     artifactMap.set(key, {
       ...artifact,
       occurrenceCount: artifact.occurrenceCount ?? Math.max(1, artifact.eventTimestamps?.length ?? 0),
@@ -79,10 +209,16 @@ function upsertArtifact(artifactMap: Map<string, ArtifactRecord>, artifact: Arti
   }
 
   existing.occurrenceCount = (existing.occurrenceCount ?? 1) + (artifact.occurrenceCount ?? Math.max(1, artifact.eventTimestamps?.length ?? 0))
-  existing.eventTimestamps = [
-    ...(existing.eventTimestamps ?? []),
-    ...(artifact.eventTimestamps ?? []),
-  ]
+  if (artifact.eventTimestamps?.length) {
+    if (!existing.eventTimestamps) existing.eventTimestamps = []
+    for (const ts of artifact.eventTimestamps) {
+      if (existing.eventTimestamps.length < 64) {
+        existing.eventTimestamps.push(ts)
+      } else {
+        existing.eventTimestamps[63] = ts
+      }
+    }
+  }
   if (artifact.firstSeenAt && (!existing.firstSeenAt || artifact.firstSeenAt < existing.firstSeenAt)) {
     existing.firstSeenAt = artifact.firstSeenAt
   }
@@ -104,9 +240,12 @@ function collectPathArtifacts(
   artifactMap: Map<string, ArtifactRecord>,
   evidence: ArtifactEvidence = 'mentioned',
   timestamp?: string,
+  counters?: { mentioned: number },
 ) {
+  if (evidence === 'mentioned' && counters && counters.mentioned >= MAX_MENTIONED_ARTIFACTS) return
   const matches = content.match(/\/[A-Za-z0-9._\-\/]+/g) ?? []
   for (const rawPath of matches) {
+    if (evidence === 'mentioned' && counters && counters.mentioned >= MAX_MENTIONED_ARTIFACTS) break
     const cleaned = rawPath.replace(/[.,;:!?]+$/, '')
     if (!cleaned.startsWith('/')) continue
     const kind: ArtifactKind = path.extname(cleaned) ? 'file' : 'directory'
@@ -117,7 +256,7 @@ function collectPathArtifacts(
       label: kind === 'file' ? 'Referenced file path' : 'Referenced directory path',
       path: cleaned,
       evidence,
-    }, timestamp))
+    }, timestamp), counters)
   }
 }
 
@@ -161,6 +300,7 @@ function collectToolInputArtifacts(
   input: Record<string, unknown> | undefined,
   artifactMap: Map<string, ArtifactRecord>,
   timestamp?: string,
+  counters?: { mentioned: number },
 ) {
   if (!input) return
   const evidence = classifyToolEvidence(toolName, input)
@@ -177,12 +317,12 @@ function collectToolInputArtifacts(
         label: evidence === 'touched' ? 'Touched path from tool input' : 'Tool input path',
         path: value,
         evidence,
-      }, timestamp))
+      }, timestamp), counters)
     }
   }
 
   const command = typeof input.command === 'string' ? input.command : undefined
-  if (command) collectPathArtifacts(sessionId, command, artifactMap, classifyCommandEvidence(command), timestamp)
+  if (command) collectPathArtifacts(sessionId, command, artifactMap, classifyCommandEvidence(command), timestamp, counters)
 }
 
 export interface ParseTranscriptDeps {
@@ -213,6 +353,7 @@ export async function parseTranscript(
   let sawActiveSessionMeta = false
 
   const artifactMap = new Map<string, ArtifactRecord>()
+  const artifactCounters = { mentioned: 0 }
   const messages: SessionMessageRecord[] = []
 
   for (const line of lines) {
@@ -231,19 +372,20 @@ export async function parseTranscript(
 
     const rawText = collectMessageText(message).trim()
     if (rawText && lineTimestamp) {
+      const boundedText = clampMessageText(rawText)
       messages.push({
         id: stableId('message', `${lineTimestamp}:${sessionId}:${messages.length}`),
         sessionId: sessionId || 'pending',
         role: roleForLine(lineType),
         timestamp: lineTimestamp,
-        text: rawText,
+        text: boundedText,
       })
-      collectPathArtifacts(sessionId || 'pending', rawText, artifactMap, 'mentioned', lineTimestamp)
+      collectPathArtifacts(sessionId || 'pending', boundedText, artifactMap, 'mentioned', lineTimestamp, artifactCounters)
     }
 
     if (lineType === 'user' || lineType === 'assistant') messageCount += 1
     if (!firstUserText && lineType === 'user' && rawText && !rawText.startsWith('<local-command-caveat>')) {
-      firstUserText = rawText.replace(/\s+/g, ' ').trim()
+      firstUserText = rawText.slice(0, 2_000).replace(/\s+/g, ' ').trim()
     }
 
     if (lineType === 'assistant' && message) {
@@ -267,8 +409,8 @@ export async function parseTranscript(
             label: toolEvidence === 'touched' ? `${toolName} mutating tool call` : `${toolName} tool call`,
             detail: clampTitle(command ?? description ?? toolName, 140),
             evidence: toolEvidence,
-          }, lineTimestamp))
-          collectToolInputArtifacts(sessionId || 'pending', toolName, input, artifactMap, lineTimestamp)
+          }, lineTimestamp), artifactCounters)
+          collectToolInputArtifacts(sessionId || 'pending', toolName, input, artifactMap, lineTimestamp, artifactCounters)
           if (command) {
             const evidence = classifyCommandEvidence(command)
             upsertArtifact(artifactMap, withArtifactEvent({
@@ -278,8 +420,7 @@ export async function parseTranscript(
               label: evidence === 'touched' ? 'Mutating command' : 'Command',
               detail: clampTitle(command, 140),
               evidence,
-            }, lineTimestamp))
-            collectPathArtifacts(sessionId || 'pending', command, artifactMap, evidence, lineTimestamp)
+            }, lineTimestamp), artifactCounters)
           }
         }
       }
@@ -288,7 +429,10 @@ export async function parseTranscript(
 
   if (!sessionId) sessionId = path.basename(transcriptPath, '.jsonl')
   const meta = sessionMeta.get(sessionId)
-  if (meta?.startedAt && !startedAt) startedAt = new Date(meta.startedAt).toISOString()
+  if (meta?.startedAt && !startedAt) {
+    const parsedMetaStart = new Date(meta.startedAt)
+    if (Number.isFinite(parsedMetaStart.getTime())) startedAt = parsedMetaStart.toISOString()
+  }
   if (meta?.cwd && !cwd) cwd = meta.cwd
   sawActiveSessionMeta = Boolean(meta)
 
@@ -342,7 +486,9 @@ export async function parseTranscript(
   }
 
   const status: SessionStatus = sawActiveSessionMeta ? 'active' : 'archived'
-  const normalizedMessages = messages.map((message) => message.sessionId === 'pending' ? { ...message, sessionId } : message)
+  const normalizedMessages = capSessionMessages(messages).map((message) => (
+    message.sessionId === 'pending' ? { ...message, sessionId } : message
+  ))
   const candidates = extractCandidates(sessionId, normalizedMessages)
   const lessonCount = candidates.filter((candidate) => candidate.kind === 'lesson').length
 

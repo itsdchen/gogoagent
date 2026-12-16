@@ -64,6 +64,7 @@ corepack pnpm -r typecheck        # type-only check across all workspaces
 corepack pnpm -r build            # full build (shared, desktop, sidecar, mobile)
 corepack pnpm --filter @gogoagent/sidecar build   # just sidecar
 corepack pnpm test:launcher-port  # confirm occupied ports fail explicitly
+corepack pnpm test:project-move   # two temporary homes and sidecars, fake SSH, real rsync 3.1+
 corepack pnpm test:mobile         # mobile pairing/proxy smoke test
 corepack pnpm test:mobile-lifecycle # sidecar-owned gateway survives desktop reconnect
 corepack pnpm test:mobile-workspace # phone browser layout, drafts, navigation, and send races

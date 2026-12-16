@@ -1,4 +1,6 @@
 import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
 import type { ArtifactRecord, SessionMessageRecord } from '@gogoagent/shared'
@@ -47,60 +49,111 @@ function toolDetail(payload: Record<string, unknown>) {
   return ''
 }
 
+const MAX_CODEX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
+const MAX_CODEX_ITEMS = 20_000
+const MAX_CODEX_MESSAGE_TEXT_CHARS = 32_000
+const MAX_CODEX_SESSION_MESSAGES = 1_500
+const CODEX_HEAD_MESSAGES_KEEP = 20
+const MAX_CODEX_TOOL_ARTIFACTS = 600
+const INTERNAL_TEMP_RUN_DIR_RE = /^gogoagent-(?:codex|schema|workstream-(?:labels|document|chat))-/
+
+export function isInternalGogoagentTempCwd(cwd: string): boolean {
+  if (!cwd || !path.isAbsolute(cwd)) return false
+  const normalized = path.resolve(cwd)
+  const tmpRoot = path.resolve(os.tmpdir())
+  const isTempDir = normalized.startsWith(`${tmpRoot}${path.sep}`)
+    || normalized.startsWith('/tmp/')
+    || normalized.startsWith('/private/tmp/')
+  if (!isTempDir) return false
+  return INTERNAL_TEMP_RUN_DIR_RE.test(path.basename(normalized))
+}
+
+function clampCodexMessageText(text: string): string {
+  if (text.length <= MAX_CODEX_MESSAGE_TEXT_CHARS) return text
+  return `${text.slice(0, MAX_CODEX_MESSAGE_TEXT_CHARS)}\n… [truncated]`
+}
+
+function capCodexMessages(messages: SessionMessageRecord[]): SessionMessageRecord[] {
+  if (messages.length <= MAX_CODEX_SESSION_MESSAGES) return messages
+  const tailCount = MAX_CODEX_SESSION_MESSAGES - CODEX_HEAD_MESSAGES_KEEP
+  return [...messages.slice(0, CODEX_HEAD_MESSAGES_KEEP), ...messages.slice(-tailCount)]
+}
+
 export async function parseCodexTranscript(
   transcriptPath: string,
   deps: Pick<ParseTranscriptDeps, 'resolveProjectRoot' | 'projectIdForRoot'>,
 ): Promise<TranscriptParseResult | null> {
+  const fileStat = await stat(transcriptPath).catch(() => null)
+  if (!fileStat || !fileStat.isFile() || fileStat.size > MAX_CODEX_TRANSCRIPT_BYTES) return null
+
   const eventMessages: Array<{ role: 'user' | 'assistant'; timestamp: string; text: string }> = []
   const responseMessages: typeof eventMessages = []
   const toolCalls: Array<{ timestamp: string; name: string; detail: string }> = []
   let metadata: Record<string, unknown> | undefined
   let lastTimestamp = ''
-  const reader = createInterface({ input: createReadStream(transcriptPath, { encoding: 'utf8' }), crlfDelay: Infinity })
-  for await (const rawLine of reader) {
-    let line: CodexLine
-    try {
-      line = JSON.parse(rawLine) as CodexLine
-    } catch {
-      continue
-    }
-    if (!line || typeof line !== 'object') continue
-    if (line.type === 'session_meta' && !metadata) metadata = line.payload
-    const timestamp = line.timestamp
-    if (typeof timestamp !== 'string' || !timestamp || !Number.isFinite(Date.parse(timestamp))) continue
-    if (timestamp > lastTimestamp) lastTimestamp = timestamp
-    const payload = line.payload
-    if (!payload) continue
-    if (line.type === 'event_msg') {
-      if (payload.type === 'user_message' && typeof payload.message === 'string') {
-        eventMessages.push({ role: 'user', timestamp, text: payload.message.trim() })
-      } else if (payload.type === 'agent_message' && typeof payload.message === 'string') {
-        eventMessages.push({ role: 'assistant', timestamp, text: payload.message.trim() })
+  let lastTimestampMs = -Infinity
+  const stream = createReadStream(transcriptPath, { encoding: 'utf8' })
+  const reader = createInterface({ input: stream, crlfDelay: Infinity })
+  try {
+    for await (const rawLine of reader) {
+      if (rawLine.length > 2 * 1024 * 1024) continue
+      let line: CodexLine
+      try {
+        line = JSON.parse(rawLine) as CodexLine
+      } catch {
+        continue
       }
-    } else if (line.type === 'response_item') {
-      if (payload.type === 'message' && (payload.role === 'user' || payload.role === 'assistant')) {
-        responseMessages.push({ role: payload.role, timestamp, text: textContent(payload.content) })
-      } else if (payload.type === 'function_call' || payload.type === 'custom_tool_call') {
-        toolCalls.push({
-          timestamp,
-          name: typeof payload.name === 'string' ? payload.name : 'tool',
-          detail: toolDetail(payload),
-        })
+      if (!line || typeof line !== 'object') continue
+      const payload = line.payload
+      const validPayload = Boolean(payload && typeof payload === 'object' && !Array.isArray(payload))
+      if (line.type === 'session_meta' && !metadata && validPayload && payload) {
+        metadata = payload
+        const metaCwd = typeof payload.cwd === 'string' ? payload.cwd : ''
+        if (isInternalGogoagentTempCwd(metaCwd)) return null
+      }
+      const timestamp = line.timestamp
+      const tsMs = typeof timestamp === 'string' && timestamp ? Date.parse(timestamp) : NaN
+      if (!Number.isFinite(tsMs) || typeof timestamp !== 'string') continue
+      if (tsMs > lastTimestampMs) {
+        lastTimestampMs = tsMs
+        lastTimestamp = timestamp
+      }
+      if (!validPayload || !payload) continue
+      if (line.type === 'event_msg' && eventMessages.length < MAX_CODEX_ITEMS) {
+        if (payload.type === 'user_message' && typeof payload.message === 'string') {
+          eventMessages.push({ role: 'user', timestamp, text: clampCodexMessageText(payload.message.trim()) })
+        } else if (payload.type === 'agent_message' && typeof payload.message === 'string') {
+          eventMessages.push({ role: 'assistant', timestamp, text: clampCodexMessageText(payload.message.trim()) })
+        }
+      } else if (line.type === 'response_item') {
+        if (payload.type === 'message' && (payload.role === 'user' || payload.role === 'assistant') && responseMessages.length < MAX_CODEX_ITEMS) {
+          responseMessages.push({ role: payload.role, timestamp, text: clampCodexMessageText(textContent(payload.content)) })
+        } else if ((payload.type === 'function_call' || payload.type === 'custom_tool_call') && toolCalls.length < MAX_CODEX_ITEMS) {
+          toolCalls.push({
+            timestamp,
+            name: typeof payload.name === 'string' ? payload.name : 'tool',
+            detail: clampTitle(toolDetail(payload), 140),
+          })
+        }
       }
     }
+  } finally {
+    reader.close()
+    stream.destroy()
   }
   const sessionId = typeof metadata?.id === 'string' ? metadata.id : ''
   const cwd = typeof metadata?.cwd === 'string' ? metadata.cwd : ''
-  if (!sessionId || !path.isAbsolute(cwd)) return null
+  if (!sessionId || !path.isAbsolute(cwd) || isInternalGogoagentTempCwd(cwd)) return null
 
   const git = metadata?.git && typeof metadata.git === 'object'
     ? metadata.git as Record<string, unknown>
     : undefined
   const gitBranch = typeof git?.branch === 'string' ? git.branch : undefined
   const startedAt = typeof metadata?.timestamp === 'string' ? metadata.timestamp : lastTimestamp
-  if (!startedAt || !Number.isFinite(Date.parse(startedAt))) return null
+  const startedAtMs = startedAt ? Date.parse(startedAt) : NaN
+  if (!startedAt || !Number.isFinite(startedAtMs)) return null
 
-  const updatedAt = lastTimestamp > startedAt ? lastTimestamp : startedAt
+  const updatedAt = lastTimestampMs > startedAtMs ? lastTimestamp : startedAt
   let firstUserText = ''
   const messageSource = (['user', 'assistant'] as const)
     .flatMap((role) => {
@@ -108,24 +161,45 @@ export async function parseCodexTranscript(
       return events.length ? events : responseMessages.filter((message) => message.role === role)
     })
     .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
-  const messages: SessionMessageRecord[] = messageSource
+  const allMessages: SessionMessageRecord[] = messageSource
     .filter(({ role, text }) => Boolean(text) && !(role === 'user' && isSetupMessage(text)))
     .map(({ role, text, timestamp }, index) => {
-      if (role === 'user' && !firstUserText) firstUserText = text.replace(/\s+/g, ' ').trim()
+      if (role === 'user' && !firstUserText) firstUserText = text.slice(0, 2_000).replace(/\s+/g, ' ').trim()
       return { id: stableId('message', `${sessionId}:${timestamp}:${index}`), sessionId, role, timestamp, text }
     })
-  if (!messages.length && !toolCalls.length) return null
-  const artifacts: ArtifactRecord[] = toolCalls.map(({ timestamp, name, detail }, index) => ({
-    id: stableId('artifact', `${sessionId}:tool:${timestamp}:${index}`),
-    sessionId,
-    kind: 'tool_call',
-    label: `${name} tool call`,
-    detail: clampTitle(detail || name, 140),
-    evidence: 'mentioned',
-    firstSeenAt: timestamp,
-    lastSeenAt: timestamp,
-    eventTimestamps: [timestamp],
-  }))
+  const totalMessageCount = allMessages.length
+  const messages = capCodexMessages(allMessages)
+  if (!totalMessageCount && !toolCalls.length) return null
+  const toolArtifactMap = new Map<string, ArtifactRecord>()
+  for (const { timestamp, name, detail } of toolCalls) {
+    const clippedDetail = clampTitle(detail || name, 140)
+    const key = `${name}:${clippedDetail}`
+    const existing = toolArtifactMap.get(key)
+    if (existing) {
+      existing.occurrenceCount = (existing.occurrenceCount ?? 1) + 1
+      if (!existing.firstSeenAt || timestamp < existing.firstSeenAt) existing.firstSeenAt = timestamp
+      if (!existing.lastSeenAt || timestamp > existing.lastSeenAt) existing.lastSeenAt = timestamp
+      if (existing.eventTimestamps) {
+        if (existing.eventTimestamps.length < 64) existing.eventTimestamps.push(timestamp)
+        else existing.eventTimestamps[63] = timestamp
+      }
+      continue
+    }
+    if (toolArtifactMap.size >= MAX_CODEX_TOOL_ARTIFACTS) continue
+    toolArtifactMap.set(key, {
+      id: stableId('artifact', `${sessionId}:tool:${key}`),
+      sessionId,
+      kind: 'tool_call',
+      label: `${name} tool call`,
+      detail: clippedDetail,
+      evidence: 'mentioned',
+      occurrenceCount: 1,
+      firstSeenAt: timestamp,
+      lastSeenAt: timestamp,
+      eventTimestamps: [timestamp],
+    })
+  }
+  const artifacts: ArtifactRecord[] = [...toolArtifactMap.values()]
   const projectRoot = await deps.resolveProjectRoot(cwd)
   const projectId = deps.projectIdForRoot(projectRoot)
   artifacts.push({
@@ -164,7 +238,7 @@ export async function parseCodexTranscript(
       status: 'archived',
       startedAt,
       updatedAt,
-      messageCount: messages.length,
+      messageCount: totalMessageCount,
       toolCallCount: toolCalls.length,
       lessonCount: candidates.filter((candidate) => candidate.kind === 'lesson').length,
       gitBranch,

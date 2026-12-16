@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "start": "tsx src/index.ts",
     "dev": "tsx src/index.ts",
     "dev:watch": "tsx watch src/index.ts",
     "lint": "tsc -p tsconfig.json --noEmit",

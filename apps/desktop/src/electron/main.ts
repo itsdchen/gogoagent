@@ -1,10 +1,11 @@
-import { BrowserWindow, Menu, app, dialog, ipcMain, type Event as ElectronEvent, type Input } from 'electron'
-import { spawn } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { BrowserWindow, Menu, app, dialog, ipcMain, protocol, type Event as ElectronEvent, type Input, type Session } from 'electron'
+import { fork, spawn, type ChildProcess } from 'node:child_process'
+import { createHash, randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import type { ProjectMovePreview, ProjectMoveProgress, ProjectMoveResult } from '@gogoagent/shared'
 import {
   getCurrentHostSessionInfo,
   listRemoteHostProfiles,
@@ -26,6 +27,76 @@ const HOSTS_SAVE_CHANNEL = 'gogoagent:hosts:save'
 const HOSTS_REMOVE_CHANNEL = 'gogoagent:hosts:remove'
 const HOSTS_OPEN_CHANNEL = 'gogoagent:hosts:open'
 const HOSTS_SEND_WORKSTREAM_CHANNEL = 'gogoagent:hosts:send-workstream'
+const SANDBOX_FRAME_CHANNEL = 'gogoagent:frames:register-sandboxed-html'
+const SANDBOX_FRAME_CSPS = {
+  hud: "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'",
+  'preview-static': "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'",
+  'preview-scripts': "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; media-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'",
+} as const
+type SandboxFrameKind = keyof typeof SANDBOX_FRAME_CSPS
+const MAX_SANDBOXED_FRAMES = 32
+const MAX_SANDBOXED_HTML_BYTES = 2 * 1024 * 1024 + 65_536
+const sandboxedFrames = new Map<string, { ownerId: number; html: string; csp: string }>()
+const registeredSandboxSessions = new WeakSet<Session>()
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: 'gogoagent-sandbox', privileges: { standard: true, secure: true } },
+])
+
+function ensureSandboxProtocol(targetSession: Session) {
+  if (registeredSandboxSessions.has(targetSession)) return
+  registeredSandboxSessions.add(targetSession)
+  targetSession.protocol.handle('gogoagent-sandbox', (request) => {
+    try {
+      const parsed = new URL(request.url)
+      if (parsed.hostname !== 'frame') {
+        return new Response('Not found', { status: 404 })
+      }
+      const match = parsed.pathname.match(/^\/([a-f0-9]{32})$/)
+      const entry = match ? sandboxedFrames.get(match[1]) : undefined
+      if (!entry) {
+        return new Response('Not found', { status: 404 })
+      }
+      return new Response(entry.html, {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'content-security-policy': entry.csp,
+          'x-content-type-options': 'nosniff',
+          'referrer-policy': 'no-referrer',
+          'cache-control': 'no-store',
+        },
+      })
+    } catch {
+      return new Response('Bad request', { status: 400 })
+    }
+  })
+}
+
+ipcMain.handle(SANDBOX_FRAME_CHANNEL, (event, input: unknown) => {
+  if (!input || typeof input !== 'object') throw new Error('Sandboxed frame payload is required.')
+  const raw = input as Record<string, unknown>
+  const html = typeof raw.html === 'string' ? raw.html : ''
+  const kind = raw.kind
+  if (kind !== 'hud' && kind !== 'preview-static' && kind !== 'preview-scripts') {
+    throw new Error('Invalid sandboxed frame kind.')
+  }
+  if (Buffer.byteLength(html, 'utf8') > MAX_SANDBOXED_HTML_BYTES) {
+    throw new Error('HTML preview exceeds maximum allowed size.')
+  }
+  const id = randomBytes(16).toString('hex')
+  sandboxedFrames.set(id, {
+    ownerId: event.sender.id,
+    html,
+    csp: SANDBOX_FRAME_CSPS[kind],
+  })
+  while (sandboxedFrames.size > MAX_SANDBOXED_FRAMES) {
+    const oldest = sandboxedFrames.keys().next().value
+    if (oldest === undefined) break
+    sandboxedFrames.delete(oldest)
+  }
+  return `gogoagent-sandbox://frame/${id}`
+})
 const repoRoot = path.resolve(__dirname, '../../../..')
 const screenshotDirectory = process.env.GOGOAGENT_CAPTURE_SCREENSHOTS_DIR?.trim()
 
@@ -122,7 +193,7 @@ function spawnDetachedSafe(command: string, args: string[], options: { cwd: stri
   })
 }
 
-ipcMain.handle(HOSTS_OPEN_CHANNEL, async (_event, id: unknown) => {
+ipcMain.handle(HOSTS_OPEN_CHANNEL, async (_event, id: unknown, workstreamId?: unknown) => {
   if (typeof id !== 'string' || !id.trim()) throw new Error('Host id is required.')
   const desktopRoot = path.join(repoRoot, 'apps', 'desktop')
   if (id === 'local') {
@@ -154,10 +225,100 @@ ipcMain.handle(HOSTS_OPEN_CHANNEL, async (_event, id: unknown) => {
     env: sanitizedChildEnv({
       ELECTRON_RUN_AS_NODE: '1',
       GOGOAGENT_LOCAL_PORT: localPort,
+      GOGOAGENT_REMOTE_WORKSTREAM: typeof workstreamId === 'string' && /^[\w.-]{1,200}$/.test(workstreamId) ? workstreamId : undefined,
     }),
   })
   await markRemoteHostOpened(profile.id)
   return { ok: true as const }
+})
+
+let projectWorker: ChildProcess | undefined
+const pendingMoveReceipts = new Map<string, { senderId: number; worker: ChildProcess }>()
+
+ipcMain.on('gogoagent:hosts:move-receipt', (event, receiptId: unknown, saved: unknown) => {
+  if (typeof receiptId !== 'string' || typeof saved !== 'boolean') return
+  const pending = pendingMoveReceipts.get(receiptId)
+  if (!pending || pending.senderId !== event.sender.id) return
+  pendingMoveReceipts.delete(receiptId)
+  if (pending.worker.connected) pending.worker.send({ receiptId, saved })
+})
+
+ipcMain.handle('gogoagent:hosts:stop-move', () => {
+  if (projectWorker?.connected) projectWorker.send('stop')
+})
+
+ipcMain.handle('gogoagent:hosts:project-move', async (event, input: unknown) => {
+  if (process.env.GOGOAGENT_REMOTE_ATTACH === '1') throw new Error('Move projects from a local window.')
+  if (!input || typeof input !== 'object') throw new Error('Select a workstream.')
+  const { workstreamId, fingerprint, scope, hostId, target, include = [], acceptOmittedGit } = input as Record<string, unknown>
+  if (typeof workstreamId !== 'string' || !workstreamId) throw new Error('Select a workstream.')
+  let request: object = { workstreamId }
+  if (scope !== undefined) {
+    if ((scope !== 'all' && scope !== 'code') || typeof fingerprint !== 'string' ||
+        !Array.isArray(include) || include.some(item => typeof item?.path !== 'string' || typeof item?.fingerprint !== 'string') ||
+        typeof target !== 'string' || !target.trim() || target.length > 1024) throw new Error('Check the transfer settings.')
+    const host = (await listRemoteHostProfiles()).find(entry => entry.id === hostId)
+    if (!host) throw new Error('Choose a saved desktop.')
+    request = { workstreamId, fingerprint, scope, host, target: target.trim(), acceptOmittedGit: acceptOmittedGit === true,
+      include: include.map(({ path, fingerprint }) => ({ path, fingerprint })) }
+  }
+  if (projectWorker) throw new Error('A project scan or transfer is already in progress.')
+  return new Promise((resolve, reject) => {
+    const worker = fork(path.join(repoRoot, 'scripts/project-move.mjs'), [], {
+      cwd: repoRoot,
+      execArgv: [],
+      env: sanitizedChildEnv({ ELECTRON_RUN_AS_NODE: '1', GOGOAGENT_AUTH_TOKEN_FILE: process.env.GOGOAGENT_AUTH_TOKEN_FILE }),
+    })
+    projectWorker = worker
+    let settled = false
+    const onSenderDestroyed = () => {
+      if (worker.connected) {
+        try { worker.send('stop') } catch { /* ignore */ }
+        try { worker.disconnect() } catch { /* ignore */ }
+      }
+    }
+    event.sender.once('destroyed', onSenderDestroyed)
+    const cleanupSenderListener = () => {
+      if (!event.sender.isDestroyed()) event.sender.removeListener('destroyed', onSenderDestroyed)
+    }
+    worker.on('message', (message: { progress?: ProjectMoveProgress; result?: ProjectMovePreview | ProjectMoveResult; error?: string }) => {
+      if (message.progress) {
+        if (!event.sender.isDestroyed()) event.sender.send('gogoagent:hosts:move-progress', message.progress)
+        return
+      }
+      const awaitingReceipt = Boolean(message.result && 'receiptId' in message.result)
+      if (awaitingReceipt && message.result && 'receiptId' in message.result) {
+        if (!event.sender.isDestroyed()) {
+          const { receiptId } = message.result
+          pendingMoveReceipts.set(receiptId, { senderId: event.sender.id, worker })
+          worker.once('close', () => pendingMoveReceipts.delete(receiptId))
+        } else if (worker.connected) {
+          worker.disconnect()
+        }
+      } else if (projectWorker === worker) {
+        projectWorker = undefined
+      }
+      if (settled) return
+      settled = true
+      if (message.error) reject(new Error(message.error))
+      else resolve(message.result)
+    })
+    worker.once('error', error => {
+      cleanupSenderListener()
+      if (projectWorker === worker) projectWorker = undefined
+      if (settled) return
+      settled = true
+      reject(error)
+    })
+    worker.once('close', () => {
+      cleanupSenderListener()
+      if (projectWorker === worker) projectWorker = undefined
+      if (settled) return
+      settled = true
+      reject(new Error('Project transfer interrupted. Check the destination before retrying.'))
+    })
+    worker.send(request)
+  })
 })
 
 ipcMain.handle(HOSTS_SEND_WORKSTREAM_CHANNEL, async (_event, input: unknown) => {
@@ -204,28 +365,48 @@ ipcMain.handle(HOSTS_SEND_WORKSTREAM_CHANNEL, async (_event, input: unknown) => 
     const child = spawn(process.execPath, args, {
       cwd: repoRoot,
       env: childEnv,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     let stdout = ''
     let stderr = ''
+    const MAX_HANDOFF_OUTPUT = 2 * 1024 * 1024
     let settled = false
+    let killEscalationTimer: ReturnType<typeof setTimeout> | null = null
+    const terminateChild = (signal: NodeJS.Signals) => {
+      try {
+        if (process.platform !== 'win32' && child.pid) {
+          process.kill(-child.pid, signal)
+          return
+        }
+      } catch { /* fall back to direct child */ }
+      try { child.kill(signal) } catch { /* ignore */ }
+    }
     const timer = setTimeout(() => {
       if (settled) return
       settled = true
-      child.kill('SIGTERM')
+      terminateChild('SIGTERM')
+      killEscalationTimer = setTimeout(() => terminateChild('SIGKILL'), 2000)
+      killEscalationTimer.unref()
       reject(new Error('Sending workstream timed out after 60s.'))
     }, 60_000)
 
-    child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8') })
-    child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8') })
+    child.stdout.on('data', (chunk) => {
+      if (stdout.length < MAX_HANDOFF_OUTPUT) stdout += chunk.toString('utf8')
+    })
+    child.stderr.on('data', (chunk) => {
+      if (stderr.length < MAX_HANDOFF_OUTPUT) stderr += chunk.toString('utf8')
+    })
     child.once('error', (error) => {
       clearTimeout(timer)
+      if (killEscalationTimer) clearTimeout(killEscalationTimer)
       if (settled) return
       settled = true
       reject(error)
     })
-    child.once('exit', (code) => {
+    child.once('close', (code) => {
       clearTimeout(timer)
+      if (killEscalationTimer) clearTimeout(killEscalationTimer)
       if (settled) return
       settled = true
       if (code === 0) {
@@ -296,7 +477,7 @@ async function captureDemoScreenshots(window: BrowserWindow) {
   await window.webContents.executeJavaScript(`document.querySelector('.project-card')?.click()`)
   await waitForRenderer(window, `
     !document.querySelector('#project-detail')?.classList.contains('hidden') &&
-    Boolean(document.querySelector('.timeline-session:not(.timeline-loading)'))
+    Boolean(document.querySelector('#document-article h2'))
   `)
   if (process.env.GOGOAGENT_CAPTURE_EXPECT_INPUT === '1') {
     await waitForRenderer(window, `
@@ -320,6 +501,7 @@ async function captureDemoScreenshots(window: BrowserWindow) {
   })()
   await window.webContents.executeJavaScript(`
     localStorage.setItem('gogoagent.recentCwds.v1', ${JSON.stringify(JSON.stringify(recentDirectories))});
+    document.querySelector('#global-launch-toggle[aria-expanded="false"]')?.click();
     const input = document.querySelector('#global-cwd-input');
     if (input instanceof HTMLInputElement) {
       input.value = '';
@@ -374,6 +556,14 @@ function createWindow() {
     title: remoteTarget ? `gogoagent · ${remoteTarget}` : 'gogoagent',
   })
 
+  ensureSandboxProtocol(window.webContents.session)
+  const ownerId = window.webContents.id
+  window.webContents.once('destroyed', () => {
+    for (const [id, entry] of sandboxedFrames.entries()) {
+      if (entry.ownerId === ownerId) sandboxedFrames.delete(id)
+    }
+  })
+
   setWindowZoom(window, appZoomLevel)
   const rendererPath = path.join(__dirname, '../renderer/index.html')
   const allowedRendererUrl = pathToFileURL(rendererPath).href
@@ -390,7 +580,12 @@ function createWindow() {
   })
   window.webContents.on('will-frame-navigate', (event) => {
     if (event.isMainFrame) return
-    if (event.url !== 'about:srcdoc' && event.url !== 'about:blank') {
+    if (
+      event.url !== 'about:srcdoc'
+      && !event.url.startsWith('about:srcdoc#')
+      && event.url !== 'about:blank'
+      && !/^gogoagent-sandbox:\/\/frame\/[a-f0-9]{32}(?:#.*)?$/.test(event.url)
+    ) {
       event.preventDefault()
     }
   })

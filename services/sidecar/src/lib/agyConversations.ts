@@ -1,4 +1,4 @@
-import { readFile, stat } from 'node:fs/promises'
+import { open, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { ArtifactRecord } from '@gogoagent/shared'
@@ -33,9 +33,21 @@ function isoDate(value: unknown) {
 }
 
 async function readJson(filePath: string): Promise<unknown> {
-  const info = await stat(filePath)
-  if (info.size > MAX_METADATA_BYTES) return null
-  return JSON.parse(await readFile(filePath, 'utf8')) as unknown
+  const handle = await open(filePath, 'r')
+  try {
+    const info = await handle.stat()
+    if (!info.isFile() || info.size > MAX_METADATA_BYTES) return null
+    const buf = Buffer.allocUnsafe(info.size)
+    let offset = 0
+    while (offset < buf.length) {
+      const { bytesRead } = await handle.read(buf, offset, buf.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    return JSON.parse(buf.subarray(0, offset).toString('utf8')) as unknown
+  } finally {
+    await handle.close()
+  }
 }
 
 export async function loadAgyWorkspaceResume(cacheDir: string, cwd: string) {
@@ -53,6 +65,24 @@ export async function loadAgyWorkspaceResume(cacheDir: string, cwd: string) {
   }
 }
 
+interface AgySessionsCache {
+  cacheDir: string
+  metadataStamp: string
+  resumeStamp: string
+  results: TranscriptParseResult[]
+}
+
+let agySessionsCache: AgySessionsCache | null = null
+
+async function fileStampKey(filePath: string): Promise<string> {
+  try {
+    const info = await stat(filePath)
+    return `${info.size}:${info.mtimeMs}`
+  } catch {
+    return 'missing'
+  }
+}
+
 // The CLI's metadata cache describes conversations but does not contain their
 // complete transcript. App conversations can appear in this same cache; only
 // CLI conversations (or IDs in the CLI's workspace resume map) are resumable.
@@ -62,6 +92,18 @@ export async function loadAgyConversationSessions(
 ): Promise<TranscriptParseResult[]> {
   const metadataPath = path.join(cacheDir, 'conversation_metadata.json')
   const resumeMapPath = path.join(cacheDir, 'last_conversations.json')
+  const [metadataStamp, resumeStamp] = await Promise.all([
+    fileStampKey(metadataPath),
+    fileStampKey(resumeMapPath),
+  ])
+  if (
+    agySessionsCache
+    && agySessionsCache.cacheDir === cacheDir
+    && agySessionsCache.metadataStamp === metadataStamp
+    && agySessionsCache.resumeStamp === resumeStamp
+  ) {
+    return agySessionsCache.results
+  }
   let metadata: ObjectValue | null = null
   try { metadata = object(await readJson(metadataPath)) } catch { /* The CLI resume map may still be available. */ }
   const conversations = object(metadata?.conversations) ?? {}
@@ -128,7 +170,7 @@ export async function loadAgyConversationSessions(
 
   // AGY can update its workspace resume map before the metadata index. The map
   // itself is written by the CLI and contains IDs accepted by --conversation.
-  for (const [cwd, id] of Object.entries(resumeMap)) {
+  for (const [cwd, id] of Object.entries(resumeMap).slice(0, 10_000)) {
     if (typeof id !== 'string' || !CONVERSATION_ID.test(id) || indexedIds.has(id)) continue
     if (!path.isAbsolute(cwd) || !resumeMapUpdatedAt) continue
     try { if (!(await stat(cwd)).isDirectory()) continue } catch { continue }
@@ -166,5 +208,6 @@ export async function loadAgyConversationSessions(
     })
     indexedIds.add(id)
   }
+  agySessionsCache = { cacheDir, metadataStamp, resumeStamp, results }
   return results
 }

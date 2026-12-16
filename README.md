@@ -38,8 +38,9 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
   a selected path in a terminal). Markdown renders with clickable links,
   code-block Copy buttons, and highlight/section actions to clip to Notes, send
   to a running agent, or spawn a linked workstream. HTML files open in an
-  isolated preview sandbox (`Preview HTML` / `View source`, with scripts off by
-  default and an explicit opt-in toggle). Keep useful files in **Files to read**
+  isolated preview sandbox (`Preview HTML` / `View source`, with scripts
+  disabled by default in an opaque origin with network access blocked, and a
+  toolbar toggle to allow inline scripts). Keep useful files in **Files to read**
   (synced through the sidecar). The reader can read files in the workstream
   directory, AGY document files for AGY workstreams, and copied handoff files.
 - Jot notes and clip passages from Reader or Terminal in the persistent
@@ -48,16 +49,17 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
   notes sync through the sidecar across attached machines.
 - Work from a persistent remote desktop (e.g. a home workstation) over SSH with
   `./remote_start.sh` or the footer **Host** switcher, and migrate existing
-  workstreams to it with **Send to remote** or `./remote_copy.sh`.
-- Press Ctrl/Cmd+Shift+P to search workstreams. Press Ctrl/Cmd+Shift+L to
-  switch between Overview, Reader, Activity, Terminal, and terminals in the
-  current workstream. Both shortcuts work while a terminal has focus. In either picker,
-  use arrow keys and Enter. Overview and running agents appear first in the
-  current workstream picker; workstreams with agents needing input or running
-  are prioritized among unpinned workstreams. In the workstream picker, Alt+P
-  pins or unpins the selected workstream, and Alt+↑/↓ changes pinned order.
-  Pinned sidebar cards also have arrow buttons. Press F1 for shortcut help.
-  Pinned workstreams and order sync through the sidecar; each workstream's last open tab stays on this desktop.
+  projects to it by right-clicking a local workstream and choosing **Move to desktop**.
+- Press Ctrl/Cmd+Shift+P to search workstreams. The picker and sidebar put
+  **Pinned** workstreams in your saved order, followed by **Waiting** for input,
+  **Running**, and **Recent**. In the picker, Alt+P toggles a pin and Alt+↑/↓
+  moves it. Pinned sidebar cards also have arrow buttons. Pin order syncs through
+  the sidecar.
+- Press Ctrl/Cmd+Shift+L to switch between **Overview**, **Terminal**, **Reader**,
+  **Activity**, individual terminals, and files in the current workstream.
+  Switching tabs keeps your scroll position. The last open tab for each
+  workstream stays on this desktop. Both pickers work while a terminal has
+  focus. Use the arrow keys and Enter to select an item. Press F1 for help.
 - Catch up from a short **Since your last visit** list of current attention,
   saved updates, and recent source-linked activity. Subtle color markers identify
   each kind of item; Activity holds the longer history.
@@ -71,6 +73,7 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
 - Resume the latest Claude, Codex, or Antigravity CLI conversation from the
   workstream header, or choose an older session from Activity, after reviewing
   the handoff and current Git state. The header also opens a running agent.
+  The **Terminal** tab holds the other agent and shell controls.
 - Continue a discovered Claude, Codex, or Antigravity CLI session from the paired phone UI after
   reviewing its workstream state and current repository; see shared new-since-
   last-view markers across phone and desktop.
@@ -130,8 +133,8 @@ tools.
 Existing Claude Code history under `~/.claude`, Codex history under
 `~/.codex/sessions`, and resumable Antigravity CLI conversation metadata under
 `~/.gemini/antigravity-cli/cache` appear on first launch. An empty list is normal
-if there is no history yet. To start new work, choose a directory, select
-**Claude**, **Codex**, **AGY**, or **Shell**, and press Start.
+if there is no history yet. To start new work, open **New workstream**, choose
+a directory, select **Claude**, **Codex**, **AGY**, or **Shell**, and press Start.
 
 Antigravity CLI resumes a selected conversation with `agy --conversation <id>`.
 gogoagent indexes CLI conversation titles and workspaces, but does not yet read
@@ -190,10 +193,53 @@ documents, and live terminals all live on the sidecar host and sync
 automatically across every attached window. Directory suggestions and
 validation use the remote filesystem; the local folder picker is disabled.
 
-### 3. Copy an existing workstream to your remote desktop
+### 3. Move a project and its workstreams to your desktop
 
-To move a local workstream onto your persistent desktop without fragile
-`--resume` database hacks, click **Send to remote** in the workstream header
+Install rsync 3.1 or newer on both machines and save the desktop under **Host**.
+For Git projects, install Git on both machines to scan and resume transfers.
+SSH must work without a password prompt. Use a trusted destination, since the
+transfer includes Git history, untracked files, saved notes, linked documents,
+recent transcripts and terminal logs. Review files for sensitive content first.
+
+1. Right-click a local workstream or press Shift+F10 on its card. Choose
+   **Move to desktop**. The scan stays local. It groups active workstreams
+   sharing the same project directory and flags running terminals. Finish
+   those sessions and save edits before moving.
+2. Choose a desktop and a **new** destination folder. Review the sizes.
+   **Code & working files** keeps eligible Git-tracked files and skips likely
+   untracked datasets, results and files of 100 MB or more. Open **Review files
+   and exclusions** to change those choices. When Git history travels,
+   unchecked tracked files appear deleted in the desktop working tree.
+   **Include datasets & large files** selects all eligible files.
+   If the Git index lists a sensitive path such as `.env`, both options
+   pause for confirmation. Continuing leaves that repository’s entire
+   `.git` directory on the laptop, including history and staged changes.
+   Unstaging alone can leave copies in Git. The scan checks index paths
+   and cannot identify every secret in history, stored objects or saved notes.
+3. Click **Move to desktop**. Keep the app running while it copies and
+   verifies files over SSH. You can hide the dialog and check progress in the
+   footer. Retry with the same destination, file choices and unchanged selected
+   files. The move reuses its hidden `.gogoagent-move-*` staging folder and
+   skips confirmed workstreams. If the app closes before the laptop saves
+   its shortcuts, retry the same move to reconnect. Changes to unchecked
+   datasets and ordinary Git index refreshes do not prevent recovery.
+4. **Open desktop copy** starts a remote window on the imported workstream.
+   The local sidebar remembers this shortcut. Right-click to open the local
+   copy or change the default back. The copies are independent. Later edits
+   stay on the machine where you make them.
+
+Both choices skip common credential files such as `.env`, known caches and
+dependency folders such as `node_modules` and `.venv`, other filesystems,
+and absolute or escaping symlinks. These filters cannot detect all secrets.
+Configure credentials and dependencies on the desktop. The size estimate
+covers project files. The workstream handoff below travels separately.
+Start fresh agents on the desktop using that context. Live processes stay on
+their original host.
+
+### 4. Send context to a project already on the desktop
+
+For an existing checkout, including linked Git worktrees or projects with
+submodules, use **Send to remote** in the workstream header
 (or run `./remote_copy.sh`):
 
 ```bash

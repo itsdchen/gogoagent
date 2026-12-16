@@ -15,6 +15,7 @@ interface TerminalSessionRecord {
   userInteracted?: boolean
   needsInput?: boolean
   bracketedPasteMode?: boolean
+  altScreenMode?: boolean
   exitCode?: number
   startedAt: string
   lastActivityAt?: string
@@ -45,6 +46,17 @@ declare global {
     activate: (terminal: unknown) => void
     fit: () => void
     proposeDimensions: () => { cols: number; rows: number } | undefined
+    dispose: () => void
+  }
+
+  interface Unicode11AddonInstance {
+    activate: (terminal: unknown) => void
+    dispose: () => void
+  }
+
+  interface WebglAddonInstance {
+    activate: (terminal: unknown) => void
+    onContextLoss: (callback: () => void) => { dispose: () => void }
     dispose: () => void
   }
 
@@ -97,15 +109,25 @@ declare global {
       dispose?: () => void
       cols: number
       rows: number
-      loadAddon?: (addon: FitAddonInstance) => void
+      unicode?: {
+        activeVersion: string
+      }
+      loadAddon?: (addon: FitAddonInstance | Unicode11AddonInstance | WebglAddonInstance) => void
     }
     FitAddon?: {
       FitAddon: new () => FitAddonInstance
+    }
+    Unicode11Addon?: {
+      Unicode11Addon: new () => Unicode11AddonInstance
+    }
+    WebglAddon?: {
+      WebglAddon: new () => WebglAddonInstance
     }
     gogoagent: {
       system: {
         homeDirectory: string
         remote: boolean
+        initialWorkstream?: string
       }
       getHealth: () => Promise<import('@gogoagent/shared').HealthResponse>
       getSnapshot: () => Promise<import('@gogoagent/shared').SidecarSnapshot>
@@ -127,6 +149,9 @@ declare global {
         inspectDirectory: (input: string) => Promise<{ input: string; path: string; exists: boolean; isDirectory: boolean; error?: string }>
         inspectRepository: (repoPath: string) => Promise<import('@gogoagent/shared').RepositoryState>
         selectDirectory: (defaultPath?: string) => Promise<string | null>
+      }
+      frames: {
+        registerSandboxedHtml: (input: { html: string; kind: 'hud' | 'preview-static' | 'preview-scripts' }) => Promise<string>
       }
       debug: {
         getState: () => Promise<import('@gogoagent/shared').DebugState>
@@ -152,7 +177,12 @@ declare global {
           ensureSidecar?: boolean
         }) => Promise<import('@gogoagent/shared').HostSessionInfo>
         remove: (id: string) => Promise<import('@gogoagent/shared').HostSessionInfo>
-        openWindow: (id: string) => Promise<{ ok: true }>
+        openWindow: (id: string, workstreamId?: string) => Promise<{ ok: true }>
+        previewMove: (workstreamId: string) => Promise<import('@gogoagent/shared').ProjectMovePreview>
+        moveProject: (input: import('@gogoagent/shared').ProjectMoveRequest) => Promise<import('@gogoagent/shared').ProjectMoveResult>
+        confirmMoveShortcuts: (receiptId: string, saved: boolean) => void
+        stopMove: () => Promise<void>
+        onMoveProgress: (callback: (progress: import('@gogoagent/shared').ProjectMoveProgress) => void) => () => void
         sendWorkstream: (input: {
           workstreamId: string
           hostId: string
@@ -186,6 +216,11 @@ declare global {
         addInvestigation: (id: string, input: { title: string; question: string }) => Promise<{ item: import('@gogoagent/shared').LinkedInvestigation }>
         removeInvestigation: (id: string, itemId: string) => Promise<{ removed: true }>
         startInvestigation: (id: string, itemId: string, kind: 'claude' | 'codex' | 'agy') => Promise<{ item: import('@gogoagent/shared').LinkedInvestigation; terminal: Awaited<ReturnType<Window['gogoagent']['terminals']['create']>> }>
+        prepareCrossCheckDossier: (id: string, kind?: import('@gogoagent/shared').AgentHarnessKind) => Promise<{ preview: import('@gogoagent/shared').CrossCheckDossierPreview; prompt: string }>
+        startCrossCheck: (id: string, kind: import('@gogoagent/shared').AgentHarnessKind, options?: { cols?: number; rows?: number }) => Promise<{ preview: import('@gogoagent/shared').CrossCheckDossierPreview; terminal: Awaited<ReturnType<Window['gogoagent']['terminals']['create']>>; prompt: string }>
+        getCrossCheckFindings: (id: string) => Promise<{ findings: import('@gogoagent/shared').CrossCheckFindingsReport | null }>
+        getHud: (id: string) => Promise<import('@gogoagent/shared').WorkstreamSupervisorHudState>
+        runHudDeepCheck: (id: string, input?: { kind?: import('@gogoagent/shared').AgentHarnessKind; trigger?: 'manual' | 'auto_risky_turn'; fingerprint?: string }) => Promise<{ deepCheck: import('@gogoagent/shared').SupervisorHudDeepCheckState }>
         label: (input: { projectIds?: string[]; force?: boolean }) => Promise<import('@gogoagent/shared').RefineJobStatus>
         getLabelStatus: (jobId: string) => Promise<import('@gogoagent/shared').RefineJobStatus>
       }
@@ -206,8 +241,10 @@ declare global {
         }) => Promise<TerminalSessionRecord>
         list: () => Promise<TerminalSessionRecord[]>
         readLog: (id: string, maxBytes?: number) => Promise<TerminalLogReplay>
+        getDecision: (id: string) => Promise<import('@gogoagent/shared').TerminalDecision>
+        respondDecision: (id: string, input: { text: string; choice?: boolean; decisionId?: string; submit?: boolean }) => Promise<{ ok: boolean; submitted: boolean; receipt: import('@gogoagent/shared').TerminalDecisionReceipt | null }>
         write: (id: string, data: string) => Promise<void>
-        resize: (id: string, cols: number, rows: number) => Promise<void>
+        resize: (id: string, cols: number, rows: number, options?: { forceRedraw?: boolean }) => Promise<void>
         kill: (id: string) => Promise<void>
         close: (id: string) => Promise<void>
         onCreated: (callback: (record: TerminalSessionRecord) => void) => () => void

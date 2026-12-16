@@ -161,18 +161,19 @@ async function bootstrapRemoteSidecar({ batchMode = false } = {}) {
     'if [ -z "$REPO_DIR" ]; then echo "Could not find remote gogoagent checkout. Pass --remote-dir PATH." >&2; exit 3; fi',
     'mkdir -p -m 700 "$HOME/.gogoagent"',
     'LOG_FILE="$HOME/.gogoagent/sidecar-${PORT}.log"',
+    'SESSION="gogoagent-sidecar-${PORT}"',
+    'if command -v tmux >/dev/null 2>&1 && tmux has-session -t "=$SESSION" 2>/dev/null; then',
+    '  echo "A sidecar session already exists. Check the desktop before retrying." >&2',
+    '  exit 3',
+    'fi',
     'if [ -f "$REPO_DIR/services/sidecar/dist/services/sidecar/src/index.js" ]; then',
     '  if command -v tmux >/dev/null 2>&1; then',
-    '    SESSION="gogoagent-sidecar-${PORT}"',
-    '    tmux kill-session -t "$SESSION" 2>/dev/null || true',
     '    tmux new-session -d -s "$SESSION" -c "$REPO_DIR" env "GOGOAGENT_PORT=$PORT" node services/sidecar/dist/services/sidecar/src/index.js',
     '  else',
     '    (umask 077; cd "$REPO_DIR" && GOGOAGENT_PORT="$PORT" nohup node services/sidecar/dist/services/sidecar/src/index.js >>"$LOG_FILE" 2>&1 </dev/null &)',
     '  fi',
     'else',
     '  if command -v tmux >/dev/null 2>&1; then',
-    '    SESSION="gogoagent-sidecar-${PORT}"',
-    '    tmux kill-session -t "$SESSION" 2>/dev/null || true',
     '    tmux new-session -d -s "$SESSION" -c "$REPO_DIR" env "GOGOAGENT_PORT=$PORT" corepack pnpm --filter @gogoagent/sidecar dev',
     '  else',
     '    (umask 077; cd "$REPO_DIR" && GOGOAGENT_PORT="$PORT" nohup corepack pnpm --filter @gogoagent/sidecar dev >>"$LOG_FILE" 2>&1 </dev/null &)',
@@ -189,8 +190,9 @@ async function bootstrapRemoteSidecar({ batchMode = false } = {}) {
   const sshArgs = [
     '-o', 'ConnectTimeout=15',
     ...(batchMode ? ['-o', 'BatchMode=yes'] : []),
+    '--',
     target,
-    'sh', '-c', `printf %s ${encodedScript} | base64 -d | bash -l`,
+    `sh -c "printf %s ${encodedScript} | base64 -d | bash -l"`,
   ]
   console.log(`[gogoagent/remote] Ensuring sidecar is running on ${target}:${remotePort}…`)
   const child = spawn('ssh', sshArgs, { stdio: [batchMode ? 'ignore' : 'inherit', 'inherit', 'inherit'] })
@@ -356,6 +358,7 @@ async function superviseTunnelUntilElectronExits() {
     if (duringWait.kind === 'electron' || stopping) return duringWait
 
     try {
+      tokenRefreshInFlight = true
       const idStep = await raceWithElectronExit((async () => {
         try {
           return await readRemoteIdentity({ batchMode: true })
@@ -408,6 +411,8 @@ async function superviseTunnelUntilElectronExits() {
         await finishChild(tunnel, tunnelExited)
       }
       tunnelExited = Promise.resolve({ code: 1 })
+    } finally {
+      tokenRefreshInFlight = false
     }
   }
   return { kind: 'electron', exit: { code: 0 } }

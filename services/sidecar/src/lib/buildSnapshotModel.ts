@@ -136,10 +136,10 @@ export async function buildSnapshotModel(sessionResults: TranscriptParseResult[]
       result.artifacts.find((artifact) => artifact.label === 'Inferred project root')
         ?.path ?? session.cwd
     const current = projectMap.get(session.projectId)
-    const decisions = result.candidates.filter((candidate) => candidate.kind === 'decision').length
-    const rules = result.candidates.filter((candidate) => candidate.kind === 'rule').length
-    const todos = result.candidates.filter((candidate) => candidate.kind === 'todo').length
-    const lessons = result.candidates.filter((candidate) => candidate.kind === 'lesson').length
+    const decisions = result.candidateCounts?.decision ?? result.candidates.filter((candidate) => candidate.kind === 'decision').length
+    const rules = result.candidateCounts?.rule ?? result.candidates.filter((candidate) => candidate.kind === 'rule').length
+    const todos = result.candidateCounts?.todo ?? result.candidates.filter((candidate) => candidate.kind === 'todo').length
+    const lessons = result.candidateCounts?.lesson ?? result.candidates.filter((candidate) => candidate.kind === 'lesson').length
     if (!current) {
       projectMap.set(session.projectId, {
         id: session.projectId,
@@ -202,19 +202,55 @@ export async function buildSnapshotModel(sessionResults: TranscriptParseResult[]
     }
   }
 
+  const clustersByBranch = new Map<string, string[]>()
+  const clustersByPrefix = new Map<string, string[]>()
   for (const cluster of clusters) {
-    const clusterSessionIds = new Set(cluster.sessionIds)
-    const clusterLabelPrefix = cluster.label.split(' ')[0]
-    const related = clusters
-      .filter((candidate) => candidate.id !== cluster.id)
-      .filter((candidate) => {
-        const sharedSessions = candidate.sessionIds.some((id) => clusterSessionIds.has(id))
-        const sharedBranch = cluster.branch && candidate.branch && cluster.branch === candidate.branch
-        const sharedProjectPrefix = clusterLabelPrefix === candidate.label.split(' ')[0]
-        return sharedSessions || Boolean(sharedBranch) || sharedProjectPrefix
-      })
-      .slice(0, 4)
-      .map((candidate) => candidate.id)
+    if (cluster.branch) {
+      const list = clustersByBranch.get(cluster.branch) ?? []
+      list.push(cluster.id)
+      clustersByBranch.set(cluster.branch, list)
+    }
+    const prefix = cluster.label.split(' ')[0]
+    if (prefix) {
+      const list = clustersByPrefix.get(prefix) ?? []
+      list.push(cluster.id)
+      clustersByPrefix.set(prefix, list)
+    }
+  }
+
+  for (const cluster of clusters) {
+    const related: string[] = []
+    const seen = new Set<string>([cluster.id])
+    const addCandidate = (candidateId: string) => {
+      if (seen.has(candidateId) || related.length >= 4) return
+      seen.add(candidateId)
+      related.push(candidateId)
+    }
+
+    for (const sessionId of cluster.sessionIds) {
+      if (related.length >= 4) break
+      const matching = clusterIdsBySession.get(sessionId)
+      if (!matching) continue
+      for (const candidateId of matching) {
+        addCandidate(candidateId)
+        if (related.length >= 4) break
+      }
+    }
+    if (related.length < 4 && cluster.branch) {
+      for (const candidateId of clustersByBranch.get(cluster.branch) ?? []) {
+        addCandidate(candidateId)
+        if (related.length >= 4) break
+      }
+    }
+    if (related.length < 4) {
+      const prefix = cluster.label.split(' ')[0]
+      if (prefix) {
+        for (const candidateId of clustersByPrefix.get(prefix) ?? []) {
+          addCandidate(candidateId)
+          if (related.length >= 4) break
+        }
+      }
+    }
     if (related.length) cluster.relatedClusterIds = related
   }
 
