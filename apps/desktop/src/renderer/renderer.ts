@@ -3935,15 +3935,14 @@ function savedConversations(detail: ProjectDetail) {
   return choices.sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt))
 }
 
-function resumeRow({ kind, session }: ResumeChoice) {
+function resumeRow({ kind, session }: ResumeChoice, compact = false) {
   const title = session.title.trim() || compactPath(session.cwd)
   const hint = [title, compactPath(session.cwd), new Date(session.updatedAt).toLocaleString()].join(' · ')
+  const label = 'Resume ' + terminalLabel(kind)
+  const content = compact ? label : `<span class="resume-description"><span>${label}</span><small>${esc(title)}</small></span>
+    <time datetime="${esc(session.updatedAt)}">${fmtRelative(session.updatedAt)}</time>${iconMarkup('chevron-right')}`
   return `<button type="button" class="secondary-button resume-conversation" data-agent-kind="${kind}" data-session-id="${esc(session.id)}" title="${esc(hint)}">
-    ${iconMarkup(terminalKindIcon(kind))}
-    <span class="resume-description"><span>Resume ${terminalLabel(kind)}</span><small>${esc(title)}</small></span>
-    <time datetime="${esc(session.updatedAt)}">${fmtRelative(session.updatedAt)}</time>
-    ${iconMarkup('chevron-right')}
-  </button>`
+    ${iconMarkup(terminalKindIcon(kind))}${content}</button>`
 }
 
 let resumeListKey = ''
@@ -3983,10 +3982,6 @@ function renderTerminalConversations(detail: ProjectDetail | null, choices: Resu
   const available = runningSessionIds
     ? choices.filter(({ session }) => !runningSessionIds.has(session.id))
     : choices
-  const showMenu = !inline && available.length > 0
-  terminalResume.classList.toggle('hidden', !showMenu)
-  if (!showMenu) terminalResumeMenu.hidePopover()
-
   const emptyMessage = terminalEmpty.querySelector('p')!
   emptyMessage.classList.toggle('hidden', available.length > 0 || (!detail && !!selectedProjectId))
   if (inline && !available.length) {
@@ -3997,26 +3992,21 @@ function renderTerminalConversations(detail: ProjectDetail | null, choices: Resu
     const previous = agent ? `Last used ${terminalLabel(agent)} · ${fmtRelative(lastLog.updatedAt)}. ` : ''
     emptyMessage.textContent = detail ? previous + 'No saved conversation to resume.' : 'No terminal running.'
   }
-  const target = inline ? terminalConversations : terminalResumeMenu
-  const inactive = inline ? terminalResumeMenu : terminalConversations
-  if (inactive.childNodes.length) {
-    inactive.innerHTML = ''
-    delete inactive.dataset.workstreamId
-  }
   // Preserve keyboard focus and the disclosure across background refreshes.
   const key = JSON.stringify([detail?.project.id, inline, available.map(({ kind, session: s }) =>
     [kind, s.id, s.title, s.updatedAt, s.cwd])])
   if (key === resumeListKey) {
-    for (const el of target.querySelectorAll<HTMLTimeElement>('time[datetime]')) {
+    for (const el of terminalResumeMenu.querySelectorAll<HTMLTimeElement>('time[datetime]')) {
       const rel = fmtRelative(el.dateTime)
       if (el.textContent !== rel) el.textContent = rel
     }
     return
   }
   const workstreamId = detail?.project.id ?? ''
-  const preserveOpen = target.dataset.workstreamId === workstreamId && Boolean(target.querySelector('details')?.open)
+  const preserveOpen = terminalResumeMenu.dataset.workstreamId === workstreamId && Boolean(terminalResumeMenu.querySelector('details')?.open)
   resumeListKey = key
-  target.dataset.workstreamId = workstreamId
+  terminalConversations.dataset.workstreamId = workstreamId
+  terminalResumeMenu.dataset.workstreamId = workstreamId
   const seen = new Set<AgentTerminalKind>()
   const recent: ResumeChoice[] = []
   const earlier: ResumeChoice[] = []
@@ -4025,13 +4015,30 @@ function renderTerminalConversations(detail: ProjectDetail | null, choices: Resu
     else recent.push(choice)
     seen.add(choice.kind)
   }
-  target.innerHTML = recent.map(resumeRow).join('') + (earlier.length
-    ? `<details${preserveOpen ? ' open' : ''}><summary>Earlier conversations (${earlier.length})</summary>${preserveOpen ? earlier.map(resumeRow).join('') : ''}</details>`
+  // With no tabs the latest conversation for each agent fits beside + Terminal.
+  // Once tabs need that space, the same choices move into the Resume menu.
+  const showMenu = inline ? earlier.length > 0 : available.length > 0
+  terminalResume.classList.toggle('hidden', !showMenu)
+  setButtonLabel(terminalResume, inline ? 'Earlier' : 'Resume')
+  terminalResume.title = inline ? 'Earlier conversations' : 'Resume a saved conversation in this workstream'
+  if (!showMenu) terminalResumeMenu.hidePopover()
+  terminalConversations.innerHTML = inline ? recent.map(choice => resumeRow(choice, true)).join('') : ''
+  const earlierRows = () => earlier.map(choice => resumeRow(choice)).join('')
+  terminalResumeMenu.onbeforetoggle = null
+  if (inline) {
+    terminalResumeMenu.innerHTML = terminalResumeMenu.matches(':popover-open') ? earlierRows() : ''
+    terminalResumeMenu.onbeforetoggle = event => {
+      if (event.newState === 'open') terminalResumeMenu.innerHTML = earlierRows()
+    }
+    return
+  }
+  terminalResumeMenu.innerHTML = recent.map(choice => resumeRow(choice)).join('') + (earlier.length
+    ? `<details${preserveOpen ? ' open' : ''}><summary>Earlier conversations (${earlier.length})</summary>${preserveOpen ? earlierRows() : ''}</details>`
     : '')
-  const disclosure = target.querySelector('details')
+  const disclosure = terminalResumeMenu.querySelector('details')
   disclosure?.addEventListener('toggle', () => {
     if (disclosure.open && !disclosure.querySelector('button')) {
-      disclosure.insertAdjacentHTML('beforeend', earlier.map(resumeRow).join(''))
+      disclosure.insertAdjacentHTML('beforeend', earlierRows())
     }
   })
 }

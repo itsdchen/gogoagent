@@ -28,11 +28,11 @@ tokens, private transcript contents, personal paths, or customer data.
 - Status / next step: Complete — stop any running sidecar and run `./start.sh` so both the updated sidecar and Electron desktop load cleanly.
 - Last verification: `corepack pnpm@10.6.0 typecheck`, `test:review-2026-12-16` (all 7 items + all 6 retest regression cases), `test:cross-check`, `test:codex-sessions`, `test:project-move`, and `git diff --check` passed.
 
-- Agent: Codex (workstream UX)
-- Task: Make all saved Claude, Codex and Antigravity conversations available from Terminal.
+- Agent: Codex (README and screenshots)
+- Task: Highlight parallel agents and pending approvals in the README and main screenshot.
 - Started: 2026-12-16
-- Status / next step: Complete. Restart Electron with `./start.sh --frontend` to keep the running sidecar and terminals.
-- Last verification: Typecheck, desktop build, three agent session smoke tests, synthetic browser reload, resume, cancellation and layout checks, and `git diff --check` passed.
+- Status / next step: Complete. The demo checks for two running agents and one waiting for approval.
+- Last verification: Full build, typecheck, demo capture, visual privacy review, PNG metadata, local links and `git diff --check` passed.
 
 - Agent: Antigravity CLI (sidecar OOM fix, 2-tier lightweight index, O(N²) & runaway Codex temp-workstream fixes)
 - Task: Eliminated sidecar V8 heap OOM (~4 GB), refactored transcript/terminal caching into a 2-tier model (lightweight global v5 index + 32-session on-demand hydration LRU with in-flight deduplication), removed HUD `referenceCorpus` RAM retention, fixed the permanent `session.id !== sessionKey` cache-miss loop and 3s `checkHealth` `"Scanned ..."` loop, eliminated workstream-switching latency (in-place `/view` update, 30s warm detail cache, file-stamp caching for `history.jsonl` and AGY metadata, fast-skip of Claude `progress`/`file-history-snapshot` lines, parallelized HUD bridge scan, HTTP keep-alive in preload), fixed two O(N²) bottlenecks in `buildSnapshotModel` cluster linking and `workstreamLabels` lookup, added `--ephemeral` to `defaultCodexRunner` (`refineLessons.ts`), and filtered/cached internal `/tmp/gogoagent-*` Codex helper rollouts (`codex-v2` ignored entries) to stop self-multiplying fake workstreams.

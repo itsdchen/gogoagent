@@ -1,19 +1,20 @@
 import { spawn } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { once } from 'node:events'
 import { access, chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import net from 'node:net'
-import os from 'node:os'
 import path from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
 const repoRoot = path.resolve(__dirname, '..')
 const desktopDir = path.join(repoRoot, 'apps', 'desktop')
 const outputDirectory = path.resolve(process.argv[2] ?? path.join(repoRoot, 'docs', 'screenshots'))
-const demoRoot = await mkdtemp(path.join(os.tmpdir(), 'gogoagent-screenshot-demo-'))
-const demoHome = path.join(demoRoot, 'home')
-const authTokenPath = path.join(demoRoot, 'sidecar.token')
+// The launcher displays the absolute path. A custom TMPDIR can include a username.
+const demoHome = await mkdtemp('/tmp/demo-')
+const authTokenPath = path.join(demoHome, 'sidecar.token')
+const testCommand = 'docker compose run --rm api pnpm test:integration auth'
 const sidecarEntry = path.join(repoRoot, 'services', 'sidecar', 'dist', 'services', 'sidecar', 'src', 'index.js')
 const electronCli = path.join(desktopDir, 'node_modules', 'electron', 'cli.js')
 let sidecar
@@ -150,7 +151,12 @@ function transcriptLines(fixture) {
         message: {
           content: [
             { type: 'text', text: fixture.done },
-            {
+            fixture.command ? {
+              type: 'tool_use',
+              name: 'Bash',
+              id: 'demo-test-command',
+              input: { command: fixture.command, description: 'Run the sign-in tests in Docker' },
+            } : {
               type: 'tool_use',
               name: 'Edit',
               input: { file_path: path.join(fixture.repoRoot, fixture.writePath) },
@@ -186,14 +192,15 @@ async function seedDemoHome() {
       prompt: 'Review the refresh-token race fix and run the auth integration suite.',
       response: 'The lock scope and rollback behavior look correct. The remaining coverage uses PostgreSQL and Redis, so it needs the Docker-backed integration environment.',
       followup: 'Run only the auth suite first. If that passes, we can run everything.',
-      done: 'The focused integration command is ready. I am waiting before starting the local containers.',
+      done: 'This checks that both tabs stay signed in with a real database.',
+      command: testCommand,
       readPath: 'docker-compose.yml',
       writePath: 'src/auth/refresh-token.service.ts',
     },
     {
       sessionId: 'demo-csv-import',
       repoName: 'inventory-web',
-      branch: 'feature/csv-import-preview',
+      branch: undefined,
       minutesAgo: 205,
       prompt: 'Add a preview step to product CSV import so users can correct column mappings before anything is uploaded.',
       response: 'The importer currently parses and submits in one action. I split parsing from persistence so the browser can validate mappings and render a preview first.',
@@ -221,7 +228,7 @@ async function seedDemoHome() {
       minutesAgo: 1100,
       prompt: 'The checkout Playwright spec fails intermittently after applying a discount code. Make it reliable without adding arbitrary sleeps.',
       response: 'The assertion races the debounced cart recalculation and sometimes reads the total before the pricing response is applied.',
-      followup: 'Wait on the state transition or network response, not a timeout.',
+      followup: 'Wait for the pricing response before checking the total.',
       done: 'The test now waits for the pricing response and rendered cart version. Fifty headed retries passed.',
       readPath: 'tests/e2e/checkout.spec.ts',
       writePath: 'src/checkout/usePricing.ts',
@@ -249,9 +256,28 @@ async function seedDemoHome() {
   const workstreamIds = new Map()
   for (const { fixture, firstAt } of firstSessionByRepo.values()) {
     const projectId = stableId('project', fixture.repoRoot)
-    const bucketKey = `${projectId}::${fixture.branch}`
+    const bucketKey = `${projectId}::${fixture.branch ?? '__no_branch__'}`
     workstreamIds.set(fixture.repoName, stableId('workstream', `${bucketKey}:${firstAt}`))
   }
+
+  // Two more saved conversations in the same fictional checkout.
+  const inventory = path.join(codeRoot, 'inventory-web')
+  const agyId = '0c19f57d-0b12-41cf-b5ff-78fdccfa49e1'
+  const agyDir = path.join(demoHome, '.gemini', 'antigravity-cli', 'cache')
+  await mkdir(agyDir, { recursive: true })
+  await writeFile(path.join(agyDir, 'conversation_metadata.json'), JSON.stringify({
+    conversations: { [agyId]: { summary: {
+      ID: agyId, Title: 'Check the import preview on small screens', UpdatedAt: isoAt(25),
+      WorkspaceURIs: [pathToFileURL(inventory).href], AppDataDir: path.dirname(agyDir), Cloud: false,
+    } } },
+  }))
+  const codexId = '79319363-bb90-42cb-baac-683fc8b659cb'
+  const codexDir = path.join(demoHome, '.codex', 'sessions')
+  await mkdir(codexDir, { recursive: true })
+  await writeFile(path.join(codexDir, `rollout-demo-${codexId}.jsonl`), [
+    { timestamp: isoAt(65), type: 'session_meta', payload: { id: codexId, cwd: inventory, originator: 'codex_cli_rs' } },
+    { timestamp: isoAt(64), type: 'event_msg', payload: { type: 'user_message', message: 'Profile the preview with 50,000 products' } },
+  ].map(line => JSON.stringify(line)).join('\n') + '\n')
 
   const cacheDir = path.join(demoHome, '.cache', 'gogoagent')
   const stateDir = path.join(demoHome, '.gogoagent', 'state')
@@ -295,13 +321,21 @@ async function seedDemoHome() {
 
   const demoBin = path.join(demoHome, 'bin')
   await mkdir(demoBin, { recursive: true })
+  // Use the fixture as the PTY shell so a login profile cannot replace PATH.
   const fakeClaudePath = path.join(demoBin, 'claude')
-  await writeFile(fakeClaudePath, `#!/usr/bin/env bash
-printf '\\033[1;36mClaude Code\\033[0m\\r\\n\\r\\n'
-printf 'I reviewed the refresh-token locking change and regression coverage.\\r\\n'
-printf 'The remaining auth suite starts PostgreSQL and Redis with Docker Compose.\\r\\n\\r\\n'
+  await writeFile(fakeClaudePath, `#!/bin/bash
+case "$PWD" in
+  */community-api) echo 'Profiling the home feed query...'; exec sleep 90 ;;
+  */storefront) echo 'Running checkout tests...'; exec sleep 90 ;;
+esac
+printf '\\033[2J\\033[H\\033[1;36mClaude Code\\033[0m\\r\\n\\r\\n'
+printf 'Two tabs can refresh the same session at once. The second request\\r\\n'
+printf 'used to sign the user out. Both tabs now stay signed in.\\r\\n\\r\\n'
+printf '\\033[32m✓\\033[0m Concurrent refresh test passed\\r\\n'
+printf '\\033[32m✓\\033[0m Expired sessions still require sign-in\\r\\n\\r\\n'
+printf 'The integration tests need PostgreSQL and Redis.\\r\\n\\r\\n'
 printf 'Run this command?\\r\\n'
-printf '  docker compose run --rm api pnpm test:integration auth\\r\\n\\r\\n'
+printf '  ${testCommand}\\r\\n\\r\\n'
 printf '  1. Yes, run it\\r\\n'
 printf '  2. No, stop here\\r\\n\\r\\n'
 printf '\\033[2mEsc to cancel · Tab to amend\\033[0m\\r\\n'
@@ -309,12 +343,39 @@ IFS= read -r answer
 printf '\\r\\nReceived: %s\\r\\n' "$answer"
 `)
   await chmod(fakeClaudePath, 0o755)
+  // The HUD normally runs Codex in the background. Supply fixed local answers.
+  const fakeCodex = path.join(demoBin, 'codex')
+  await writeFile(fakeCodex, `#!${process.execPath}
+const fs = require('node:fs')
+const arg = name => process.argv[process.argv.indexOf(name) + 1]
+const schema = JSON.parse(fs.readFileSync(arg('--output-schema'), 'utf8'))
+fs.readFileSync(0)
+const result = schema.properties.steps ? {
+  goal: 'Keep users signed in when two tabs refresh at once',
+  goalChanged: false,
+  steps: [
+    { title: 'Reproduced the sign-out in two tabs', status: 'done' },
+    { title: 'Fixed the race and added a regression test', status: 'done' },
+    { title: 'Verify the fix with the database', status: 'in_progress',
+      summary: 'The unit tests pass. The integration suite still needs a local database and cache.' },
+  ],
+} : {
+  headline: 'Run the sign-in tests in Docker?',
+  why: 'Check that both tabs stay signed in with real database connections.',
+  impact: ['Starts local PostgreSQL and Redis containers.'],
+}
+fs.writeFileSync(arg('--output-last-message'), JSON.stringify(result))
+`, { mode: 0o755 })
+  await writeFile(path.join(demoHome, 'host.cjs'), "require('node:os').hostname = () => 'demo'\n")
 
   return {
-    recentDirectories: [...new Set(fixtures.map((fixture) => fixture.repoRoot))],
+    sessionIds: new Set([...fixtures.map(f => f.sessionId), agyId, codexId]),
+    shell: fakeClaudePath,
+    roots: new Set(fixtures.map(fixture => fixture.repoRoot)),
     waitingTerminal: {
       cwd: authFix.repoRoot,
       workstreamId: authFixWorkstreamId,
+      resumeSessionId: 'demo-refresh-token-2',
       gitBranch: authFix.branch,
     },
   }
@@ -336,10 +397,14 @@ async function waitForExit(child, timeoutMs = 45_000) {
 }
 
 async function cleanup() {
-  if (electron && electron.exitCode === null) electron.kill('SIGTERM')
-  if (sidecar && sidecar.exitCode === null) sidecar.kill('SIGTERM')
+  // The sidecar flushes state on SIGTERM. Let it finish before deleting HOME.
+  for (const child of [electron, sidecar]) {
+    if (child?.exitCode === null && child.signalCode === null && child.kill('SIGTERM')) {
+      await once(child, 'exit')
+    }
+  }
   if (process.env.GOGOAGENT_KEEP_DEMO_HOME !== '1') {
-    await rm(demoRoot, { recursive: true, force: true })
+    await rm(demoHome, { recursive: true, force: true })
   }
 }
 
@@ -350,16 +415,21 @@ try {
   const port = await findFreePort()
   const baseUrl = `http://127.0.0.1:${port}`
   const demoEnv = {
-    ...process.env,
     HOME: demoHome,
-    PATH: `${path.join(demoHome, 'bin')}${path.delimiter}${process.env.PATH ?? ''}`,
+    // Do not inherit agent homes, storage overrides, credentials or login shell profiles.
+    USER: 'demo',
+    LANG: 'en_US.UTF-8',
+    XDG_CONFIG_HOME: path.join(demoHome, '.config'),
+    XDG_CACHE_HOME: path.join(demoHome, '.cache'),
+    PATH: [path.join(demoHome, 'bin'), '/usr/bin', '/bin'].join(path.delimiter),
+    SHELL: demo.shell,
     GOGOAGENT_PORT: String(port),
     GOGOAGENT_AUTH_TOKEN_FILE: authTokenPath,
     GOGOAGENT_SNAPSHOT_CACHE_MS: '0',
   }
 
-  sidecar = spawn(process.execPath, [sidecarEntry], {
-    cwd: repoRoot,
+  sidecar = spawn(process.execPath, ['--require', path.join(demoHome, 'host.cjs'), sidecarEntry], {
+    cwd: demoHome,
     env: demoEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -367,6 +437,21 @@ try {
   sidecar.stderr.on('data', (chunk) => { sidecarOutput += chunk })
   await waitForHealth(baseUrl)
   const authToken = (await readFile(authTokenPath, 'utf8')).trim()
+  const { sessions, workstreams } = await requestJson(baseUrl, '/snapshot', authToken)
+  if (sessions.length !== demo.sessionIds.size
+    || sessions.some(s => !demo.sessionIds.has(s.id) || !demo.roots.has(s.cwd))
+    || workstreams.length !== demo.roots.size
+    || workstreams.some(w => !demo.roots.has(w.repoRoot))) {
+    throw new Error('Demo data check failed. Refusing to capture screenshots.')
+  }
+  // Start these first so the waiting Claude workstream is the newest live one.
+  for (const [repo, kind] of [['storefront', 'agy'], ['community-api', 'codex']]) {
+    const workstream = workstreams.find(w => path.basename(w.repoRoot) === repo)
+    await requestJson(baseUrl, '/terminals', authToken, {
+      method: 'POST',
+      body: { kind, cwd: workstream.repoRoot, workstreamId: workstream.id, gitBranch: workstream.branch },
+    })
+  }
   const waitingTerminal = await requestJson(baseUrl, '/terminals', authToken, {
     method: 'POST',
     body: {
@@ -374,6 +459,7 @@ try {
       title: 'Claude · Fix Token Refresh Race',
       cwd: demo.waitingTerminal.cwd,
       workstreamId: demo.waitingTerminal.workstreamId,
+      resumeSessionId: demo.waitingTerminal.resumeSessionId,
       gitBranch: demo.waitingTerminal.gitBranch,
       cols: 106,
       rows: 18,
@@ -382,15 +468,16 @@ try {
   await waitForTerminalInput(baseUrl, authToken, waitingTerminal.id)
 
   await mkdir(outputDirectory, { recursive: true })
-  electron = spawn(process.execPath, [electronCli, '.'], {
+  electron = spawn(process.execPath, [electronCli, '.', `--user-data-dir=${path.join(demoHome, 'profile')}`,
+    ...(process.platform === 'linux' ? ['--ozone-platform=headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'] : [])], {
     cwd: desktopDir,
     env: {
       ...demoEnv,
       ELECTRON_DISABLE_SECURITY_WARNINGS: 'true',
-      GOGOAGENT_CAPTURE_NO_SANDBOX: '1',
-      GOGOAGENT_CAPTURE_EXPECT_INPUT: '1',
+      GOGOAGENT_CAPTURE_PROJECT_IDS: JSON.stringify(workstreams.map(w => w.id)),
       GOGOAGENT_CAPTURE_SCREENSHOTS_DIR: outputDirectory,
-      GOGOAGENT_CAPTURE_RECENT_DIRECTORIES: JSON.stringify(demo.recentDirectories.slice(0, 4)),
+      GOGOAGENT_CAPTURE_LAUNCH_DIR: '~/Code/inventory-web',
+      ...(process.env.GOGOAGENT_CAPTURE_PHONE === '1' ? { GOGOAGENT_CAPTURE_PHONE: '1' } : {}),
     },
     stdio: 'inherit',
   })
@@ -398,6 +485,7 @@ try {
 
   await access(path.join(outputDirectory, 'overview.png'))
   await access(path.join(outputDirectory, 'launcher.png'))
+  await access(path.join(outputDirectory, 'resume.png'))
   if (process.env.GOGOAGENT_CAPTURE_PHONE === '1') {
     await access(path.join(outputDirectory, 'phone.png'))
   }

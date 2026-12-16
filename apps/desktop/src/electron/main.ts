@@ -102,9 +102,6 @@ const screenshotDirectory = process.env.GOGOAGENT_CAPTURE_SCREENSHOTS_DIR?.trim(
 
 if (screenshotDirectory) {
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
-  if (process.platform === 'linux' && process.env.GOGOAGENT_CAPTURE_NO_SANDBOX === '1') {
-    app.commandLine.appendSwitch('no-sandbox')
-  }
 } else if (
   process.platform === 'linux'
   && process.env.WAYLAND_DISPLAY
@@ -479,49 +476,58 @@ async function captureDemoScreenshots(window: BrowserWindow) {
   if (!screenshotDirectory) return
   await mkdir(screenshotDirectory, { recursive: true })
   await waitForRenderer(window, `document.querySelectorAll('.project-card').length >= 3`)
-  if (process.env.GOGOAGENT_CAPTURE_EXPECT_INPUT === '1') {
-    await waitForRenderer(window, `Boolean(document.querySelector('.project-input-indicator'))`)
+  const expected: string[] = JSON.parse(process.env.GOGOAGENT_CAPTURE_PROJECT_IDS ?? '[]')
+  const capture = async (name: string, rect?: Electron.Rectangle) => {
+    const ids: string[] = await window.webContents.executeJavaScript(
+      `Array.from(document.querySelectorAll('.project-card'), el => el.dataset.projectId)`,
+    )
+    if (!expected.length || ids.length !== expected.length || ids.some(id => !expected.includes(id))) {
+      throw new Error('Refusing capture outside the demo workstreams.')
+    }
+    const image = await window.webContents.capturePage(rect)
+    await writeFile(path.join(screenshotDirectory, name), image.toPNG())
   }
-  await window.webContents.executeJavaScript(`document.querySelector('.project-card')?.click()`)
+
   await waitForRenderer(window, `
-    !document.querySelector('#project-detail')?.classList.contains('hidden') &&
-    Boolean(document.querySelector('#document-article h2'))
+    document.querySelectorAll('.project-live-indicator.live').length === 2 &&
+    document.querySelectorAll('.project-input-indicator').length === 1
   `)
-  if (process.env.GOGOAGENT_CAPTURE_EXPECT_INPUT === '1') {
-    await waitForRenderer(window, `
-      Array.from(document.querySelectorAll('.terminal-tab small'))
-        .some((element) => element.textContent?.includes('needs input')) &&
-      Boolean(document.querySelector('#terminal-host:not(.hidden) .xterm-rows'))
-    `)
-  }
-  await delay(450)
+  await window.webContents.executeJavaScript(`document.querySelector('.project-input-indicator').click()`)
+  await waitForRenderer(window, `document.querySelector('#project-detail[data-view="terminal"] #terminal-host:not(.hidden) .xterm')`)
+  await waitForRenderer(window, `document.querySelector('#terminal-hud-toggle-label')?.textContent.includes('Approval')`)
+  await delay(2000)
+  await capture('overview.png')
 
-  const overview = await window.webContents.capturePage()
-  await writeFile(path.join(screenshotDirectory, 'overview.png'), overview.toPNG())
-
-  const recentDirectories = (() => {
-    try {
-      const parsed = JSON.parse(process.env.GOGOAGENT_CAPTURE_RECENT_DIRECTORIES ?? '[]') as unknown
-      return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === 'string') : []
-    } catch {
-      return []
-    }
-  })()
   await window.webContents.executeJavaScript(`
-    localStorage.setItem('gogoagent.recentCwds.v1', ${JSON.stringify(JSON.stringify(recentDirectories))});
-    document.querySelector('#global-launch-toggle[aria-expanded="false"]')?.click();
-    const input = document.querySelector('#global-cwd-input');
-    if (input instanceof HTMLInputElement) {
-      input.value = '';
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      input.focus();
-    }
+    Array.from(document.querySelectorAll('.project-card')).find(card => card.textContent.includes('inventory-web')).click()
   `)
-  await waitForRenderer(window, `!document.querySelector('#global-cwd-suggestions')?.classList.contains('hidden')`)
-  await delay(250)
+  await waitForRenderer(window, `document.querySelector('#terminal-conversations [data-agent-kind="agy"]')`)
+  await window.webContents.executeJavaScript(`document.querySelector('.workstream-view-tab[data-view="terminal"]').click()`)
+  await delay(200)
+  const toolbar = await window.webContents.executeJavaScript(`(() => {
+    const { x, y, width, height } = document.querySelector('.terminal-toolbar').getBoundingClientRect()
+    return { x: Math.floor(x - 12), y: Math.floor(y - 12), width: Math.ceil(width + 24), height: Math.ceil(height + 24) }
+  })()`)
+  await capture('resume.png', toolbar)
 
-  const launcher = await window.webContents.capturePage()
-  await writeFile(path.join(screenshotDirectory, 'launcher.png'), launcher.toPNG())
+  await window.webContents.executeJavaScript(`
+    document.querySelector('#global-launch-toggle[aria-expanded="false"]')?.click();
+    document.querySelector('#global-launch-codex').click();
+    const directory = document.querySelector('#global-cwd-input');
+    directory.value = ${JSON.stringify(process.env.GOGOAGENT_CAPTURE_LAUNCH_DIR)};
+    directory.dispatchEvent(new Event('input', { bubbles: true }));
+    const task = document.querySelector('#global-task');
+    task.value = 'Flag missing columns before import.';
+    task.dispatchEvent(new Event('input', { bubbles: true }));
+    task.focus();
+  `)
+  await waitForRenderer(window, `document.querySelector('#launch-location').textContent.startsWith('Local · demo · ')`)
+  await delay(300)
+  const launcher = await window.webContents.executeJavaScript(`({
+    x: 0, y: 0, width: Math.round(document.querySelector('#sidebar').getBoundingClientRect().width),
+    height: Math.ceil(document.querySelector('#global-launch-panel').getBoundingClientRect().bottom + 14)
+  })`)
+  await capture('launcher.png', launcher)
 
   if (process.env.GOGOAGENT_CAPTURE_PHONE === '1') {
     await window.webContents.executeJavaScript(`document.querySelector('#phone-toggle')?.click()`)
@@ -533,8 +539,7 @@ async function captureDemoScreenshots(window: BrowserWindow) {
       document.querySelector('#phone-pairing-code')?.textContent?.trim() !== '—'
     `)
     await delay(250)
-    const phone = await window.webContents.capturePage()
-    await writeFile(path.join(screenshotDirectory, 'phone.png'), phone.toPNG())
+    await capture('phone.png')
     await window.webContents.executeJavaScript(`document.querySelector('#phone-stop-button')?.click()`)
     await waitForRenderer(window, `!document.querySelector('#phone-offline')?.classList.contains('hidden')`)
   }

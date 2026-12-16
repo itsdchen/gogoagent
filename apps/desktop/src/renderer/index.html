@@ -362,8 +362,9 @@
           <section id="terminal-card" class="detail-card terminal-card terminal-view">
             <div class="terminal-toolbar">
               <div id="terminal-tabs" class="terminal-tabs" role="tablist" aria-label="Open terminals"></div>
+              <div id="terminal-conversations" role="group" aria-label="Recent conversations"></div>
               <button id="terminal-resume" class="secondary-button hidden" type="button" popovertarget="terminal-resume-menu" title="Resume a saved conversation in this workstream">
-                Resume<span class="button-icon" data-icon="chevron-down" aria-hidden="true"></span>
+                <span class="button-label">Resume</span><span class="button-icon" data-icon="chevron-down" aria-hidden="true"></span>
               </button>
               <div id="terminal-resume-menu" class="action-menu" popover="auto" role="group" aria-label="Resume a conversation"></div>
               <button id="terminal-add" class="secondary-button" type="button" popovertarget="terminal-launch-controls" aria-label="Add terminal" title="Start or resume a terminal in this workstream">
@@ -396,7 +397,6 @@
               <div class="terminal-main-column">
                 <div id="terminal-empty" class="terminal-empty">
                   <p>No terminal running.</p>
-                  <div id="terminal-conversations" role="group" aria-label="Recent conversations"></div>
                 </div>
                 <div id="terminal-host" class="terminal-host"></div>
               </div>

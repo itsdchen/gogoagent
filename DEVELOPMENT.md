@@ -121,17 +121,8 @@ terminal create, kill, close, or resize operations.
 
 ## Privacy-safe README screenshots
 
-```bash
-corepack pnpm screenshots:demo
-```
-
-This builds the app and captures `docs/screenshots/overview.png` and
-`docs/screenshots/launcher.png` from an isolated temporary home containing
-only synthetic repositories and transcripts. A fake local `claude` executable
-waits at a fictional choice prompt so the capture includes the real terminal
-attention state without invoking Claude or using an account. The script does
-not read the current user's Claude history or gogoagent state. Inspect both
-images before committing them after any UI change.
+Follow the [screenshot guide](./docs/screenshots/README.md) to capture and
+review the terminal, launcher and resume toolbar using fictional workstreams.
 
 ## Sidecar endpoints
 
@@ -251,6 +242,21 @@ Read-only; never modified:
 - `~/.gemini/antigravity-cli/cache/conversation_metadata.json` and
   `last_conversations.json` (or `$GOGOAGENT_AGY_CACHE_DIR`) — Antigravity CLI
   conversation metadata and resume map; message transcripts are not indexed
+
+## Local storage and model calls
+
+Treat `~/.gogoagent/` on the host as private.
+
+- `state/` holds workstream documents, notes, pins, names and links.
+- `terminal-logs/` contains terminal metadata, commands and output.
+- `hosts.json` stores SSH profiles. `handoffs/` holds imported context,
+  including transcripts and optional patches.
+- `cache/` holds rebuildable indexes. Migration copies older state from
+  `~/.cache/gogoagent/` and leaves the originals in place.
+
+Browsing saved sessions works locally. Features that use Codex, including
+HUD summaries, naming, lesson extraction, document updates and questions,
+can send relevant messages, paths and code to the configured model provider.
 
 ## Debug tips
 
