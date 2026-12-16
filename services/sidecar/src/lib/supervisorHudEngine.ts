@@ -142,6 +142,7 @@ export interface HudTerminalRecord {
   title: string
   cwd: string
   workstreamId?: string
+  resumeSessionId?: string
   needsInput?: boolean
   userInteracted?: boolean
   startedAt: string
@@ -1164,15 +1165,58 @@ export async function inspectLiveSessionJsonl(
   return parseAgyTail(lines, targetPath, repoRoot)
 }
 
+async function readFirstJsonLine(filePath: string): Promise<Record<string, unknown> | null> {
+  let handle
+  try {
+    handle = await open(filePath, 'r')
+    const buf = Buffer.allocUnsafe(4096)
+    const { bytesRead } = await handle.read(buf, 0, 4096, 0)
+    const firstLine = buf.subarray(0, bytesRead).toString('utf8').split(/\r?\n/)[0]?.trim() ?? ''
+    if (!firstLine) return null
+    const parsed = JSON.parse(firstLine) as unknown
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null
+  } catch {
+    return null
+  } finally {
+    await handle?.close().catch(() => undefined)
+  }
+}
+
 async function resolveLatestBuilderJsonl(params: {
   project: Project
   sessionResults: TranscriptParseResult[]
   agyBrainRoots: string[]
   activeBuilder?: AgentHarnessKind
-  minLiveStartMs?: number
+  runningBuilderTerm?: HudTerminalRecord
+  allRunningTerminals?: HudTerminalRecord[]
+  readTerminalLogData?: (terminalId: string, maxBytes?: number) => string
 }): Promise<{ path: string; kind: AgentHarnessKind } | null> {
   const candidates = new Map<string, { path: string; kind: AgentHarnessKind; mtimeMs: number; preferred: number }>()
   const sessionIdSet = new Set(params.project.sessionIds)
+  const otherWorkstreamSessionIds = new Set<string>()
+  const otherWorkstreamPaths = new Set<string>()
+
+  for (const entry of params.sessionResults) {
+    if (sessionIdSet.has(entry.session.id)) continue
+    if (entry.session.id.startsWith('terminal-')) continue
+    otherWorkstreamSessionIds.add(entry.session.id)
+    if (entry.session.transcriptPath) {
+      otherWorkstreamPaths.add(path.resolve(entry.session.transcriptPath))
+    }
+    if (entry.session.agentKind === 'agy') {
+      const brainDir = path.join(os.homedir(), '.gemini', 'antigravity-cli', 'brain', entry.session.id)
+      otherWorkstreamPaths.add(path.resolve(brainDir, '.system_generated', 'logs', 'transcript_full.jsonl'))
+      otherWorkstreamPaths.add(path.resolve(brainDir, '.system_generated', 'logs', 'transcript.jsonl'))
+    }
+  }
+
+  for (const other of params.allRunningTerminals ?? []) {
+    if (other.workstreamId && other.workstreamId !== params.project.id && other.resumeSessionId?.trim()) {
+      otherWorkstreamSessionIds.add(other.resumeSessionId.trim())
+    }
+  }
 
   const addCandidate = (filePath: string, kind: AgentHarnessKind, mtimeMs: number) => {
     const resolved = path.resolve(filePath)
@@ -1210,76 +1254,151 @@ async function resolveLatestBuilderJsonl(params: {
     const compact = path.join(brainDir, '.system_generated', 'logs', 'transcript.jsonl')
     const candidatePath = existsSync(full) ? full : existsSync(compact) ? compact : ''
     if (!candidatePath) continue
+    const resolved = path.resolve(candidatePath)
+    if (otherWorkstreamPaths.has(resolved)) continue
     try {
-      const info = await stat(candidatePath)
-      addCandidate(candidatePath, 'agy', info.mtimeMs)
+      const info = await stat(resolved)
+      addCandidate(resolved, 'agy', info.mtimeMs)
     } catch {
       // Ignore unreadable brain transcript.
     }
   }
 
-  // Discover brand-new live Claude or Codex transcripts before the background snapshot cache rescans.
-  const repoRootResolved = path.resolve(params.project.repoRoot)
-  const freshThresholdMs = params.minLiveStartMs
-    ? params.minLiveStartMs - 60_000
-    : Date.now() - 2 * 60 * 60 * 1000
+  // Only discover unindexed live Claude or Codex transcripts when a matching
+  // builder terminal is actively running for THIS workstream, and never adopt
+  // a transcript already owned by another workstream or guess across concurrent
+  // unindexed builders in the same repository.
+  const runningTerm = params.runningBuilderTerm
+  const liveStartMs = runningTerm ? Date.parse(runningTerm.startedAt) : Number.NaN
+  if (runningTerm && Number.isFinite(liveStartMs) && (runningTerm.kind === 'claude' || runningTerm.kind === 'codex')) {
+    const repoRootResolved = path.resolve(params.project.repoRoot)
+    const builderCwdResolved = path.resolve(runningTerm.cwd || params.project.repoRoot)
+    const resumeId = runningTerm.resumeSessionId?.trim() || undefined
+    const minMtimeMs = liveStartMs - 5_000
+    const minCreatedMs = liveStartMs - 5_000
+    const unindexedMatches: Array<{ path: string; kind: AgentHarnessKind; mtimeMs: number; sessionId?: string }> = []
 
-  const claudeSlugDir = path.join(os.homedir(), '.claude', 'projects', repoRootResolved.replace(/[^A-Za-z0-9]/g, '-'))
-  if (existsSync(claudeSlugDir)) {
-    try {
-      const entries = await readdir(claudeSlugDir, { withFileTypes: true })
-      for (const ent of entries) {
-        if (!ent.isFile() || !ent.name.endsWith('.jsonl')) continue
-        const full = path.join(claudeSlugDir, ent.name)
-        const info = await stat(full).catch(() => null)
-        if (info && info.mtimeMs >= freshThresholdMs) {
-          addCandidate(full, 'claude', info.mtimeMs)
+    const hasIndexedLiveMatch = params.sessionResults.some((entry) => {
+      if (!sessionIdSet.has(entry.session.id) || entry.session.id.startsWith('terminal-')) return false
+      if (isCrossCheckSessionTitle(entry.session.title)) return false
+      if (inferSessionHarnessKind(entry.session) !== runningTerm.kind) return false
+      if (resumeId && entry.session.id === resumeId) return true
+      const startedMs = Date.parse(entry.session.startedAt)
+      return Number.isFinite(startedMs) && startedMs >= minCreatedMs
+    })
+
+    const hasConcurrentOtherBuilder = Boolean(
+      params.allRunningTerminals?.some((t) => {
+        if (t.id === runningTerm.id || t.status !== 'running' || t.kind !== runningTerm.kind) return false
+        if (t.workstreamId === params.project.id || isCrossCheckSessionTitle(t.title)) return false
+        const otherCwd = t.cwd ? path.resolve(t.cwd) : ''
+        return (
+          otherCwd === builderCwdResolved
+          || otherCwd === repoRootResolved
+          || (otherCwd !== '' && otherCwd.startsWith(repoRootResolved + path.sep))
+        )
+      }),
+    )
+
+    if (runningTerm.kind === 'claude') {
+      const slugDirs = new Set([
+        path.join(os.homedir(), '.claude', 'projects', builderCwdResolved.replace(/[^A-Za-z0-9]/g, '-')),
+        path.join(os.homedir(), '.claude', 'projects', repoRootResolved.replace(/[^A-Za-z0-9]/g, '-')),
+      ])
+      for (const claudeSlugDir of slugDirs) {
+        if (!existsSync(claudeSlugDir)) continue
+        try {
+          const entries = await readdir(claudeSlugDir, { withFileTypes: true })
+          for (const ent of entries) {
+            if (!ent.isFile() || !ent.name.endsWith('.jsonl')) continue
+            const full = path.resolve(claudeSlugDir, ent.name)
+            if (candidates.has(full) || otherWorkstreamPaths.has(full)) continue
+            const fileSessionId = path.basename(ent.name, '.jsonl')
+            if (otherWorkstreamSessionIds.has(fileSessionId)) continue
+            if (resumeId && fileSessionId !== resumeId) continue
+            const info = await stat(full).catch(() => null)
+            if (!info) continue
+            if (!resumeId) {
+              if (info.mtimeMs < minMtimeMs) continue
+              const firstRow = await readFirstJsonLine(full)
+              const firstTs = typeof firstRow?.timestamp === 'string' ? Date.parse(firstRow.timestamp) : Number.NaN
+              const createdMs = Number.isFinite(firstTs)
+                ? firstTs
+                : (info.birthtimeMs > 0 ? info.birthtimeMs : info.mtimeMs)
+              if (createdMs < minCreatedMs) continue
+            }
+            unindexedMatches.push({ path: full, kind: 'claude', mtimeMs: info.mtimeMs, sessionId: fileSessionId })
+          }
+        } catch {
+          // Ignore unreadable Claude project dir.
         }
       }
-    } catch {
-      // Ignore unreadable Claude project dir.
-    }
-  }
-
-  const codexHome = process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex')
-  const nowDate = new Date()
-  const yesterdayDate = new Date(Date.now() - 86_400_000)
-  const dateDirs = new Set([
-    path.join(codexHome, 'sessions', String(nowDate.getFullYear()), String(nowDate.getMonth() + 1).padStart(2, '0'), String(nowDate.getDate()).padStart(2, '0')),
-    path.join(codexHome, 'sessions', String(nowDate.getUTCFullYear()), String(nowDate.getUTCMonth() + 1).padStart(2, '0'), String(nowDate.getUTCDate()).padStart(2, '0')),
-    path.join(codexHome, 'sessions', String(yesterdayDate.getFullYear()), String(yesterdayDate.getMonth() + 1).padStart(2, '0'), String(yesterdayDate.getDate()).padStart(2, '0')),
-  ])
-  for (const dayDir of dateDirs) {
-    if (!existsSync(dayDir)) continue
-    try {
-      const entries = await readdir(dayDir, { withFileTypes: true })
-      for (const ent of entries) {
-        if (!ent.isFile() || !ent.name.endsWith('.jsonl')) continue
-        const full = path.join(dayDir, ent.name)
-        if (candidates.has(path.resolve(full))) continue
-        const info = await stat(full).catch(() => null)
-        if (!info || info.mtimeMs < freshThresholdMs) continue
-        let handle
+    } else if (runningTerm.kind === 'codex') {
+      const codexHome = process.env.CODEX_HOME ?? path.join(os.homedir(), '.codex')
+      const nowDate = new Date()
+      const yesterdayDate = new Date(Date.now() - 86_400_000)
+      const dateDirs = new Set([
+        path.join(codexHome, 'sessions', String(nowDate.getFullYear()), String(nowDate.getMonth() + 1).padStart(2, '0'), String(nowDate.getDate()).padStart(2, '0')),
+        path.join(codexHome, 'sessions', String(nowDate.getUTCFullYear()), String(nowDate.getUTCMonth() + 1).padStart(2, '0'), String(nowDate.getUTCDate()).padStart(2, '0')),
+        path.join(codexHome, 'sessions', String(yesterdayDate.getFullYear()), String(yesterdayDate.getMonth() + 1).padStart(2, '0'), String(yesterdayDate.getDate()).padStart(2, '0')),
+      ])
+      for (const dayDir of dateDirs) {
+        if (!existsSync(dayDir)) continue
         try {
-          handle = await open(full, 'r')
-          const buf = Buffer.allocUnsafe(2048)
-          const { bytesRead } = await handle.read(buf, 0, 2048, 0)
-          const firstLine = buf.subarray(0, bytesRead).toString('utf8').split(/\r?\n/)[0] ?? ''
-          if (firstLine.includes('"session_meta"')) {
-            const metaRow = JSON.parse(firstLine) as { payload?: { cwd?: string } }
-            const cwd = typeof metaRow.payload?.cwd === 'string' ? path.resolve(metaRow.payload.cwd) : ''
-            if (cwd === repoRootResolved || cwd.startsWith(repoRootResolved + path.sep)) {
-              addCandidate(full, 'codex', info.mtimeMs)
+          const entries = await readdir(dayDir, { withFileTypes: true })
+          for (const ent of entries) {
+            if (!ent.isFile() || !ent.name.endsWith('.jsonl')) continue
+            const full = path.resolve(dayDir, ent.name)
+            if (candidates.has(full) || otherWorkstreamPaths.has(full)) continue
+            const info = await stat(full).catch(() => null)
+            if (!info) continue
+            if (!resumeId && info.mtimeMs < minMtimeMs) continue
+            const firstRow = await readFirstJsonLine(full)
+            if (!firstRow || firstRow.type !== 'session_meta') continue
+            const payload = firstRow.payload && typeof firstRow.payload === 'object'
+              ? firstRow.payload as Record<string, unknown>
+              : null
+            if (!payload) continue
+            const metaId = typeof payload.id === 'string' ? payload.id : ''
+            if (metaId && otherWorkstreamSessionIds.has(metaId)) continue
+            if (resumeId) {
+              if (metaId !== resumeId && !ent.name.includes(resumeId)) continue
+            } else {
+              const metaTs = typeof payload.timestamp === 'string'
+                ? Date.parse(payload.timestamp)
+                : (typeof firstRow.timestamp === 'string' ? Date.parse(firstRow.timestamp) : Number.NaN)
+              const createdMs = Number.isFinite(metaTs)
+                ? metaTs
+                : (info.birthtimeMs > 0 ? info.birthtimeMs : info.mtimeMs)
+              if (createdMs < minCreatedMs) continue
+            }
+            const cwd = typeof payload.cwd === 'string' && path.isAbsolute(payload.cwd)
+              ? path.resolve(payload.cwd)
+              : ''
+            const cwdMatches =
+              cwd === builderCwdResolved
+              || cwd === repoRootResolved
+              || cwd.startsWith(repoRootResolved + path.sep)
+            if (cwdMatches) {
+              unindexedMatches.push({ path: full, kind: 'codex', mtimeMs: info.mtimeMs, sessionId: metaId || undefined })
             }
           }
         } catch {
-          // Ignore malformed rollout header.
-        } finally {
-          await handle?.close().catch(() => undefined)
+          // Ignore unreadable Codex day dir.
         }
       }
-    } catch {
-      // Ignore unreadable Codex day dir.
+    }
+
+    if (unindexedMatches.length > 0) {
+      if (resumeId) {
+        for (const match of unindexedMatches) addCandidate(match.path, match.kind, match.mtimeMs)
+      } else if (!hasIndexedLiveMatch && !hasConcurrentOtherBuilder && unindexedMatches.length === 1) {
+        addCandidate(unindexedMatches[0].path, unindexedMatches[0].kind, unindexedMatches[0].mtimeMs)
+      }
+      // Never match session IDs from free-form PTY terminal text: quoting or mentioning
+      // another session's ID must not bind or switch HUD ownership. When ownership is
+      // ambiguous (multiple candidates or concurrent builders in the same repo without
+      // an explicit resumeSessionId), wait cleanly for reliable indexing.
     }
   }
 
@@ -2232,6 +2351,7 @@ export async function buildWorkstreamSupervisorHudState(params: {
   project: Project
   sessionResults: TranscriptParseResult[]
   terminals: HudTerminalRecord[]
+  allRunningTerminals?: HudTerminalRecord[]
   readTerminalLogData?: (terminalId: string, maxBytes?: number) => string
   agyBrainRoots?: string[]
   baseAuditDir?: string
@@ -2261,8 +2381,6 @@ export async function buildWorkstreamSupervisorHudState(params: {
   const recommendedVerifier: AgentHarnessKind =
     recommendedAgents.find((k) => k !== activeBuilder) ?? recommendedAgents[0] ?? 'codex'
 
-  const minLiveStartMs = runningBuilderTerm ? Date.parse(runningBuilderTerm.startedAt) : undefined
-
   const [gitSnap, anatomy, deepCheckRecord, latestJsonl] = await Promise.all([
     getGitSnapshot(project.repoRoot),
     getRepoAnatomyCached(project.repoRoot),
@@ -2272,7 +2390,9 @@ export async function buildWorkstreamSupervisorHudState(params: {
       sessionResults,
       agyBrainRoots: params.agyBrainRoots ?? [],
       activeBuilder,
-      minLiveStartMs: Number.isFinite(minLiveStartMs) ? minLiveStartMs : undefined,
+      runningBuilderTerm,
+      allRunningTerminals: params.allRunningTerminals,
+      readTerminalLogData: params.readTerminalLogData,
     }),
   ])
 

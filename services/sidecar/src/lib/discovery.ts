@@ -4,7 +4,7 @@ import type { HistoryEntry, ParseTranscriptDeps, SessionMeta, TranscriptParseRes
 import { parseTranscript } from './parseTranscript.js'
 import { safeJsonParse, stableId } from './utils.js'
 
-const MAX_JSONL_BYTES = 32 * 1024 * 1024
+export const MAX_JSONL_BYTES = 32 * 1024 * 1024
 
 export function projectIdForRoot(rootPath: string) {
   return stableId('project', rootPath)

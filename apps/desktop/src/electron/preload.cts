@@ -193,12 +193,26 @@ async function getProjectDetail(projectId: string): Promise<import('@gogoagent/s
   return requestJson<import('@gogoagent/shared').ProjectDetail>(`/projects/${encodeURIComponent(projectId)}`)
 }
 
-async function getSessionDetail(sessionId: string): Promise<SessionDetail> {
-  return requestJson<SessionDetail>(`/sessions/${encodeURIComponent(sessionId)}`)
+async function getSessionDetail(
+  sessionId: string,
+  options?: { full?: boolean; aroundMessageId?: string; aroundTimestamp?: string },
+): Promise<SessionDetail> {
+  const params = new URLSearchParams()
+  if (options?.full) params.set('full', '1')
+  if (options?.aroundMessageId) params.set('aroundMessageId', options.aroundMessageId)
+  if (options?.aroundTimestamp) params.set('aroundTimestamp', options.aroundTimestamp)
+  const suffix = params.size > 0 ? `?${params.toString()}` : ''
+  return requestJson<SessionDetail>(`/sessions/${encodeURIComponent(sessionId)}${suffix}`)
 }
 
-async function searchMessages(query: string): Promise<MessageSearchResponse> {
-  return requestJson<MessageSearchResponse>(`/search/messages?q=${encodeURIComponent(query)}`)
+async function searchMessages(
+  query: string,
+  options?: { workstreamId?: string; sessionId?: string },
+): Promise<MessageSearchResponse> {
+  const params = new URLSearchParams({ q: query })
+  if (options?.workstreamId) params.set('workstreamId', options.workstreamId)
+  if (options?.sessionId) params.set('sessionId', options.sessionId)
+  return requestJson<MessageSearchResponse>(`/search/messages?${params.toString()}`)
 }
 
 async function getAttention(): Promise<AttentionItem[]> {

@@ -1,10 +1,15 @@
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import path from 'node:path'
 import os from 'node:os'
+import { createInterface } from 'node:readline'
 import type {
   ArtifactEvidence,
   ArtifactKind,
   ArtifactRecord,
   ExtractionCandidate,
+  MessageSearchResult,
+  SessionHistoryGap,
   SessionMessageRecord,
   SessionRecord,
   SessionStatus,
@@ -41,6 +46,7 @@ export interface TranscriptParseResult {
   candidates: ExtractionCandidate[]
   candidateCounts?: TranscriptCandidateCounts
   contentMode?: 'full' | 'index'
+  historyGap?: SessionHistoryGap
   mentionedUuids?: string[]
   terminalMetadataPath?: string
   terminalResumeSessionId?: string
@@ -153,6 +159,7 @@ const MAX_MESSAGE_TEXT_CHARS = 32_000
 const MAX_SESSION_MESSAGES = 1_500
 const HEAD_MESSAGES_KEEP = 20
 const MAX_MENTIONED_ARTIFACTS = 400
+const MAX_CLAUDE_TAIL_READ_BYTES = 32 * 1024 * 1024
 const MAX_TOTAL_ARTIFACTS = 2_000
 
 function clampMessageText(text: string): string {
@@ -331,15 +338,24 @@ export interface ParseTranscriptDeps {
   projectIdForRoot: (rootPath: string) => string
 }
 
+export interface ParseTranscriptOptions {
+  includeAllMessages?: boolean
+  aroundMessageId?: string
+  aroundTimestamp?: string
+}
+
 export async function parseTranscript(
   transcriptPath: string,
   historyIndex: Map<string, HistoryEntry[]>,
   sessionMeta: Map<string, SessionMeta>,
   todoCounts: Map<string, number>,
   deps: ParseTranscriptDeps,
+  options: ParseTranscriptOptions = {},
 ): Promise<TranscriptParseResult | null> {
+  const fileStat = await stat(transcriptPath).catch(() => null)
+  const truncatedByByteLimit = Boolean(fileStat && fileStat.isFile() && fileStat.size > MAX_CLAUDE_TAIL_READ_BYTES)
   const lines = await deps.readJsonlLines<Record<string, unknown>>(transcriptPath)
-  if (!lines.length) return null
+  if (!lines.length && !truncatedByByteLimit) return null
 
   let sessionId = ''
   let cwd = ''
@@ -486,9 +502,75 @@ export async function parseTranscript(
   }
 
   const status: SessionStatus = sawActiveSessionMeta ? 'active' : 'archived'
-  const normalizedMessages = capSessionMessages(messages).map((message) => (
+  const allNormalizedMessages = messages.map((message) => (
     message.sessionId === 'pending' ? { ...message, sessionId } : message
   ))
+  const returnAll = !truncatedByByteLimit && (
+    Boolean(options.includeAllMessages)
+    || (Boolean(options.aroundMessageId || options.aroundTimestamp) && allNormalizedMessages.length <= 5_000)
+  )
+  let normalizedMessages: SessionMessageRecord[]
+  if (returnAll) {
+    normalizedMessages = allNormalizedMessages
+  } else if (options.aroundMessageId || options.aroundTimestamp) {
+    const baseWindow = capSessionMessages(allNormalizedMessages)
+    if (truncatedByByteLimit) {
+      const aroundMessages = await extractClaudeMessagesAroundTarget(transcriptPath, sessionId, {
+        aroundMessageId: options.aroundMessageId,
+        aroundTimestamp: options.aroundTimestamp,
+      })
+      if (aroundMessages.length > 0) {
+        const seenKeys = new Set<string>()
+        const merged: SessionMessageRecord[] = []
+        // Put streamed aroundMessages first so deterministic search IDs win over tail-relative IDs.
+        for (const m of [...aroundMessages, ...baseWindow]) {
+          const key = `${m.timestamp}|${m.role}|${m.text.slice(0, 120)}`
+          if (seenKeys.has(key)) continue
+          seenKeys.add(key)
+          merged.push(m)
+        }
+        normalizedMessages = merged.sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+      } else {
+        normalizedMessages = baseWindow
+      }
+    } else {
+      const targetIdx = allNormalizedMessages.findIndex(
+        (m) =>
+          (options.aroundMessageId && m.id === options.aroundMessageId)
+          || (options.aroundTimestamp && m.timestamp === options.aroundTimestamp),
+      )
+      if (targetIdx >= 0 && !baseWindow.some((m) => m.id === allNormalizedMessages[targetIdx].id)) {
+        const aroundSlice = allNormalizedMessages.slice(Math.max(0, targetIdx - 30), Math.min(allNormalizedMessages.length, targetIdx + 31))
+        const byId = new Map<string, SessionMessageRecord>()
+        for (const m of [...baseWindow.slice(0, HEAD_MESSAGES_KEEP), ...aroundSlice, ...baseWindow.slice(HEAD_MESSAGES_KEEP)]) {
+          byId.set(m.id, m)
+        }
+        normalizedMessages = [...byId.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+      } else {
+        normalizedMessages = baseWindow
+      }
+    }
+  } else {
+    normalizedMessages = capSessionMessages(allNormalizedMessages)
+  }
+  const omittedCount = Math.max(0, allNormalizedMessages.length - normalizedMessages.length)
+  const historyGap: SessionHistoryGap | undefined =
+    truncatedByByteLimit
+      ? {
+          afterIndex: allNormalizedMessages.length > MAX_SESSION_MESSAGES ? HEAD_MESSAGES_KEEP : 0,
+          omittedCount,
+          totalCount: allNormalizedMessages.length,
+          oversized: true,
+          canLoadFull: false,
+        }
+      : omittedCount > 0
+        ? {
+            afterIndex: HEAD_MESSAGES_KEEP,
+            omittedCount,
+            totalCount: allNormalizedMessages.length,
+            canLoadFull: !options.includeAllMessages,
+          }
+        : undefined
   const candidates = extractCandidates(sessionId, normalizedMessages)
   const lessonCount = candidates.filter((candidate) => candidate.kind === 'lesson').length
 
@@ -500,6 +582,7 @@ export async function parseTranscript(
       title,
       cwd,
       transcriptPath,
+      ...(historyGap ? { partialHistory: true, omittedMessageCount: omittedCount } : {}),
       status,
       startedAt,
       updatedAt,
@@ -512,5 +595,155 @@ export async function parseTranscript(
     artifacts: [...artifactMap.values()].map((artifact) => artifact.sessionId === 'pending' ? { ...artifact, sessionId } : artifact),
     messages: normalizedMessages,
     candidates,
+    ...(historyGap ? { historyGap } : {}),
   }
+}
+
+const SKIP_CLAUDE_SEARCH_LINE_RE = /"type"\s*:\s*"(?:progress|file-history-snapshot)"/
+
+async function extractClaudeMessagesAroundTarget(
+  transcriptPath: string,
+  expectedSessionId: string,
+  options: { aroundMessageId?: string; aroundTimestamp?: string },
+): Promise<SessionMessageRecord[]> {
+  const targetMs = options.aroundTimestamp ? Date.parse(options.aroundTimestamp) : Number.NaN
+  const preBuffer: SessionMessageRecord[] = []
+  const postBuffer: SessionMessageRecord[] = []
+  let hitTarget = false
+  let lineSessionId = ''
+  let messageIndex = 0
+
+  const stream = createReadStream(transcriptPath, { encoding: 'utf8' })
+  const reader = createInterface({ input: stream, crlfDelay: Infinity })
+  try {
+    for await (const rawLine of reader) {
+      const trimmed = rawLine.trim()
+      if (!trimmed || trimmed.length > 2 * 1024 * 1024 || SKIP_CLAUDE_SEARCH_LINE_RE.test(trimmed)) continue
+      let line: Record<string, unknown>
+      try {
+        line = JSON.parse(trimmed) as Record<string, unknown>
+      } catch {
+        continue
+      }
+      if (!lineSessionId && typeof line.sessionId === 'string') lineSessionId = line.sessionId
+      const lineTimestamp = typeof line.timestamp === 'string' ? line.timestamp : undefined
+      const lineType = typeof line.type === 'string' ? line.type : undefined
+      const message = line.message as Record<string, unknown> | undefined
+      const rawText = collectMessageText(message).trim()
+      if (!rawText || !lineTimestamp) continue
+      const idx = messageIndex++
+      const deterministicId = stableId('message', `${lineTimestamp}:${lineSessionId}:${idx}`)
+      const record: SessionMessageRecord = {
+        id: deterministicId,
+        sessionId: expectedSessionId || lineSessionId || path.basename(transcriptPath, '.jsonl'),
+        role: roleForLine(lineType),
+        timestamp: lineTimestamp,
+        text: clampMessageText(rawText),
+      }
+      const msgMs = Date.parse(lineTimestamp)
+      if (!hitTarget) {
+        preBuffer.push(record)
+        if (preBuffer.length > 25) preBuffer.shift()
+        const matchedById = Boolean(options.aroundMessageId && deterministicId === options.aroundMessageId)
+        const matchedByTs = Boolean(
+          !options.aroundMessageId
+          && options.aroundTimestamp
+          && (lineTimestamp === options.aroundTimestamp || (Number.isFinite(targetMs) && Number.isFinite(msgMs) && msgMs >= targetMs)),
+        )
+        if (matchedById || matchedByTs) {
+          hitTarget = true
+        }
+      } else {
+        postBuffer.push(record)
+        if (postBuffer.length >= 25) break
+      }
+    }
+  } catch {
+    return []
+  } finally {
+    reader.close()
+    stream.destroy()
+  }
+
+  return hitTarget ? [...preBuffer, ...postBuffer] : []
+}
+
+function makeClaudeSearchSnippet(text: string, query: string, radius = 80): string {
+  const lowerText = text.toLowerCase()
+  const lowerQuery = query.toLowerCase()
+  const index = lowerText.indexOf(lowerQuery)
+  if (index === -1) return clampTitle(text.replace(/\s+/g, ' '), 180)
+  const start = Math.max(0, index - radius)
+  const end = Math.min(text.length, index + query.length + radius)
+  const prefix = start > 0 ? '…' : ''
+  const suffix = end < text.length ? '…' : ''
+  return `${prefix}${text.slice(start, end).replace(/\s+/g, ' ')}${suffix}`
+}
+
+export async function searchClaudeTranscriptFile(
+  transcriptPath: string,
+  expectedSessionId: string,
+  query: string,
+  maxMatches = 40,
+): Promise<MessageSearchResult[]> {
+  const lowerQuery = query.toLowerCase()
+  if (!lowerQuery) return []
+
+  const found: Array<{ id: string; role: SessionMessageRecord['role']; timestamp: string; text: string; index: number }> = []
+  let lineSessionId = ''
+  let messageIndex = 0
+  const stream = createReadStream(transcriptPath, { encoding: 'utf8' })
+  const reader = createInterface({ input: stream, crlfDelay: Infinity })
+  try {
+    for await (const rawLine of reader) {
+      const trimmed = rawLine.trim()
+      if (!trimmed || trimmed.length > 2 * 1024 * 1024 || SKIP_CLAUDE_SEARCH_LINE_RE.test(trimmed)) continue
+      let line: Record<string, unknown>
+      try {
+        line = JSON.parse(trimmed) as Record<string, unknown>
+      } catch {
+        continue
+      }
+      if (!lineSessionId && typeof line.sessionId === 'string') lineSessionId = line.sessionId
+      const lineTimestamp = typeof line.timestamp === 'string' ? line.timestamp : undefined
+      const lineType = typeof line.type === 'string' ? line.type : undefined
+      const message = line.message as Record<string, unknown> | undefined
+      const rawText = collectMessageText(message).trim()
+      if (!rawText || !lineTimestamp) continue
+      const idx = messageIndex++
+      if (rawText.toLowerCase().includes(lowerQuery) && found.length < maxMatches * 2) {
+        const bounded = clampMessageText(rawText)
+        found.push({
+          id: stableId('message', `${lineTimestamp}:${lineSessionId}:${idx}`),
+          role: roleForLine(lineType),
+          timestamp: lineTimestamp,
+          text: bounded,
+          index: idx,
+        })
+      }
+    }
+  } catch {
+    return []
+  } finally {
+    reader.close()
+    stream.destroy()
+  }
+
+  const fileStat = await stat(transcriptPath).catch(() => null)
+  const truncatedByByteLimit = Boolean(fileStat && fileStat.isFile() && fileStat.size > MAX_CLAUDE_TAIL_READ_BYTES)
+  const tailStartIndex = messageIndex > MAX_SESSION_MESSAGES
+    ? messageIndex - (MAX_SESSION_MESSAGES - HEAD_MESSAGES_KEEP)
+    : messageIndex
+
+  return found
+    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))
+    .slice(0, maxMatches)
+    .map((m) => ({
+      sessionId: expectedSessionId,
+      messageId: m.id,
+      role: m.role,
+      timestamp: m.timestamp,
+      snippet: makeClaudeSearchSnippet(m.text, query),
+      ...((truncatedByByteLimit || (m.index >= HEAD_MESSAGES_KEEP && m.index < tailStartIndex)) ? { inGap: true } : {}),
+    }))
 }

@@ -198,6 +198,14 @@ export interface WorkstreamSupervisorHudState {
   }
 }
 
+export interface SessionHistoryGap {
+  afterIndex: number
+  omittedCount: number
+  totalCount: number
+  oversized?: boolean
+  canLoadFull: boolean
+}
+
 export interface SessionRecord {
   id: string
   projectId: string
@@ -207,6 +215,8 @@ export interface SessionRecord {
   cwd: string
   transcriptPath: string
   metadataOnly?: boolean
+  partialHistory?: boolean
+  omittedMessageCount?: number
   status: SessionStatus
   startedAt: string
   updatedAt: string
@@ -280,6 +290,7 @@ export interface SessionDetail {
   messages: SessionMessageRecord[]
   relatedClusters: ClusterRecord[]
   candidates: ExtractionCandidate[]
+  historyGap?: SessionHistoryGap
 }
 
 export interface MessageSearchResult {
@@ -288,6 +299,7 @@ export interface MessageSearchResult {
   role: 'user' | 'assistant' | 'system' | 'terminal'
   timestamp: string
   snippet: string
+  inGap?: boolean
 }
 
 export interface MessageSearchResponse {
@@ -440,6 +452,23 @@ export interface WorkstreamHandoffBundle {
   files: WorkstreamHandoffFile[]
 }
 
+export interface ProjectMoveOmittedGit {
+  path: string
+  files: string[]
+  reason?: 'sensitive' | 'linked' | 'alternates'
+  alternates?: string[]
+  inDataset?: boolean
+}
+
+export interface ProjectMoveExternalGit {
+  path: string
+  relative: string
+  alternates: string[]
+  missingAlternates?: string[]
+  bytes: number
+  inDataset?: boolean
+}
+
 export interface ProjectMovePreview {
   root: string
   members: { id: string; name: string }[]
@@ -451,7 +480,8 @@ export interface ProjectMovePreview {
   dataFiles: number
   choices: { path: string; bytes: number; fingerprint: string; tracked?: boolean }[]
   excluded: string[]
-  omittedGit: { path: string; files: string[] }[]
+  omittedGit: ProjectMoveOmittedGit[]
+  externalGit?: ProjectMoveExternalGit[]
   fingerprint: string
   workingFingerprint: string
 }
@@ -464,6 +494,7 @@ export interface ProjectMoveRequest {
   scope: 'code' | 'all'
   include?: { path: string; fingerprint: string }[]
   acceptOmittedGit?: boolean
+  selfContainedGit?: boolean
 }
 
 export interface ProjectMoveResult {

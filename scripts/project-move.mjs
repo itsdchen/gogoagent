@@ -2,7 +2,7 @@
 // from the authenticated local sidecar and accept only scanned choices.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, readdirSync, readlinkSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { setImmediate } from 'node:timers/promises'
@@ -85,50 +85,286 @@ function isSafeRelativeSymlink(relativeFilePath, linkTarget) {
   return true
 }
 
-function inventory(group, scope, include, collectPaths = Boolean(scope)) {
+function directorySizeBytes(dirPath) {
+  let total = 0
+  const stack = [dirPath]
+  const seenDirs = new Set()
+  while (stack.length > 0) {
+    const cur = stack.pop()
+    let real
+    try {
+      real = realpathSync(cur)
+    } catch {
+      continue
+    }
+    if (seenDirs.has(real)) continue
+    seenDirs.add(real)
+    let names
+    try {
+      names = readdirSync(cur)
+    } catch {
+      continue
+    }
+    for (const name of names) {
+      const full = path.join(cur, name)
+      let info
+      try {
+        info = lstatSync(full)
+      } catch {
+        continue
+      }
+      if (info.isDirectory()) stack.push(full)
+      else if (info.isFile()) total += info.size
+    }
+  }
+  return total
+}
+
+function parseAlternateLine(rawLine) {
+  const trimmed = rawLine.trim()
+  if (!trimmed || trimmed.startsWith('#')) return ''
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    return trimmed.slice(1, -1).replace(/\\(.)/g, '$1')
+  }
+  return trimmed
+}
+
+function readGitRefsDigest(folder, exec, hash) {
+  let headSpec = ''
+  try {
+    headSpec = 'sym:' + exec('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'symbolic-ref', '-q', 'HEAD'], {
+      cwd: folder,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).toString('utf8').trim()
+  } catch {
+    try {
+      headSpec = 'oid:' + exec('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'rev-parse', '--verify', '-q', 'HEAD'], {
+        cwd: folder,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).toString('utf8').trim()
+    } catch {
+      headSpec = 'unborn'
+    }
+  }
+  const refs = exec('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'for-each-ref', '--format=%(refname)%00%(objectname)%00%(symref)'], {
+    cwd: folder,
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).toString('utf8')
+  return hash('sha256').update(headSpec + '\n' + refs).digest('hex')
+}
+
+function estimatePortableGitPackBytes(repoFolder) {
+  const ids = collectCheckoutObjectIds(repoFolder)
+  if (ids.length === 0) return 0
+  const out = execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'cat-file', '--batch-check=%(objectsize:disk)'], {
+    cwd: repoFolder,
+    input: ids.join('\n') + '\n',
+    maxBuffer: 32 * 1024 * 1024,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  }).toString('utf8')
+  let compressedBytes = 0
+  for (const line of out.split(/\r?\n/)) {
+    const n = Number.parseInt(line.trim(), 10)
+    if (Number.isFinite(n) && n > 0) compressedBytes += n
+  }
+  // Pack header/trailer (32 bytes) + v2 pack index header (1032 bytes) + ~28 bytes per object entry.
+  return compressedBytes + 1064 + ids.length * 28
+}
+
+export function readExternalGitAlternates(gitDir, _root) {
+  const objectsRoot = path.join(gitDir, 'objects')
+  const visitedObjects = new Set()
+  const externalDirs = []
+  const missingDirs = []
+  const seenExternal = new Set()
+  const seenMissing = new Set()
+  const queue = [objectsRoot]
+
+  while (queue.length > 0) {
+    const curObjects = queue.shift()
+    const key = path.resolve(curObjects)
+    if (visitedObjects.has(key)) continue
+    visitedObjects.add(key)
+
+    const altFile = path.join(curObjects, 'info', 'alternates')
+    let altInfo
+    try {
+      altInfo = lstatSync(altFile)
+    } catch {
+      continue
+    }
+    if (!altInfo.isFile()) continue
+
+    let content = ''
+    try {
+      content = readFileSync(altFile, 'utf8')
+    } catch {
+      continue
+    }
+
+    for (const rawLine of content.split(/\r?\n/)) {
+      const entry = parseAlternateLine(rawLine)
+      if (!entry) continue
+      const candidate = path.isAbsolute(entry) ? path.resolve(entry) : path.resolve(curObjects, entry)
+      if (!existsSync(candidate)) {
+        if (!seenMissing.has(candidate)) {
+          seenMissing.add(candidate)
+          missingDirs.push(candidate)
+        }
+        continue
+      }
+      let resolved = candidate
+      try {
+        resolved = realpathSync(candidate)
+      } catch {
+        // Keep candidate path if realpath fails.
+      }
+      // Flag EVERY alternate object store (even a sibling repo under the same root),
+      // because git clone --shared writes machine-local absolute paths into alternates
+      // that break once moved to a different path or when the source goes offline.
+      if (!seenExternal.has(resolved)) {
+        seenExternal.add(resolved)
+        externalDirs.push(resolved)
+      }
+      // Follow chained alternates inside the referenced object store too.
+      queue.push(resolved)
+    }
+  }
+
+  let bytes = 0
+  if (externalDirs.length > 0 && missingDirs.length === 0) {
+    try {
+      bytes = estimatePortableGitPackBytes(path.dirname(gitDir))
+    } catch {
+      for (const dir of externalDirs) {
+        bytes += directorySizeBytes(dir)
+      }
+    }
+  } else {
+    for (const dir of externalDirs) {
+      bytes += directorySizeBytes(dir)
+    }
+  }
+  return { externalDirs, missingDirs, bytes }
+}
+
+export function inventory(group, scope, include, collectPaths = Boolean(scope), options = {}) {
   const { root, members } = group
+  const selfContainedGit = options.selfContainedGit === true
   const working = createHash('sha256').update(JSON.stringify([root, members.map(m => m.id).sort()]))
   const all = working.copy()
-  const stats = { code: 0, data: 0, git: 0, files: 0, dataFiles: 0, choices: [], excluded: [], omittedGit: [] }
+  const stats = {
+    code: 0,
+    data: 0,
+    git: 0,
+    files: 0,
+    dataFiles: 0,
+    choices: [],
+    excluded: [],
+    omittedGit: [],
+    externalGit: [],
+  }
   const indexes = []
+  const fingerprintIndexes = []
+  const gitRefs = []
+  const alternateSyncs = []
   const paths = []
   const rootDev = lstatSync(root).dev
   const tracked = new Set()
-  function walk(relative, dataset, git, selected) {
+  function walk(relative, dataset, git, selected, externalGitTree = false) {
     const folder = path.join(root, relative)
     const names = readdirSync(folder).sort()
-    const checkout = !git && !dataset && names.includes('.git')
+    const checkout = !git && names.includes('.git')
     let omitGit = false
+    let checkoutExternal = false
     if (checkout || (!relative && insideCheckout(root))) {
-      if (checkout && !lstatSync(path.join(folder, '.git')).isDirectory()) {
-        throw new Error('This folder uses a linked Git worktree or submodule. Prepare its checkout on the desktop and use Send to remote.')
-      }
-      const { entries, digest } = readIndex(folder, execFileSync, createHash)
-      // A project inside a larger checkout inherits tracking, but the
-      // parent repository and its index are outside the transfer.
-      const sensitive = new Set()
-      for (const record of entries.toString().split('\0')) {
-        if (!record) continue
-        const file = record.slice(record.indexOf('\t') + 1)
-        tracked.add(path.join(relative, file))
-        if (checkout && sensitiveIndexEntry(file, record)) sensitive.add(path.join(relative, file))
-      }
-      if (sensitive.size) {
+      const gitEntry = path.join(folder, '.git')
+      if (checkout && !lstatSync(gitEntry).isDirectory()) {
+        if (!dataset) {
+          throw new Error('This folder uses a linked Git worktree or submodule. Prepare its checkout on the desktop and use Send to remote.')
+        }
         omitGit = true
-        stats.omittedGit.push({ path: path.join(relative, '.git'), files: [...sensitive] })
-        const omitted = JSON.stringify(['omitGit', relative, digest])
-        working.update(omitted)
-        all.update(omitted)
-      } else if (checkout) indexes.push({ relative, digest })
+        stats.omittedGit.push({ path: path.join(relative, '.git'), files: [], reason: 'linked', inDataset: true })
+        all.update(JSON.stringify(['omitGit', relative, 'linked']))
+      } else {
+        const { entries, digest } = readIndex(folder, execFileSync, createHash)
+        // A project inside a larger checkout inherits tracking, but the
+        // parent repository and its index are outside the transfer.
+        // Never add nested dataset repos to `tracked` so code-only moves still skip data.
+        const sensitive = new Set()
+        for (const record of entries.toString().split('\0')) {
+          if (!record) continue
+          const file = record.slice(record.indexOf('\t') + 1)
+          if (!dataset) tracked.add(path.join(relative, file))
+          if (checkout && sensitiveIndexEntry(file, record)) sensitive.add(path.join(relative, file))
+        }
+        const altInfo = checkout ? readExternalGitAlternates(gitEntry, root) : { externalDirs: [], missingDirs: [], bytes: 0 }
+        const hasExternalAlt = altInfo.externalDirs.length > 0 || altInfo.missingDirs.length > 0
+        if (sensitive.size) {
+          omitGit = true
+          stats.omittedGit.push({
+            path: path.join(relative, '.git'),
+            files: [...sensitive],
+            ...(hasExternalAlt ? { alternates: [...altInfo.externalDirs, ...altInfo.missingDirs] } : {}),
+            ...(dataset ? { inDataset: true } : {}),
+          })
+          const omitted = JSON.stringify(['omitGit', relative, digest])
+          if (!dataset) working.update(omitted)
+          all.update(omitted)
+        } else if (checkout && hasExternalAlt) {
+          checkoutExternal = true
+          const refsDigest = readGitRefsDigest(folder, execFileSync, createHash)
+          const allAlternates = [...altInfo.externalDirs, ...altInfo.missingDirs]
+          stats.externalGit.push({
+            path: path.join(relative, '.git'),
+            relative,
+            alternates: altInfo.externalDirs,
+            ...(altInfo.missingDirs.length ? { missingAlternates: altInfo.missingDirs } : {}),
+            bytes: altInfo.bytes,
+            ...(dataset ? { inDataset: true } : {}),
+          })
+          const extHash = JSON.stringify(['externalGit', relative, digest, refsDigest, altInfo.externalDirs, altInfo.missingDirs])
+          if (!dataset) working.update(extHash)
+          all.update(extHash)
+          if (selfContainedGit && altInfo.missingDirs.length === 0) {
+            if (!dataset || selected) {
+              indexes.push({ relative, digest })
+              gitRefs.push({ relative, refsDigest })
+              alternateSyncs.push({ relative, alternateDirs: altInfo.externalDirs, bytes: altInfo.bytes, inDataset: dataset })
+            }
+          } else {
+            omitGit = true
+            stats.omittedGit.push({
+              path: path.join(relative, '.git'),
+              files: [],
+              reason: 'alternates',
+              alternates: allAlternates,
+              ...(dataset ? { inDataset: true } : {}),
+            })
+          }
+        } else if (checkout) {
+          const refsDigest = readGitRefsDigest(folder, execFileSync, createHash)
+          if (!dataset || selected) {
+            indexes.push({ relative, digest })
+            gitRefs.push({ relative, refsDigest })
+          }
+          fingerprintIndexes.push({ relative, digest, refsDigest, inDataset: dataset })
+        }
+      }
     }
     for (const name of names) {
       if (path.basename(relative) === '.git' && name === 'index.lock') continue
+      if (externalGitTree && path.basename(relative) === 'info' && path.basename(path.dirname(relative)) === 'objects' && name === 'alternates') {
+        continue
+      }
       const file = path.join(relative, name)
       const full = path.join(root, file)
       const info = lstatSync(full)
       const directory = info.isDirectory()
       const entry = file + (directory ? '/' : '')
-      const inGit = git || (!dataset && name === '.git')
+      const inGit = git || name === '.git'
+      const nextExternalGitTree = externalGitTree || (checkoutExternal && name === '.git')
       const template = info.isFile() && envTemplate.test(name)
       if ((omitGit && name === '.git') || info.dev !== rootDev ||
           (!inGit && (generated.test(name) || (privateName.test(name) && !template)))) {
@@ -146,24 +382,28 @@ function inventory(group, scope, include, collectPaths = Boolean(scope)) {
         stats.excluded.push(entry)
         continue
       }
-      const data = !inGit && (directory
-        ? dataset || dataFolder.test(name)
-        : info.size >= largeFile || dataFile.test(name) || (dataset && !template && !sourceFile.test(name)))
+      const data = (inGit && dataset)
+        ? true
+        : !inGit && (directory
+          ? dataset || dataFolder.test(name)
+          : info.size >= largeFile || dataFile.test(name) || (dataset && !template && !sourceFile.test(name)))
       const index = path.basename(relative) === '.git' && name === 'index'
       const record = JSON.stringify([file, info.mode, index ? null : info.ino, directory || index ? 0 : info.size,
         directory || index ? 0 : info.mtimeMs, link])
-      all.update(record)
-      if (!data) working.update(record)
+      if (!nextExternalGitTree) {
+        all.update(record)
+        if (!data) working.update(record)
+      }
       const chosen = selected || (include ? include.has(entry) : tracked.has(file))
       if (collectPaths && (!data || chosen)) paths.push('./' + file)
       if (directory) {
         const before = stats.choices.length
         const bytes = stats.data
         const workingFiles = stats.files - stats.dataFiles
-        walk(file, data, inGit, chosen)
+        walk(file, data, inGit, chosen, nextExternalGitTree)
         // Keep tracked and untracked data separate so default selections cannot
         // silently opt in a large untracked dataset.
-        if (data && stats.choices.length > before && stats.files - stats.dataFiles === workingFiles) {
+        if (data && !inGit && stats.choices.length > before && stats.files - stats.dataFiles === workingFiles) {
           const children = stats.choices.slice(before)
           if (children.every(child => !child.tracked)) {
             const digest = createHash('sha256').update(record)
@@ -174,23 +414,28 @@ function inventory(group, scope, include, collectPaths = Boolean(scope)) {
         }
       } else {
         stats.files++
-        if (data) {
+        if (data && !inGit) {
           stats.dataFiles++
           const choice = { path: entry, bytes: info.size, fingerprint: createHash('sha256').update(record).digest('hex') }
           if (tracked.has(file)) choice.tracked = true
           stats.choices.push(choice)
+        } else if (data && inGit) {
+          stats.dataFiles++
         }
         if (inGit) stats.git += info.size
         stats[data ? 'data' : 'code'] += info.size
       }
     }
   }
-  walk('', false, false, scope === 'all')
+  walk('', false, false, scope === 'all', false)
   stats.choices.sort((a, b) => b.bytes - a.bytes)
-  const fingerprint = all.update(JSON.stringify(indexes)).digest('hex')
-  const workingFingerprint = working.update(JSON.stringify(indexes)).digest('hex')
+  const extraAltBytes = alternateSyncs.reduce((sum, item) => sum + item.bytes, 0)
+  const fingerprint = all.update(JSON.stringify(fingerprintIndexes)).digest('hex')
+  const workingFingerprint = working.update(JSON.stringify(fingerprintIndexes.filter(i => !i.inDataset))).digest('hex')
   const preview = { ...group, ...stats, fingerprint, workingFingerprint }
-  if (!scope || scope === 'all') return { preview, paths, indexes, fingerprint, bytes: stats.code + stats.data }
+  if (!scope || scope === 'all') {
+    return { preview, paths, indexes, gitRefs, alternateSyncs, fingerprint, bytes: stats.code + stats.data + extraAltBytes }
+  }
 
   const selected = stats.choices.filter(choice => include ? include.has(choice.path) : choice.tracked)
   if (include && (selected.length !== include.size || selected.some(choice => include.get(choice.path) !== choice.fingerprint))) {
@@ -198,8 +443,8 @@ function inventory(group, scope, include, collectPaths = Boolean(scope)) {
   }
   const chosen = selected.map(choice => choice.fingerprint).sort()
   const selection = createHash('sha256').update(workingFingerprint).update(JSON.stringify(chosen)).digest('hex')
-  const bytes = stats.code + selected.reduce((sum, choice) => sum + choice.bytes, 0)
-  return { preview, paths, indexes, fingerprint: selection, bytes }
+  const bytes = stats.code + selected.reduce((sum, choice) => sum + choice.bytes, 0) + extraAltBytes
+  return { preview, paths, indexes, gitRefs, alternateSyncs, fingerprint: selection, bytes }
 }
 
 // This function runs on the desktop. All user-provided paths travel as JSON
@@ -242,6 +487,37 @@ async function desktopDirectory(input) {
     if (existing || target !== input.expected || dir !== input.dir) throw Error('Destination changed. Check the remote path.')
     const staging = fs.lstatSync(dir, { bigint: true })
     if (!retry || !staging.isDirectory()) throw Error('Staging folder changed.')
+    if (Array.isArray(input.selfContainedCheckouts) && input.selfContainedCheckouts.length > 0) {
+      const { execFileSync: runExec } = require('node:child_process')
+      for (const rel of input.selfContainedCheckouts) {
+        const repoDir = rel ? path.join(dir, rel) : dir
+        const altFile = path.join(repoDir, '.git', 'objects', 'info', 'alternates')
+        if (fs.existsSync(altFile)) {
+          throw Error('Copied Git repository still references an external object store. Publication stopped.')
+        }
+        try {
+          runExec('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'fsck', '--full'], {
+            cwd: repoDir,
+            stdio: ['ignore', 'pipe', 'pipe'],
+            env: { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES: '' },
+          })
+        } catch (err) {
+          const detail = err?.stderr ? String(err.stderr).trim().slice(0, 240) : (err?.message || 'integrity check failed')
+          throw Error('Copied Git history failed offline integrity check: ' + detail)
+        }
+      }
+    }
+    if (Array.isArray(input.expectedGitRefs) && input.expectedGitRefs.length > 0) {
+      const { execFileSync: runExec } = require('node:child_process')
+      const { createHash: makeHash } = require('node:crypto')
+      for (const expected of input.expectedGitRefs) {
+        const repoDir = expected.relative ? path.join(dir, expected.relative) : dir
+        const actualDigest = readGitRefsDigest(repoDir, runExec, makeHash)
+        if (actualDigest !== expected.refsDigest) {
+          throw Error('Copied Git branches or tags do not match the source repository. Retry with a fresh transfer.')
+        }
+      }
+    }
     if (!saved) fs.writeFileSync(receipt, identity(staging), { mode: 0o600, flag: 'wx' })
     else if (!saved.isFile() || fs.readFileSync(receipt, 'utf8') !== identity(staging)) throw Error('Staging folder changed.')
     // Reserve the exact destination exclusively before replacing our own empty directory.
@@ -292,6 +568,7 @@ async function desktopDirectory(input) {
 async function remoteDirectory(host, input) {
   const script = '(async()=>{const chunks=[];for await(const chunk of process.stdin)chunks.push(chunk);' +
     readIndex.toString() + ';' +
+    readGitRefsDigest.toString() + ';' +
     'const result=await (' + desktopDirectory.toString() + ')(JSON.parse(Buffer.concat(chunks)));' +
     'process.stdout.write(JSON.stringify(result))})().catch(e=>process.stdout.write(JSON.stringify({error:e.message})))'
   const encoded = Buffer.from(script).toString('base64')
@@ -310,15 +587,18 @@ async function remoteDirectory(host, input) {
   return result
 }
 
-function syncFiles(host, root, stage, paths, verify, progress, signal) {
+export function syncFiles(host, root, stage, paths, verify, progress, signal, options = {}) {
   return new Promise((resolve, reject) => {
+    const dest = host ? host + ':' + stage.dir + '/' : stage.dir + '/'
     const args = [
       '--protect-args', '--from0', '--files-from=-', '--dirs', '--links', '--safe-links', '--times', '--perms',
-      '--checksum', '--timeout=180', '-e', 'ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15',
+      '--checksum', '--timeout=180',
+      ...(host ? ['-e', 'ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15'] : []),
       ...(verify ? ['--dry-run', '--itemize-changes', '--omit-dir-times'] : ['--partial', '--info=progress2']),
       // A published copy's staged entries were compared during preflight.
       ...(stage.published ? ['--exclude=**/.git/index'] : []),
-      '--', root + '/', host + ':' + stage.dir + '/',
+      ...(options.selfContainedGit ? ['--exclude=.git/objects/info/alternates', '--exclude=**/.git/objects/info/alternates'] : []),
+      '--', root + '/', dest,
     ]
     const child = spawn('rsync', args, { signal, env: { ...process.env, LC_ALL: 'C' } })
     let error = ''
@@ -358,11 +638,125 @@ function syncFiles(host, root, stage, paths, verify, progress, signal) {
   })
 }
 
+function collectCheckoutObjectIds(repoFolder) {
+  const revArgs = ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'rev-list', '--objects', '--all', '--indexed-objects']
+  try {
+    execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'rev-parse', '--verify', '-q', 'HEAD'], {
+      cwd: repoFolder,
+      stdio: ['ignore', 'pipe', 'ignore'],
+    })
+    revArgs.push('HEAD')
+  } catch {
+    // Unborn HEAD (no commits yet) is still valid; --all --indexed-objects covers staged objects.
+  }
+  const raw = execFileSync('git', revArgs, {
+    cwd: repoFolder,
+    maxBuffer: 128 * 1024 * 1024,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).toString('utf8')
+  const ids = []
+  const seen = new Set()
+  for (const line of raw.split(/\r?\n/)) {
+    const id = line.slice(0, 40).trim()
+    if (!/^[0-9a-f]{40}$/i.test(id) || seen.has(id)) continue
+    seen.add(id)
+    ids.push(id)
+  }
+  return ids
+}
+
+function buildPortableGitPack(repoFolder, tmpDir) {
+  const ids = collectCheckoutObjectIds(repoFolder)
+  if (ids.length === 0) return null
+  const prefix = path.join(tmpDir, 'pack')
+  const hash = execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'pack-objects', '--quiet', prefix], {
+    cwd: repoFolder,
+    input: ids.join('\n') + '\n',
+    maxBuffer: 16 * 1024 * 1024,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  }).toString('utf8').trim()
+  if (!hash) return null
+  return { hash, packFile: `${prefix}-${hash}.pack`, idxFile: `${prefix}-${hash}.idx` }
+}
+
+export function verifyGitOfflineIntegrity(destRoot, checkouts, expectedGitRefs = []) {
+  const expectedByRel = new Map(expectedGitRefs.map(entry => [entry.relative, entry.refsDigest]))
+  for (const rel of checkouts) {
+    const repoDir = rel ? path.join(destRoot, rel) : destRoot
+    const altFile = path.join(repoDir, '.git', 'objects', 'info', 'alternates')
+    if (existsSync(altFile)) {
+      throw Error(`Copied Git repository (${rel || '.'}) still references an external object store.`)
+    }
+    try {
+      execFileSync('git', ['--no-optional-locks', '-c', 'core.fsmonitor=false', 'fsck', '--full'], {
+        cwd: repoDir,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, GIT_ALTERNATE_OBJECT_DIRECTORIES: '' },
+      })
+    } catch (err) {
+      const detail = err?.stderr ? String(err.stderr).trim().slice(0, 240) : (err?.message || 'integrity check failed')
+      throw Error(`Copied Git history (${rel || '.'}) failed offline integrity check: ${detail}`)
+    }
+    const expectedDigest = expectedByRel.get(rel)
+    if (expectedDigest) {
+      const actualDigest = readGitRefsDigest(repoDir, execFileSync, createHash)
+      if (actualDigest !== expectedDigest) {
+        throw Error(`Copied Git branches or tags (${rel || '.'}) do not match the source repository.`)
+      }
+    }
+  }
+}
+
+export function syncPortableGitPack(host, repoFolder, targetObjectsDir, verify, signal) {
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'gogoagent-git-pack-'))
+  try {
+    const packDir = path.join(tmpDir, 'pack')
+    mkdirSync(packDir, { recursive: true })
+    const built = buildPortableGitPack(repoFolder, packDir)
+    if (!built) {
+      rmSync(tmpDir, { recursive: true, force: true })
+      return Promise.resolve()
+    }
+    const dest = host ? host + ':' + targetObjectsDir + '/' : targetObjectsDir + '/'
+    return new Promise((resolve, reject) => {
+      // Never use --ignore-existing: --checksum must detect and repair truncated packs on retry.
+      // Sync only the pack/ subdirectory with --no-perms --no-times so we never alter
+      // .git/objects/ permissions (which syncFiles verifies) or fail verification when a
+      // freshly rebuilt deterministic pack has a newer mtime.
+      const args = [
+        '--protect-args', '--recursive', '--checksum', '--no-perms', '--no-times', '--omit-dir-times', '--timeout=180',
+        ...(host ? ['-e', 'ssh -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15'] : []),
+        ...(verify ? ['--dry-run', '--itemize-changes'] : ['--partial']),
+        '--', packDir, dest,
+      ]
+      const child = spawn('rsync', args, { signal, env: { ...process.env, LC_ALL: 'C' } })
+      let error = ''
+      let changed = false
+      child.stdout.on('data', chunk => {
+        if (verify && chunk.toString().trim()) changed = true
+      })
+      child.stderr.on('data', chunk => { error = (error + chunk).slice(-1500) })
+      child.on('error', e => reject(e.code === 'ENOENT' ? Error('Install rsync 3 on both machines to move projects.') : e))
+      child.on('close', code => {
+        if (code !== 0) reject(Error(error.trim() || 'Shared Git pack copy interrupted. Retry to resume.'))
+        else if (changed) reject(Error('Verification failed for copied shared Git pack. Retry to repair.'))
+        else resolve()
+      })
+    }).finally(() => {
+      rmSync(tmpDir, { recursive: true, force: true })
+    })
+  } catch (error) {
+    rmSync(tmpDir, { recursive: true, force: true })
+    return Promise.reject(error)
+  }
+}
+
 async function moveProject(request, progress, signal) {
   const { workstreamId, host, scope, target, fingerprint } = request
+  const selfContainedGit = request.selfContainedGit === true
   const group = await resolveGroup(workstreamId)
   const include = request.include && new Map(request.include.map(item => [item.path, item.fingerprint]))
-  const plan = inventory(group, scope, include)
+  const plan = inventory(group, scope, include, Boolean(scope), { selfContainedGit })
   if (!scope) return { result: plan.preview }
   if (!['all', 'code'].includes(scope) || !/^[\w@.][\w.@-]*$/.test(host.target)) throw Error('Choose a saved SSH host or alias.')
   const remotePort = Number(host.port)
@@ -375,7 +769,12 @@ async function moveProject(request, progress, signal) {
   }
   function check(current) {
     if (current.preview.omittedGit.length && request.acceptOmittedGit !== true) {
-      throw Error('Git contains sensitive paths. Scan again and review the option to move without the affected Git history.')
+      const onlyAlternates = current.preview.omittedGit.every(repo => repo.reason === 'alternates')
+      throw Error(
+        onlyAlternates
+          ? 'Git relies on an external object store. Choose a self-contained Git copy or confirm moving without the affected Git history.'
+          : 'Git contains sensitive paths or unsupported metadata. Scan again and review the option to move without the affected Git history.',
+      )
     }
     if (current.preview.running) throw Error('There are running terminals in this folder. Let them finish or close them before moving.')
     // A customized code transfer validates the working tree and each checked
@@ -386,25 +785,44 @@ async function moveProject(request, progress, signal) {
   }
   check(plan)
   const sourceHost = os.hostname().trim() || 'source-host'
-  const key = createHash('sha256').update(JSON.stringify([sourceHost, host.port, target, plan.fingerprint, scope])).digest('hex').slice(0, 24)
+  const key = createHash('sha256').update(JSON.stringify([sourceHost, host.port, target, plan.fingerprint, scope, selfContainedGit])).digest('hex').slice(0, 24)
   const destination = { key, target, port: host.port, bytes: plan.bytes }
+  const selfContainedCheckouts = selfContainedGit ? plan.alternateSyncs.map(s => s.relative) : []
   progress('Checking the desktop')
   if (host.ensureSidecar) await ensureRemoteSidecar(host.target, host.port, host.remoteDir)
   const stage = await remoteDirectory(host.target, { ...destination, sourceHost, indexes: plan.indexes, members: group.members.map(m => m.id) })
   for (const verify of stage.published ? [true] : [false, true]) {
     signal.throwIfAborted()
     progress(verify ? 'Verifying file checksums' : 'Copying project files')
-    await syncFiles(host.target, group.root, stage, plan.paths, verify, progress, signal)
+    await syncFiles(host.target, group.root, stage, plan.paths, verify, progress, signal, { selfContainedGit })
+    if (selfContainedGit && plan.alternateSyncs.length > 0) {
+      progress(verify ? 'Verifying portable Git pack' : 'Packing and copying reachable Git history')
+      for (const altSync of plan.alternateSyncs) {
+        const repoFolder = altSync.relative ? path.join(group.root, altSync.relative) : group.root
+        const remoteObjectsDir = path.posix.join(stage.dir, altSync.relative ? altSync.relative.split(path.sep).join('/') : '', '.git', 'objects')
+        signal.throwIfAborted()
+        await syncPortableGitPack(host.target, repoFolder, remoteObjectsDir, verify, signal)
+      }
+    }
   }
   progress('Checking for local changes')
-  check(inventory(await resolveGroup(workstreamId), scope, include, false))
+  check(inventory(await resolveGroup(workstreamId), scope, include, false, { selfContainedGit }))
   // Let any stop request queued during the synchronous inventory run before publication.
   await setImmediate()
   signal.throwIfAborted()
   progress('Finishing the move', undefined, false)
   const { moved } = stage
   try {
-    if (!stage.published) await remoteDirectory(host.target, { ...destination, publish: true, expected: stage.target, dir: stage.dir })
+    if (!stage.published) {
+      await remoteDirectory(host.target, {
+        ...destination,
+        publish: true,
+        expected: stage.target,
+        dir: stage.dir,
+        selfContainedCheckouts,
+        expectedGitRefs: plan.gitRefs,
+      })
+    }
     for (const member of group.members) {
       if (moved.some(item => item.id === member.id)) continue
       progress('Moving workstream ' + (moved.length + 1) + ' of ' + group.members.length, undefined, false)

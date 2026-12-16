@@ -20,14 +20,15 @@ import {
   type ParseTranscriptDeps,
   type TranscriptParseResult,
   parseTranscript,
+  searchClaudeTranscriptFile,
 } from './lib/parseTranscript.js'
-import { parseCodexTranscript } from './lib/parseCodexTranscript.js'
+import { parseCodexTranscript, searchCodexTranscriptFile } from './lib/parseCodexTranscript.js'
 import { loadAgyConversationSessions, loadAgyWorkspaceResume } from './lib/agyConversations.js'
 import { extractTerminalMarkdownPaths, listWorkstreamReadableFiles, readWorkstreamTextFile } from './lib/workstreamFiles.js'
 import { decisionPromptFromLog, decisionQuestion } from './lib/decisionPrompt.js'
 import { getAllAutoTitles } from './lib/autoTitleStore.js'
 import { getAllRefined, getRefinedForSession } from './lib/refineCache.js'
-import { dryRunRefine, getJob, startRefineJob } from './lib/refineJobs.js'
+import { dryRunRefine, getJob, resolveRefineSessionScope, startRefineJob } from './lib/refineJobs.js'
 import { shutdownAllCodexRunners } from './lib/refineLessons.js'
 import { suggestProjectTitle, type SessionOpener } from './lib/refineTitles.js'
 import { beginScan, endScan, getLastActivity, getState, recordActivity, recordError, runStep, setCount, setPaths } from './lib/state.js'
@@ -201,7 +202,7 @@ function makeTranscriptCacheContextForSession(
     : ''
   const todoCount = todoCounts.get(sessionId)
   const todoPart = todoCount !== undefined ? ['todo', sessionId, todoCount].join('\t') : ''
-  return stableId('transcript-context-v2', [historyPart, sessionPart, todoPart].join('\n'))
+  return stableId('transcript-context-v3', [historyPart, sessionPart, todoPart].join('\n'))
 }
 
 // Wraps the lib discovery helpers with runStep instrumentation so /debug/state
@@ -306,7 +307,7 @@ async function loadCodexTranscripts(): Promise<{ results: TranscriptParseResult[
     for (let start = 0; start < files.length; start += 16) {
       parsed.push(...await Promise.all(files.slice(start, start + 16).map(async (filePath) => {
         try {
-          const stamp = await stampTranscript(filePath, 'codex-v2')
+          const stamp = await stampTranscript(filePath, 'codex-v5')
           const cached = await lookupCachedTranscript(stamp)
           if (cached.status === 'hit') {
             cacheHits += 1
@@ -980,56 +981,89 @@ async function inspectRepository(rawPath: string) {
 }
 
 const MAX_HYDRATED_SESSIONS = 32
-const hydratedSessionCache = new Map<string, TranscriptParseResult>()
+const MAX_HYDRATED_CACHE_BYTES = 48 * 1024 * 1024
+const hydratedSessionCache = new Map<string, { value: TranscriptParseResult; approxBytes: number }>()
+let hydratedCacheTotalBytes = 0
 const hydrationInFlight = new Map<string, Promise<TranscriptParseResult>>()
 const emptyHistoryIndex = new Map<string, never[]>()
 const emptySessionMeta = new Map<string, never>()
 const emptyTodoCounts = new Map<string, number>()
 
+function estimateTranscriptResultBytes(result: TranscriptParseResult): number {
+  let chars = 512
+  for (const m of result.messages) chars += m.text.length + 128
+  for (const c of result.candidates) chars += c.text.length + 128
+  for (const a of result.artifacts) chars += (a.detail?.length ?? 0) + (a.path?.length ?? 0) + 128
+  return chars * 2
+}
+
 function setHydratedSessionCache(key: string, value: TranscriptParseResult) {
-  hydratedSessionCache.delete(key)
-  hydratedSessionCache.set(key, value)
-  while (hydratedSessionCache.size > MAX_HYDRATED_SESSIONS) {
+  const existing = hydratedSessionCache.get(key)
+  if (existing) {
+    hydratedCacheTotalBytes = Math.max(0, hydratedCacheTotalBytes - existing.approxBytes)
+    hydratedSessionCache.delete(key)
+  }
+  const approxBytes = estimateTranscriptResultBytes(value)
+  // Skip caching a single oversized entry so it cannot exceed the byte budget on its own.
+  if (approxBytes > MAX_HYDRATED_CACHE_BYTES) return
+  hydratedSessionCache.set(key, { value, approxBytes })
+  hydratedCacheTotalBytes += approxBytes
+  while (
+    hydratedSessionCache.size > MAX_HYDRATED_SESSIONS
+    || (hydratedSessionCache.size > 0 && hydratedCacheTotalBytes > MAX_HYDRATED_CACHE_BYTES)
+  ) {
     const oldest = hydratedSessionCache.keys().next().value
     if (oldest === undefined) break
+    const evicted = hydratedSessionCache.get(oldest)
+    if (evicted) hydratedCacheTotalBytes = Math.max(0, hydratedCacheTotalBytes - evicted.approxBytes)
     hydratedSessionCache.delete(oldest)
   }
 }
 
 async function hydrateSessionResult(
   entry: TranscriptParseResult,
-  options: { cache?: boolean } = {},
+  options: {
+    cache?: boolean
+    includeAllMessages?: boolean
+    aroundMessageId?: string
+    aroundTimestamp?: string
+  } = {},
 ): Promise<TranscriptParseResult> {
-  if (entry.contentMode !== 'index' || entry.session.metadataOnly) return entry
+  if (entry.session.metadataOnly) return entry
+  const customWindow = Boolean(options.includeAllMessages || options.aroundMessageId || options.aroundTimestamp)
+  if (entry.contentMode !== 'index' && !customWindow) return entry
 
   const sourcePath = entry.session.id.startsWith('terminal-')
     ? (entry.terminalMetadataPath ?? entry.session.transcriptPath)
     : entry.session.transcriptPath
   if (!sourcePath) return entry
 
-  let cacheKey: string
-  try {
-    const info = await stat(sourcePath)
-    // For terminal logs, include the .ansi.log stamp too so growing logs invalidate cleanly.
-    let logStamp = ''
-    if (entry.session.id.startsWith('terminal-') && entry.session.transcriptPath && entry.session.transcriptPath !== sourcePath) {
-      const logInfo = await stat(entry.session.transcriptPath).catch(() => null)
-      if (logInfo) logStamp = `::${logInfo.size}:${logInfo.mtimeMs}`
+  const allowCache = options.cache !== false && !customWindow
+  let cacheKey = ''
+  if (!customWindow) {
+    try {
+      const info = await stat(sourcePath)
+      // For terminal logs, include the .ansi.log stamp too so growing logs invalidate cleanly.
+      let logStamp = ''
+      if (entry.session.id.startsWith('terminal-') && entry.session.transcriptPath && entry.session.transcriptPath !== sourcePath) {
+        const logInfo = await stat(entry.session.transcriptPath).catch(() => null)
+        if (logInfo) logStamp = `::${logInfo.size}:${logInfo.mtimeMs}`
+      }
+      cacheKey = `${entry.session.id}::${sourcePath}::${info.size}:${info.mtimeMs}${logStamp}`
+      const cached = hydratedSessionCache.get(cacheKey)
+      if (cached) {
+        if (allowCache) setHydratedSessionCache(cacheKey, cached.value)
+        return { ...cached.value, session: { ...cached.value.session, ...entry.session } }
+      }
+    } catch {
+      return entry
     }
-    cacheKey = `${entry.session.id}::${sourcePath}::${info.size}:${info.mtimeMs}${logStamp}`
-    const cached = hydratedSessionCache.get(cacheKey)
-    if (cached) {
-      if (options.cache !== false) setHydratedSessionCache(cacheKey, cached)
-      return { ...cached, session: { ...cached.session, ...entry.session } }
-    }
-  } catch {
-    return entry
-  }
 
-  const pending = hydrationInFlight.get(cacheKey)
-  if (pending) {
-    const hydrated = await pending
-    return { ...hydrated, session: { ...hydrated.session, ...entry.session } }
+    const pending = hydrationInFlight.get(cacheKey)
+    if (pending) {
+      const hydrated = await pending
+      return { ...hydrated, session: { ...hydrated.session, ...entry.session } }
+    }
   }
 
   const run = (async (): Promise<TranscriptParseResult> => {
@@ -1038,7 +1072,11 @@ async function hydrateSessionResult(
       if (entry.session.id.startsWith('terminal-') && entry.terminalMetadataPath) {
         full = await hydrateTerminalLogSession(entry.terminalMetadataPath, parseTranscriptDeps)
       } else if (entry.session.agentKind === 'codex') {
-        full = await parseCodexTranscript(entry.session.transcriptPath, parseTranscriptDeps)
+        full = await parseCodexTranscript(entry.session.transcriptPath, parseTranscriptDeps, {
+          includeAllMessages: options.includeAllMessages,
+          aroundMessageId: options.aroundMessageId,
+          aroundTimestamp: options.aroundTimestamp,
+        })
       } else if (entry.session.agentKind === 'claude' || entry.session.transcriptPath.endsWith('.jsonl')) {
         full = await parseTranscript(
           entry.session.transcriptPath,
@@ -1046,6 +1084,11 @@ async function hydrateSessionResult(
           emptySessionMeta,
           emptyTodoCounts,
           parseTranscriptDeps,
+          {
+            includeAllMessages: options.includeAllMessages,
+            aroundMessageId: options.aroundMessageId,
+            aroundTimestamp: options.aroundTimestamp,
+          },
         )
       }
     } catch {
@@ -1055,24 +1098,33 @@ async function hydrateSessionResult(
     if (!full) return entry
     const hydrated: TranscriptParseResult = {
       ...full,
-      session: { ...full.session, ...entry.session },
+      session: {
+        ...entry.session,
+        ...full.session,
+        title: entry.session.title || full.session.title,
+        workstreamId: entry.session.workstreamId ?? full.session.workstreamId,
+      },
       contentMode: 'full',
       ...(entry.mentionedUuids ? { mentionedUuids: entry.mentionedUuids } : {}),
       ...(entry.terminalMetadataPath ? { terminalMetadataPath: entry.terminalMetadataPath } : {}),
       ...(entry.terminalResumeSessionId ? { terminalResumeSessionId: entry.terminalResumeSessionId } : {}),
       ...(entry.terminalEndedAt ? { terminalEndedAt: entry.terminalEndedAt } : {}),
     }
-    if (options.cache !== false) {
+    if (allowCache && cacheKey) {
       setHydratedSessionCache(cacheKey, hydrated)
     }
     return hydrated
   })()
 
-  hydrationInFlight.set(cacheKey, run)
+  if (!customWindow && cacheKey) {
+    hydrationInFlight.set(cacheKey, run)
+  }
   try {
     return await run
   } finally {
-    if (hydrationInFlight.get(cacheKey) === run) hydrationInFlight.delete(cacheKey)
+    if (!customWindow && cacheKey && hydrationInFlight.get(cacheKey) === run) {
+      hydrationInFlight.delete(cacheKey)
+    }
   }
 }
 
@@ -1115,7 +1167,10 @@ async function hydrateSessionResultsForWorkstream(
   return [...hydrated, ...rest]
 }
 
-async function buildSessionDetail(sessionId: string): Promise<SessionDetail | null> {
+async function buildSessionDetail(
+  sessionId: string,
+  options: { includeAllMessages?: boolean; aroundMessageId?: string; aroundTimestamp?: string } = {},
+): Promise<SessionDetail | null> {
   // A project detail request establishes the generation shown by the renderer.
   // Session details should reuse it even after the short discovery TTL expires;
   // otherwise a large timeline multiplies the same filesystem scan per session.
@@ -1126,14 +1181,20 @@ async function buildSessionDetail(sessionId: string): Promise<SessionDetail | nu
 
   const result = generation.sessionResultById.get(sessionId)
   if (!result) return null
-  const hydrated = await hydrateSessionResult(result)
+  const hydrated = await hydrateSessionResult(result, options)
 
   return {
-    session,
+    session: {
+      ...session,
+      ...(hydrated.historyGap
+        ? { partialHistory: true, omittedMessageCount: hydrated.historyGap.omittedCount }
+        : { partialHistory: undefined, omittedMessageCount: undefined }),
+    },
     artifacts: hydrated.artifacts,
     messages: hydrated.messages,
     relatedClusters: snapshot.clusters.filter((cluster) => cluster.sessionIds.includes(sessionId)),
     candidates: hydrated.candidates,
+    ...(hydrated.historyGap ? { historyGap: hydrated.historyGap } : {}),
   }
 }
 
@@ -1150,33 +1211,59 @@ function makeSnippet(text: string, query: string, radius = 80) {
   return `${prefix}${text.slice(start, end).replace(/\s+/g, ' ')}${suffix}`
 }
 
-async function searchMessages(query: string): Promise<MessageSearchResponse> {
+async function searchMessages(
+  query: string,
+  options: { workstreamId?: string; sessionId?: string } = {},
+): Promise<MessageSearchResponse> {
   const normalized = query.trim()
   if (!normalized) return { query: normalized, results: [] }
 
   const lowerQuery = normalized.toLowerCase()
   const generation = await buildSnapshotGeneration()
-  const ordered = generation.sessionResults
+  let scoped = generation.sessionResults
+  if (options.sessionId) {
+    scoped = scoped.filter((entry) => entry.session.id === options.sessionId)
+  } else if (options.workstreamId) {
+    const project = generation.snapshot.workstreams.find((entry) => entry.id === options.workstreamId)
+    if (!project) return { query: normalized, results: [] }
+    const allowed = new Set(project.sessionIds)
+    scoped = scoped.filter((entry) => allowed.has(entry.session.id))
+  }
+  const ordered = scoped
     .slice()
     .sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt))
 
   const matches: MessageSearchResponse['results'] = []
   for (let start = 0; start < ordered.length; start += 4) {
-    const batch = await Promise.all(
-      ordered.slice(start, start + 4).map((entry) => hydrateSessionResult(entry, { cache: false })),
+    const batchMatches = await Promise.all(
+      ordered.slice(start, start + 4).map(async (entry): Promise<MessageSearchResponse['results']> => {
+        if (entry.session.metadataOnly) return []
+        const transcriptPath = entry.session.transcriptPath
+        if (!entry.session.id.startsWith('terminal-') && transcriptPath && transcriptPath.endsWith('.jsonl')) {
+          if (entry.session.agentKind === 'codex') {
+            return searchCodexTranscriptFile(transcriptPath, entry.session.id, normalized, 40)
+          }
+          if (entry.session.agentKind === 'claude') {
+            return searchClaudeTranscriptFile(transcriptPath, entry.session.id, normalized, 40)
+          }
+        }
+        const hydrated = await hydrateSessionResult(entry, { cache: false })
+        const local: MessageSearchResponse['results'] = []
+        for (const message of hydrated.messages) {
+          if (!message.text.toLowerCase().includes(lowerQuery)) continue
+          local.push({
+            sessionId: hydrated.session.id,
+            messageId: message.id,
+            role: message.role,
+            timestamp: message.timestamp,
+            snippet: makeSnippet(message.text, normalized),
+          })
+          if (local.length >= 40) break
+        }
+        return local
+      }),
     )
-    for (const entry of batch) {
-      for (const message of entry.messages) {
-        if (!message.text.toLowerCase().includes(lowerQuery)) continue
-        matches.push({
-          sessionId: entry.session.id,
-          messageId: message.id,
-          role: message.role,
-          timestamp: message.timestamp,
-          snippet: makeSnippet(message.text, normalized),
-        })
-      }
-    }
+    for (const group of batchMatches) matches.push(...group)
     if (matches.length >= 250) break
   }
 
@@ -1291,13 +1378,15 @@ async function resolveWorkstreamAgyBrainRoots(args: {
     : (workstreamTerminals.some((record) => record.kind === 'agy') || agySessions.length > 0)
       ? await loadAgyWorkspaceResume(agyCacheDir, project.repoRoot)
       : null
+  const ownedAgySessionIds = new Set(agySessions.map((session) => session.id))
   const mapUpdatedAt = Date.parse(workspaceResume?.updatedAt ?? '')
   const currentAgyConversationId = agyTerminal && workspaceResume
     ? (mapUpdatedAt >= Date.parse(agyTerminal.startedAt)
       && mapUpdatedAt <= Date.parse(agyTerminal.lastActivityAt ?? agyTerminal.startedAt) + 25_000
+      && (!repoAgySessionIds.has(workspaceResume.id) || ownedAgySessionIds.has(workspaceResume.id))
       ? workspaceResume.id
       : undefined)
-    : (!agyTerminal && workspaceResume ? workspaceResume.id : undefined)
+    : (!agyTerminal && workspaceResume && ownedAgySessionIds.has(workspaceResume.id) ? workspaceResume.id : undefined)
 
   // Only accept brain UUIDs mentioned in AGY terminal logs if they correspond to a
   // conversation already associated with this repository/workspace.
@@ -2447,6 +2536,7 @@ const server = http.createServer(async (req, res) => {
           project,
           sessionResults: generation.sessionResults,
           terminals: workstreamTerminals,
+          allRunningTerminals: terminalRecords().filter((record) => record.status === 'running'),
           readTerminalLogData: (terminalId, maxBytes) => readTerminalLog(terminalId, maxBytes).data,
           agyBrainRoots,
           enableCodexNarrative: true,
@@ -2684,40 +2774,42 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/lessons/refine' && req.method === 'POST') {
     try {
       const body = await readJsonBody(req)
-      let sessionIds = Array.isArray(body?.sessionIds) ? (body!.sessionIds as string[]) : undefined
+      const requestedSessionIds = Array.isArray(body?.sessionIds)
+        ? (body!.sessionIds as unknown[]).filter((id): id is string => typeof id === 'string')
+        : undefined
       const projectId = typeof body?.projectId === 'string' ? body.projectId : undefined
       const generation = await buildSnapshotGeneration()
-      if (projectId && !sessionIds) {
+      let projectSessionIds: string[] | undefined
+      if (projectId !== undefined) {
         const project = generation.snapshot.workstreams.find((p) => p.id === projectId)
         if (!project) {
           res.writeHead(404, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ error: 'Project not found' }))
           return
         }
-        sessionIds = project.sessionIds
+        projectSessionIds = project.sessionIds
       }
+      const sessionIds = resolveRefineSessionScope({ projectSessionIds, requestedSessionIds })
       const force = Boolean(body?.force)
       const dryRun = Boolean(body?.dryRun)
-      const targetedSessions = generation.sessionResults.filter((entry) => {
-        const hasLessons = (entry.candidateCounts?.lesson ?? entry.session.lessonCount ?? entry.candidates.filter((c) => c.kind === 'lesson').length) > 0
-        if (!hasLessons) return false
-        if (sessionIds && sessionIds.length > 0) return sessionIds.includes(entry.session.id)
-        return true
-      })
-      const sessionResults: TranscriptParseResult[] = []
-      for (let start = 0; start < targetedSessions.length; start += 4) {
-        const batch = await Promise.all(
-          targetedSessions.slice(start, start + 4).map((entry) => hydrateSessionResult(entry)),
-        )
-        sessionResults.push(...batch)
-      }
+      const hydrateSession = (entry: TranscriptParseResult) => hydrateSessionResult(entry, { cache: false })
       if (dryRun) {
-        const preview = await dryRunRefine({ sessionResults, sessionIds, force })
+        const preview = await dryRunRefine({
+          sessionResults: generation.sessionResults,
+          sessionIds,
+          force,
+          hydrateSession,
+        })
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ dryRun: true, preview }))
         return
       }
-      const status = startRefineJob({ sessionResults, sessionIds, force })
+      const status = startRefineJob({
+        sessionResults: generation.sessionResults,
+        sessionIds,
+        force,
+        hydrateSession,
+      })
       res.writeHead(202, { 'content-type': 'application/json' })
       res.end(JSON.stringify(status))
     } catch (error) {
@@ -2752,7 +2844,9 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === '/search/messages') {
     try {
       const query = url.searchParams.get('q') ?? ''
-      const results = await searchMessages(query)
+      const workstreamId = url.searchParams.get('workstreamId')?.trim() || undefined
+      const sessionId = url.searchParams.get('sessionId')?.trim() || undefined
+      const results = await searchMessages(query, { workstreamId, sessionId })
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify(results))
     } catch (error) {
@@ -2889,7 +2983,14 @@ const server = http.createServer(async (req, res) => {
       return
     }
     try {
-      const detail = await buildSessionDetail(sessionId)
+      const includeAllMessages = url.searchParams.get('full') === '1'
+      const aroundMessageId = url.searchParams.get('aroundMessageId')?.trim() || undefined
+      const aroundTimestamp = url.searchParams.get('aroundTimestamp')?.trim() || undefined
+      const detail = await buildSessionDetail(sessionId, {
+        includeAllMessages,
+        aroundMessageId,
+        aroundTimestamp,
+      })
       if (!detail) {
         res.writeHead(404, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ error: 'Session not found' }))

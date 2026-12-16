@@ -134,6 +134,7 @@ declare global {
       getAttention: () => Promise<import('@gogoagent/shared').AttentionItem[]>
       searchMessages: (
         query: string,
+        options?: { workstreamId?: string; sessionId?: string },
       ) => Promise<import('@gogoagent/shared').MessageSearchResponse>
       projects: {
         list: (options?: { archived?: boolean }) => Promise<import('@gogoagent/shared').Project[]>
@@ -142,7 +143,10 @@ declare global {
         suggestTitle: (projectId: string) => Promise<{ name: string; summary: string }>
       }
       sessions: {
-        get: (sessionId: string) => Promise<import('@gogoagent/shared').SessionDetail>
+        get: (
+          sessionId: string,
+          options?: { full?: boolean; aroundMessageId?: string; aroundTimestamp?: string },
+        ) => Promise<import('@gogoagent/shared').SessionDetail>
       }
       files: {
         completeDirectory: (input: string) => Promise<{ input: string; completions: string[]; error?: string }>

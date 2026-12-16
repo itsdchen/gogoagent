@@ -8,6 +8,7 @@ import type {
   ExtractionCandidate,
   HostSessionInfo,
   LinkedInvestigation,
+  MessageSearchResult,
   Project,
   ProjectDetail,
   RefineJobStatus,
@@ -15,6 +16,7 @@ import type {
   RemoteHostProfile,
   RepositoryState,
   SessionDetail,
+  SessionHistoryGap,
   SessionMessageRecord,
   SessionRecord,
   WorkstreamAgentUsageEntry,
@@ -641,6 +643,8 @@ interface TranscriptSection {
   artifacts: ArtifactRecord[]
   candidates: ExtractionCandidate[]
   messages: SessionMessageRecord[]
+  historyGap?: SessionHistoryGap
+  loadingFull?: boolean
 }
 
 interface TranscriptView {
@@ -651,6 +655,13 @@ interface TranscriptView {
   pendingSessions?: SessionRecord[]
   loadingSessions?: boolean
   loadError?: string
+  focusMessageId?: string
+  scope?: { workstreamId?: string; sessionId?: string }
+  remoteSearchQuery?: string
+  remoteSearchScopeKey?: string
+  remoteSearchResults?: MessageSearchResult[]
+  remoteSearching?: boolean
+  remoteSearchError?: string
 }
 
 interface TimelineLoadTask {
@@ -7499,6 +7510,7 @@ function renderTranscriptDialog() {
   let remainingMessages = transcriptVisibleMessageLimit
   let matchedMessageCount = 0
   let renderedMessageCount = 0
+  const loadedMatchedIds = new Set<string>()
   const sectionHtml: string[] = []
   for (const section of activeTranscript.sections) {
       if (section.session.metadataOnly) {
@@ -7510,24 +7522,59 @@ function renderTranscriptDialog() {
       const matchingMessages = query
         ? section.messages.filter((message) => message.text.toLowerCase().includes(lowerQuery))
         : section.messages
+      for (const m of matchingMessages) loadedMatchedIds.add(m.id)
       matchedMessageCount += matchingMessages.length
       const messages = matchingMessages.slice(0, Math.max(0, remainingMessages))
       remainingMessages -= messages.length
       renderedMessageCount += messages.length
-      if (!messages.length) continue
+      const gap = section.historyGap
+      if (!messages.length && !gap) continue
       const commandArtifacts = section.artifacts
         .filter((artifact) => artifact.kind === 'command' || artifact.kind === 'tool_call')
         .slice(0, 8)
       const candidateChips = section.candidates
         .filter((candidate) => candidate.kind !== 'summary')
         .slice(0, 6)
+      const gapBannerHtml = gap
+        ? `<div class="transcript-gap-banner">
+            <span class="meta">${
+              gap.oversized
+                ? 'Partial history: large transcript showing partial window. Search to open any matching message.'
+                : `${gap.omittedCount} middle message${gap.omittedCount === 1 ? '' : 's'} hidden (${section.messages.length} of ${gap.totalCount} loaded).`
+            }</span>
+            ${
+              gap.canLoadFull
+                ? `<button class="secondary-button small-button transcript-load-gap" type="button" data-load-gap-session="${esc(section.session.id)}"${section.loadingFull ? ' disabled' : ''}>${section.loadingFull ? 'Loading hidden messages…' : `Load ${gap.omittedCount} hidden messages`}</button>`
+                : ''
+            }
+          </div>`
+        : ''
+      const renderMsgHtml = (message: SessionMessageRecord) => `
+        <article class="transcript-message${activeTranscript?.focusMessageId === message.id ? ' focused-match' : ''}" data-message-id="${esc(message.id)}">
+          <div class="transcript-message-meta">
+            <span class="role-chip role-${esc(message.role)}">${esc(message.role)}</span>
+            <span>${esc(message.timestamp)}</span>
+          </div>
+          <pre>${highlight(message.text, query)}</pre>
+        </article>
+      `
+      let messagesHtml = ''
+      if (!query && gap && gap.afterIndex > 0 && gap.afterIndex <= messages.length) {
+        messagesHtml = [
+          ...messages.slice(0, gap.afterIndex).map(renderMsgHtml),
+          gapBannerHtml,
+          ...messages.slice(gap.afterIndex).map(renderMsgHtml),
+        ].join('')
+      } else {
+        messagesHtml = `${gapBannerHtml}${messages.map(renderMsgHtml).join('')}`
+      }
 
       sectionHtml.push(`
-        <section class="transcript-session">
+        <section class="transcript-session" data-transcript-session-id="${esc(section.session.id)}">
           <header class="transcript-session-header">
             <div>
               <h3>${esc(section.session.title || section.session.id)}</h3>
-              <p class="meta">${esc(fmtDateRange(section.session.startedAt, section.session.updatedAt))} · ${section.session.messageCount} msgs · ${section.session.toolCallCount} tools · ${fmtNumber(section.session.tokenCount)} tokens</p>
+              <p class="meta">${esc(fmtDateRange(section.session.startedAt, section.session.updatedAt))} · ${section.session.messageCount} msgs · ${section.session.toolCallCount} tools · ${fmtNumber(section.session.tokenCount)} tokens${section.session.partialHistory ? ' · partial history' : ''}</p>
             </div>
             <span class="badge subtle">${esc(section.session.gitBranch ?? 'no branch')}</span>
           </header>
@@ -7542,19 +7589,47 @@ function renderTranscriptDialog() {
               : ''
           }
           <div class="transcript-messages">
-            ${messages.map((message) => `
-              <article class="transcript-message">
-                <div class="transcript-message-meta">
-                  <span class="role-chip role-${esc(message.role)}">${esc(message.role)}</span>
-                  <span>${esc(message.timestamp)}</span>
-                </div>
-                <pre>${highlight(message.text, query)}</pre>
-              </article>
-            `).join('')}
+            ${messagesHtml}
           </div>
         </section>
       `)
   }
+
+  const remoteHits = query && activeTranscript.remoteSearchQuery === query && activeTranscript.remoteSearchResults
+    ? activeTranscript.remoteSearchResults.filter((hit) => !loadedMatchedIds.has(hit.messageId))
+    : []
+  const remoteSearchHtml = query && (activeTranscript.remoteSearching || remoteHits.length > 0 || activeTranscript.remoteSearchError)
+    ? `<section class="transcript-full-search" data-full-search-query="${esc(query)}">
+        <div class="transcript-full-search-header">
+          <span class="eyebrow">Full transcript matches${remoteHits.length ? ` (${remoteHits.length})` : ''}</span>
+          ${activeTranscript.remoteSearching ? '<span class="meta">Searching full underlying transcripts…</span>' : ''}
+        </div>
+        ${activeTranscript.remoteSearchError ? `<p class="meta transcript-load-error">${esc(activeTranscript.remoteSearchError)}</p>` : ''}
+        ${
+          remoteHits.length > 0
+            ? `<div class="transcript-messages">
+                ${remoteHits.map((hit) => `
+                  <article class="transcript-message transcript-search-hit" data-search-hit-id="${esc(hit.messageId)}">
+                    <div class="transcript-message-meta">
+                      <span class="role-chip role-${esc(hit.role)}">${esc(hit.role)}</span>
+                      <span>${esc(hit.timestamp)}</span>
+                      ${hit.inGap ? '<span class="badge subtle">Hidden history</span>' : ''}
+                      <button
+                        type="button"
+                        class="secondary-button small-button transcript-open-search-hit"
+                        data-search-session-id="${esc(hit.sessionId)}"
+                        data-search-message-id="${esc(hit.messageId)}"
+                        data-search-timestamp="${esc(hit.timestamp)}"
+                      >Open at message</button>
+                    </div>
+                    <pre>${highlight(hit.snippet, query)}</pre>
+                  </article>
+                `).join('')}
+              </div>`
+            : ''
+        }
+      </section>`
+    : ''
 
   const controls = [
     renderedMessageCount < matchedMessageCount
@@ -7564,16 +7639,17 @@ function renderTranscriptDialog() {
       ? `<button class="secondary-button transcript-load-more-sessions" type="button"${activeTranscript.loadingSessions ? ' disabled' : ''}>${activeTranscript.loadingSessions ? 'Loading sessions...' : `Load ${Math.min(TRANSCRIPT_SESSION_PAGE_SIZE, pendingSessionCount)} more sessions`}</button>`
       : '',
   ].filter(Boolean).join('')
-  const empty = activeTranscript.loadingSessions
-    ? '<p class="empty">Loading transcript sessions...</p>'
+  const empty = activeTranscript.loadingSessions || activeTranscript.remoteSearching
+    ? '<p class="empty">Searching transcript history…</p>'
     : query
-      ? '<p class="empty">No messages in the loaded sessions match this search.</p>'
+      ? '<p class="empty">No messages match this search.</p>'
       : '<p class="empty">No transcript messages loaded.</p>'
   const error = activeTranscript.loadError
     ? `<p class="meta transcript-load-error">${esc(activeTranscript.loadError)}</p>`
     : ''
+  const combinedSections = [remoteSearchHtml, sectionHtml.join('')].filter(Boolean).join('')
   transcriptBody.innerHTML = [
-    sectionHtml.join('') || empty,
+    combinedSections || empty,
     error,
     controls ? `<div class="transcript-pagination"><span class="meta">Showing ${renderedMessageCount} of ${matchedMessageCount} matching loaded messages.</span><div class="button-row">${controls}</div></div>` : '',
   ].join('')
@@ -7602,6 +7678,7 @@ async function loadMoreTranscriptSessions(count = TRANSCRIPT_SESSION_PAGE_SIZE) 
     artifacts: detail.artifacts,
     candidates: detail.candidates,
     messages: detail.messages,
+    historyGap: detail.historyGap,
   })))
   view.sections.sort((a, b) => a.session.startedAt.localeCompare(b.session.startedAt))
   view.pendingSessions = view.pendingSessions.slice(batch.length)
@@ -7609,6 +7686,65 @@ async function loadMoreTranscriptSessions(count = TRANSCRIPT_SESSION_PAGE_SIZE) 
   if (failureCount > 0) view.loadError = `${failureCount} transcript session${failureCount === 1 ? '' : 's'} failed to load.`
   view.loadingSessions = false
   renderTranscriptDialog()
+}
+
+let transcriptRemoteSearchSeq = 0
+
+function transcriptSearchScopeKey(scope: TranscriptView['scope']): string {
+  if (!scope) return ''
+  return `${scope.workstreamId ?? ''}::${scope.sessionId ?? ''}`
+}
+
+async function runTranscriptFullSearch(view: TranscriptView, rawQuery: string) {
+  const query = rawQuery.trim()
+  const scopeKey = transcriptSearchScopeKey(view.scope)
+  if (!query || !view.scope) {
+    view.remoteSearchQuery = undefined
+    view.remoteSearchScopeKey = undefined
+    view.remoteSearchResults = undefined
+    view.remoteSearching = false
+    view.remoteSearchError = undefined
+    if (activeTranscript === view) renderTranscriptDialog()
+    return
+  }
+  const hasIncompleteHistory =
+    view.sections.some((section) => Boolean(section.historyGap || section.session.partialHistory))
+    || (view.pendingSessions?.length ?? 0) > 0
+  if (!hasIncompleteHistory) {
+    view.remoteSearchQuery = undefined
+    view.remoteSearchScopeKey = undefined
+    view.remoteSearchResults = undefined
+    view.remoteSearching = false
+    view.remoteSearchError = undefined
+    return
+  }
+  if (
+    view.remoteSearchQuery === query
+    && view.remoteSearchScopeKey === scopeKey
+    && (view.remoteSearching || view.remoteSearchResults !== undefined)
+  ) {
+    return
+  }
+  const seq = ++transcriptRemoteSearchSeq
+  view.remoteSearchQuery = query
+  view.remoteSearchScopeKey = scopeKey
+  view.remoteSearching = true
+  view.remoteSearchError = undefined
+  if (activeTranscript === view) renderTranscriptDialog()
+  try {
+    const response = await window.gogoagent.searchMessages(query, view.scope)
+    if (activeTranscript !== view || seq !== transcriptRemoteSearchSeq || transcriptSearch.value.trim() !== query) return
+    view.remoteSearchQuery = query
+    view.remoteSearchScopeKey = scopeKey
+    view.remoteSearchResults = response.results
+    view.remoteSearching = false
+    renderTranscriptDialog()
+  } catch (error) {
+    if (activeTranscript !== view || seq !== transcriptRemoteSearchSeq) return
+    view.remoteSearching = false
+    view.remoteSearchError = `Full-transcript search failed: ${(error as Error).message}`
+    renderTranscriptDialog()
+  }
 }
 
 async function loadAllTranscriptSessionsForSearch() {
@@ -7628,16 +7764,58 @@ async function loadAllTranscriptSessionsForSearch() {
   if (activeTranscript === view) renderTranscriptDialog()
 }
 
-async function openSessionTranscript(sessionId: string) {
+async function loadFullTranscriptGapForSection(sessionId: string) {
+  const view = activeTranscript
+  if (!view) return
+  const section = view.sections.find((s) => s.session.id === sessionId)
+  if (!section || section.loadingFull) return
+  section.loadingFull = true
+  renderTranscriptDialog()
+  try {
+    const fullDetail = await window.gogoagent.sessions.get(sessionId, { full: true })
+    if (activeTranscript !== view) return
+    section.session = fullDetail.session
+    section.artifacts = fullDetail.artifacts
+    section.candidates = fullDetail.candidates
+    section.messages = fullDetail.messages
+    section.historyGap = fullDetail.historyGap
+    if (transcriptVisibleMessageLimit < fullDetail.messages.length) {
+      transcriptVisibleMessageLimit = Math.min(fullDetail.messages.length, Math.max(transcriptVisibleMessageLimit, 250))
+    }
+  } catch (error) {
+    if (activeTranscript === view) {
+      view.loadError = `Could not load full session history: ${(error as Error).message}`
+    }
+  } finally {
+    section.loadingFull = false
+    if (activeTranscript === view) renderTranscriptDialog()
+  }
+}
+
+async function openSessionTranscript(
+  sessionId: string,
+  options?: { messageId?: string; timestamp?: string; query?: string },
+) {
   const requestVersion = ++transcriptRequestVersion
   resetTranscriptPagination()
-  transcriptSearch.value = ''
+  transcriptSearch.value = options?.query ?? ''
   activeTranscript = null
   transcriptBody.innerHTML = '<p class="empty">Loading transcript…</p>'
   if (!transcriptDialog.open) transcriptDialog.showModal()
   try {
-    const detail = await getSessionDetail(sessionId)
+    const detail = options?.messageId || options?.timestamp
+      ? await window.gogoagent.sessions.get(sessionId, {
+          aroundMessageId: options.messageId,
+          aroundTimestamp: options.timestamp,
+        })
+      : await getSessionDetail(sessionId)
     if (requestVersion !== transcriptRequestVersion || !transcriptDialog.open) return
+    const focusIndex = options?.messageId
+      ? detail.messages.findIndex((m) => m.id === options.messageId)
+      : -1
+    if (focusIndex >= 0 && focusIndex + 20 > transcriptVisibleMessageLimit) {
+      transcriptVisibleMessageLimit = focusIndex + 20
+    }
     activeTranscript = {
       title: detail.session.title || detail.session.id,
       subtitle: 'Session transcript',
@@ -7647,9 +7825,16 @@ async function openSessionTranscript(sessionId: string) {
         artifacts: detail.artifacts,
         candidates: detail.candidates,
         messages: detail.messages,
+        historyGap: detail.historyGap,
       }],
+      focusMessageId: options?.messageId,
+      scope: { sessionId: detail.session.id },
     }
     renderTranscriptDialog()
+    if (options?.messageId) {
+      const targetEl = transcriptBody.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(options.messageId)}"]`)
+      targetEl?.scrollIntoView({ block: 'center' })
+    }
   } catch (error) {
     if (requestVersion !== transcriptRequestVersion || !transcriptDialog.open) return
     transcriptTitle.textContent = 'Transcript failed to load'
@@ -7673,6 +7858,7 @@ async function openWorkstreamTranscript() {
     meta: `${currentDetail.project.repoRoot} · ${sessions.length} session${sessions.length === 1 ? '' : 's'} · ${fmtDateRange(currentDetail.project.firstStartedAt, currentDetail.project.lastUpdatedAt)}`,
     sections: [],
     pendingSessions: sessions,
+    scope: { workstreamId: currentDetail.project.id },
   }
   renderTranscriptDialog()
   await loadMoreTranscriptSessions()
@@ -8728,9 +8914,19 @@ transcriptSearch.addEventListener('input', () => {
   if (transcriptSearchTimer !== null) window.clearTimeout(transcriptSearchTimer)
   transcriptSearchTimer = window.setTimeout(() => {
     transcriptSearchTimer = null
-    if (transcriptSearch.value.trim() && (activeTranscript?.pendingSessions?.length ?? 0) > 0) {
-      void loadAllTranscriptSessionsForSearch()
-      return
+    const query = transcriptSearch.value.trim()
+    if (query && activeTranscript) {
+      void runTranscriptFullSearch(activeTranscript, query)
+      if ((activeTranscript.pendingSessions?.length ?? 0) > 0) {
+        void loadAllTranscriptSessionsForSearch()
+        return
+      }
+    } else if (activeTranscript) {
+      activeTranscript.remoteSearchQuery = undefined
+      activeTranscript.remoteSearchScopeKey = undefined
+      activeTranscript.remoteSearchResults = undefined
+      activeTranscript.remoteSearching = false
+      activeTranscript.remoteSearchError = undefined
     }
     renderTranscriptDialog()
   }, TRANSCRIPT_SEARCH_DEBOUNCE_MS)
@@ -8745,6 +8941,20 @@ transcriptBody.addEventListener('click', (event) => {
   }
   if (target.closest('.transcript-load-more-sessions')) {
     void loadMoreTranscriptSessions()
+    return
+  }
+  const openHitBtn = target.closest<HTMLButtonElement>('.transcript-open-search-hit')
+  if (openHitBtn?.dataset.searchSessionId && openHitBtn.dataset.searchMessageId) {
+    void openSessionTranscript(openHitBtn.dataset.searchSessionId, {
+      messageId: openHitBtn.dataset.searchMessageId,
+      timestamp: openHitBtn.dataset.searchTimestamp || undefined,
+      query: transcriptSearch.value.trim() || undefined,
+    })
+    return
+  }
+  const gapBtn = target.closest<HTMLButtonElement>('.transcript-load-gap')
+  if (gapBtn?.dataset.loadGapSession) {
+    void loadFullTranscriptGapForSection(gapBtn.dataset.loadGapSession)
   }
 })
 copyTranscriptButton.addEventListener('click', () => void copyTranscript())

@@ -20,6 +20,7 @@
     "test:workstream-document": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && node scripts/workstream-document-smoke.mjs",
     "test:workstream-files": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && corepack pnpm --filter @gogoagent/desktop build && node scripts/workstream-files-smoke.mjs",
     "test:cross-check": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && corepack pnpm --filter @gogoagent/desktop build && node scripts/cross-check-smoke.mjs",
+    "test:review-2026-12-16": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && corepack pnpm --filter @gogoagent/desktop build && node scripts/review-2026-12-16-smoke.mjs",
     "test:agy-sessions": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/sidecar build && node scripts/agy-sessions-smoke.mjs",
     "test:decision-prompt": "node --experimental-strip-types scripts/decision-prompt-smoke.mjs",
     "test:launcher-port": "node scripts/launcher-port-smoke.mjs",

@@ -2401,3 +2401,39 @@ mark {
     height: 92vh;
   }
 }
+
+.transcript-gap-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem 0.75rem;
+  margin: 0.45rem 0;
+  padding: 0.5rem 0.7rem;
+  border: 1px dashed var(--border-strong);
+  border-radius: 7px;
+  background: rgba(110, 168, 255, 0.06);
+}
+.transcript-message.focused-match {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(110, 168, 255, 0.22);
+}
+.transcript-full-search {
+  display: grid;
+  gap: 0.55rem;
+  margin-bottom: 0.9rem;
+  padding: 0.7rem 0.85rem;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: rgba(110, 168, 255, 0.05);
+}
+.transcript-full-search-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+.transcript-open-search-hit {
+  margin-left: auto;
+}

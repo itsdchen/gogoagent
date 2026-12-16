@@ -250,7 +250,7 @@ ipcMain.handle('gogoagent:hosts:stop-move', () => {
 ipcMain.handle('gogoagent:hosts:project-move', async (event, input: unknown) => {
   if (process.env.GOGOAGENT_REMOTE_ATTACH === '1') throw new Error('Move projects from a local window.')
   if (!input || typeof input !== 'object') throw new Error('Select a workstream.')
-  const { workstreamId, fingerprint, scope, hostId, target, include = [], acceptOmittedGit } = input as Record<string, unknown>
+  const { workstreamId, fingerprint, scope, hostId, target, include = [], acceptOmittedGit, selfContainedGit } = input as Record<string, unknown>
   if (typeof workstreamId !== 'string' || !workstreamId) throw new Error('Select a workstream.')
   let request: object = { workstreamId }
   if (scope !== undefined) {
@@ -259,8 +259,16 @@ ipcMain.handle('gogoagent:hosts:project-move', async (event, input: unknown) => 
         typeof target !== 'string' || !target.trim() || target.length > 1024) throw new Error('Check the transfer settings.')
     const host = (await listRemoteHostProfiles()).find(entry => entry.id === hostId)
     if (!host) throw new Error('Choose a saved desktop.')
-    request = { workstreamId, fingerprint, scope, host, target: target.trim(), acceptOmittedGit: acceptOmittedGit === true,
-      include: include.map(({ path, fingerprint }) => ({ path, fingerprint })) }
+    request = {
+      workstreamId,
+      fingerprint,
+      scope,
+      host,
+      target: target.trim(),
+      acceptOmittedGit: acceptOmittedGit === true,
+      selfContainedGit: selfContainedGit === true,
+      include: include.map(({ path, fingerprint }) => ({ path, fingerprint })),
+    }
   }
   if (projectWorker) throw new Error('A project scan or transfer is already in progress.')
   return new Promise((resolve, reject) => {

@@ -897,6 +897,11 @@
             <p class="meta error" role="alert" id="move-git-sensitive"></p>
             <label class="settings-checkbox"><input type="checkbox" id="move-omit-git" /><span>Move working files without the affected Git history and staging area</span></label>
           </div>
+          <div id="move-external-git-warning" class="move-git-warning" hidden>
+            <p class="meta error" role="alert" id="move-external-git-message"></p>
+            <label class="settings-checkbox"><input type="radio" name="externalGitMode" value="self-contained" id="move-self-contained-git" checked /><span id="move-self-contained-git-label">Copy shared Git objects into a self-contained desktop repository</span></label>
+            <label class="settings-checkbox"><input type="radio" name="externalGitMode" value="omit" id="move-omit-external-git" /><span>Omit the affected Git history and move working files only</span></label>
+          </div>
           <div id="move-options">
             <label><input type="radio" name="scope" value="code" checked />Code &amp; working files<strong id="move-code-size"></strong></label>
             <label><input type="radio" name="scope" value="all" />Include datasets &amp; large files<strong id="move-all-size"></strong></label>

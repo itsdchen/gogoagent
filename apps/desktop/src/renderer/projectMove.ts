@@ -38,6 +38,8 @@ export function setupProjectMoves(ui: {
   const close = get('move-close')
   const open = get('move-open')
   const omitGit = get<HTMLInputElement>('move-omit-git')
+  const selfContainedGit = get<HTMLInputElement>('move-self-contained-git')
+  const omitExternalGit = get<HTMLInputElement>('move-omit-external-git')
   let links = readLinks()
   window.addEventListener('storage', event => {
     if (event.key !== linksKey) return
@@ -128,9 +130,23 @@ export function setupProjectMoves(ui: {
     status.textContent = text
   }
 
+  function nonAlternateOmittedGit(plan: ProjectMovePreview | undefined) {
+    return (plan?.omittedGit ?? []).filter(repo => repo.reason !== 'alternates')
+  }
+
+  function hasMissingExternalAlternates(plan: ProjectMovePreview | undefined) {
+    return (plan?.externalGit ?? []).some(repo => (repo.missingAlternates?.length ?? 0) > 0)
+  }
+
+  function wantsSelfContainedGit(plan: ProjectMovePreview | undefined) {
+    return Boolean(plan?.externalGit?.length) && !hasMissingExternalAlternates(plan) && selfContainedGit.checked
+  }
+
   function updateSubmit() {
+    const needsOmitConfirm = nonAlternateOmittedGit(preview).length > 0
+      || (Boolean(preview?.externalGit?.length) && !wantsSelfContainedGit(preview) && !omitExternalGit.checked)
     submit.disabled = busy || scanning || !preview || preview.running > 0 || !host.value || !target.value.trim() ||
-      (preview.omittedGit.length > 0 && !omitGit.checked)
+      (needsOmitConfirm && !omitGit.checked)
   }
 
   async function loadHosts() {
@@ -162,12 +178,28 @@ export function setupProjectMoves(ui: {
       ' · ' + files.toLocaleString() + ' files · ' + ui.bytes(code + data) + ' total' +
       (dataFiles ? ' · ' + ui.bytes(data) + ' in likely datasets and large files' : '')
     omitGit.checked = false
-    get('move-git-warning').hidden = !plan.omittedGit.length
-    if (plan.omittedGit.length) {
-      const paths = plan.omittedGit.flatMap(repo => repo.files)
+    const sensitiveOrLinkedOmitted = nonAlternateOmittedGit(plan)
+    get('move-git-warning').hidden = !sensitiveOrLinkedOmitted.length
+    if (sensitiveOrLinkedOmitted.length) {
+      const paths = sensitiveOrLinkedOmitted.flatMap(repo => repo.files.length ? repo.files : [repo.path])
       const names = paths.slice(0, 3).join(', ') + (paths.length > 3 ? ' and ' + (paths.length - 3) + ' more' : '')
-      get('move-git-sensitive').textContent = 'Git stores potentially sensitive files including ' + names +
+      get('move-git-sensitive').textContent = 'Git stores potentially sensitive files or linked metadata including ' + names +
         '. The affected Git folders will stay on this machine. Unstaging alone can leave copies in Git.'
+    }
+    const extRepos = plan.externalGit ?? []
+    const missingAlt = hasMissingExternalAlternates(plan)
+    get('move-external-git-warning').hidden = !extRepos.length
+    if (extRepos.length) {
+      const extBytes = extRepos.reduce((sum, repo) => sum + repo.bytes, 0)
+      const extNames = extRepos.map(repo => repo.path).slice(0, 3).join(', ')
+      get('move-external-git-message').textContent = missingAlt
+        ? 'Shared Git metadata (' + extNames + ') references an external object store that is currently missing on this machine. Its Git history will be omitted.'
+        : 'Shared Git metadata (' + extNames + ') depends on an external object store on this machine. Choose a self-contained copy so Git history stays readable when this laptop is offline, or omit Git history.'
+      selfContainedGit.disabled = missingAlt
+      selfContainedGit.checked = !missingAlt
+      omitExternalGit.checked = missingAlt
+      get('move-self-contained-git-label').textContent = 'Copy shared Git objects into a self-contained desktop repository' +
+        (extBytes > 0 ? ' (+' + ui.bytes(extBytes) + ')' : '')
     }
     get('move-all-size').textContent = ui.bytes(code + data)
     get('move-options').hidden = !dataFiles
@@ -247,7 +279,13 @@ export function setupProjectMoves(ui: {
     get('move-breakdown').textContent = [
       members.length > 1 ? members.map(m => m.name).join(', ') + '.' : '',
       git ? 'Git accounts for ' + ui.bytes(git) + '.' : '',
-      ...plan.omittedGit.map(repo => 'Leaving ' + repo.path + ' here because Git tracks ' + repo.files.join(', ') + '.'),
+      ...plan.omittedGit.map(repo =>
+        repo.reason === 'alternates'
+          ? 'Shared Git metadata ' + repo.path + ' relies on an external object store.'
+          : repo.reason === 'linked'
+            ? 'Leaving linked Git metadata ' + repo.path + ' on this machine.'
+            : 'Leaving ' + repo.path + ' here because Git tracks ' + repo.files.join(', ') + '.',
+      ),
       dataFiles ? 'Unchecked items stay out of the desktop working tree.' : '',
       'Environment templates such as .env.example travel with the project.',
     ].filter(Boolean).join(' ')
@@ -310,6 +348,8 @@ export function setupProjectMoves(ui: {
     get('hosts-toggle').click()
   }
   omitGit.onchange = updateSubmit
+  selfContainedGit.onchange = updateSubmit
+  omitExternalGit.onchange = updateSubmit
   host.onchange = updateSubmit
   target.oninput = updateSubmit
   scan.onclick = () => void scanProject()
@@ -358,8 +398,17 @@ export function setupProjectMoves(ui: {
     })
     try {
       await ui.save(plan.members.map(m => m.id))
+      const useSelfContained = wantsSelfContainedGit(plan)
+      const acceptOmitted = omitGit.checked || (Boolean(plan.externalGit?.length) && omitExternalGit.checked && nonAlternateOmittedGit(plan).length === 0)
       const result = await api.moveProject({
-        workstreamId: id, fingerprint, hostId, target: target.value, scope, include, acceptOmittedGit: omitGit.checked,
+        workstreamId: id,
+        fingerprint,
+        hostId,
+        target: target.value,
+        scope,
+        include,
+        acceptOmittedGit: acceptOmitted,
+        selfContainedGit: useSelfContained,
       })
       const next = new Map(links)
       for (const entry of result.moved) next.set(entry.id, { hostId, label, remoteId: entry.remoteId, root: plan.root })
