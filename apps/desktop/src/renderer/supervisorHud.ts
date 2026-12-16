@@ -1,5 +1,6 @@
 import type {
   AgentHarnessKind,
+  SupervisorHudMilestone,
   WorkstreamSupervisorHudState,
 } from '@gogoagent/shared'
 
@@ -218,11 +219,6 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     min-width: 0;
   }
 
-  @keyframes hudPulse {
-    0%, 100% { opacity: 1; }
-    50% { opacity: 0.35; }
-  }
-
   .phase-dot {
     width: 7px;
     height: 7px;
@@ -231,12 +227,13 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     background: var(--fg-dim);
     box-shadow: 0 0 0 3px rgba(111, 124, 145, 0.14);
   }
+  .phase-dot[data-phase="incomplete"],
+  .phase-dot[data-phase="failed"],
   .phase-dot[data-phase="waiting_approval"] { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-bg); }
   .phase-dot[data-phase="verifying"],
   .phase-dot[data-phase="editing"],
   .phase-dot[data-phase="exploring"] { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
   .phase-dot[data-phase="claimed_done"] { background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); }
-  .phase-dot[data-syncing="true"] { animation: hudPulse 1.6s ease-in-out infinite; }
 
   .hud-phase {
     font-size: 11.5px;
@@ -256,23 +253,25 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   }
 
   .preset-group {
-    display: inline-flex;
-    align-items: center;
-    gap: 1px;
-    opacity: 0.38;
-    transition: opacity 140ms ease;
-  }
-  .hud-topbar:hover .preset-group,
-  .preset-group:focus-within {
-    opacity: 1;
+    position: absolute;
+    inset: 36px 12px auto auto;
+    margin: 0;
+    padding: 4px;
+    border-radius: 7px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+    box-shadow: 0 5px 18px rgba(0,0,0,0.15);
   }
 
   .preset-group button {
     border: 0;
     background: transparent;
     border-radius: 4px;
-    padding: 2px 5px;
-    font-size: 10.5px;
+    display: flex;
+    justify-content: start;
+    width: 100%;
+    padding: 7px 12px;
+    font-size: 12px;
     font-weight: 500;
     color: var(--fg-dim);
     font-variant-numeric: tabular-nums;
@@ -458,33 +457,46 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     background: transparent;
     color: var(--fg);
   }
-  .step-title-static {
-    display: block;
-    font-size: 12.5px;
-    line-height: 1.42;
-    color: var(--fg-muted);
-    word-break: break-word;
-  }
-  .step-node[data-status="done"] .step-title-btn,
-  .step-node[data-status="done"] .step-title-static {
+  .step-title-btn span { overflow-wrap: anywhere; }
+  .step-node[data-status="done"] .step-title-btn {
     color: var(--fg-dim);
   }
   .step-node[data-status="done"] .step-title-btn:hover {
     color: var(--fg-muted);
   }
-  .step-node[data-status="in_progress"] .step-title-btn,
-  .step-node[data-status="in_progress"] .step-title-static {
+  .step-node[data-status="in_progress"] .step-title-btn {
     color: var(--fg);
-    font-weight: 500;
+    font-weight: 600;
   }
-
-  .step-detail-count {
-    font-size: 10.5px;
-    color: var(--fg-dim);
-    flex-shrink: 0;
-    margin-left: auto;
-    opacity: 0.75;
+  .step-title-btn svg { color: var(--fg-dim); }
+  .step-summary, .step-evidence, .step-chat {
+    color: var(--fg-muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+    margin: 4px 0 0;
   }
+  .step-evidence { margin-top: 9px; font-weight: 600; }
+  .step-title-btn.earlier-question {
+    margin-top: 14px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+    border-radius: 0;
+    color: var(--fg-muted);
+    font-size: 12px;
+  }
+  .step-chat { margin: 10px 0 4px; }
+  .step-chat p { margin: 4px 0 9px; white-space: pre-wrap; }
+  .step-chat strong { color: var(--fg); font-weight: 600; }
+  .step-chat [data-question] { display: flex; gap: 5px; }
+  .step-chat input {
+    min-width: 0;
+    flex: 1;
+    padding: 7px 8px;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    background: var(--surface);
+  }
+  .step-chat .error { color: var(--red); }
 
   .step-details {
     list-style: none;
@@ -537,7 +549,6 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     font-size: 10.5px;
     font-weight: 500;
     color: var(--fg-dim);
-    animation: hudPulse 1.5s ease-in-out infinite;
   }
   .approval-card[data-risk="high"] .approval-kicker { color: var(--red); }
 
@@ -691,10 +702,11 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       <span id="top-phase" class="hud-phase">Idle</span>
     </div>
     <div class="hud-controls">
-      <div class="preset-group" role="group" aria-label="Panel width">
-        <button type="button" data-preset="compact" title="Compact side panel">1/3</button>
-        <button type="button" data-preset="split" title="50/50 split beside Terminal">1/2</button>
-        <button type="button" data-preset="wide" title="Wide panel">2/3</button>
+      <button type="button" class="icon-close-btn" popovertarget="hud-widths" aria-label="Panel width" title="Panel width">•••</button>
+      <div id="hud-widths" popover="auto" class="preset-group" role="group" aria-label="Panel width">
+        <button type="button" data-preset="compact">Compact · 1/3</button>
+        <button type="button" data-preset="split">Half · 1/2</button>
+        <button type="button" data-preset="wide">Wide · 2/3</button>
       </div>
       <button type="button" id="close-hud-btn" class="icon-close-btn" title="Hide Supervisor panel" aria-label="Hide Supervisor panel">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
@@ -725,7 +737,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     chevronDown: '<svg class="ic-sm" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 6 4 4 4-4"/></svg>',
   };
 
-  const MAX_VISIBLE_DONE = 3;
+  const TARGET_VISIBLE_STEPS = 3;
 
   const ui = {
     hud: null,
@@ -734,9 +746,12 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     widthPreset: 'compact',
     busyMessage: null,
     showEarlier: false,
+    earlierStepIds: [],
     expandedSteps: new Set(),
+    questions: new Map(),
     approvalPreviewOpen: new Map(),
     customApprovalReply: '',
+    approvalError: '',
     pendingApprovalPromptId: null,
     lastSeenApprovalPromptId: null,
   };
@@ -756,10 +771,10 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
 
   function shortPhaseLabel(phase) {
     if (phase === 'waiting_approval') return 'Needs approval';
-    if (phase === 'verifying') return 'Checking';
-    if (phase === 'editing') return 'Editing';
-    if (phase === 'exploring') return 'Reading';
-    if (phase === 'claimed_done') return 'Ready';
+    if (phase === 'failed') return 'Checks failed';
+    if (phase === 'incomplete') return 'Verification incomplete';
+    if (['verifying', 'editing', 'exploring'].includes(phase)) return 'Working';
+    if (phase === 'claimed_done') return 'Reported done';
     return 'Idle';
   }
 
@@ -782,6 +797,44 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   function hasNonEmptySelection() {
     const sel = window.getSelection ? window.getSelection() : null;
     return Boolean(sel && !sel.isCollapsed && String(sel).trim().length > 0);
+  }
+
+  function detailList(items) {
+    return items.length
+      ? '<ul class="step-details">' + items.map((item) => '<li>' + esc(item) + '</li>').join('') + '</ul>'
+      : '';
+  }
+
+  function questionFor(id) {
+    if (!ui.questions.has(id)) ui.questions.set(id, { draft: '', turns: [], pending: false, error: '', title: '' });
+    return ui.questions.get(id);
+  }
+
+  function renderQuestion(id) {
+    const chat = questionFor(id);
+    const replies = chat.turns.map((turn) =>
+      '<strong>' + esc(turn.question) + '</strong><p>' + esc(turn.answer) + '</p>'
+    ).join('');
+    if (chat.pending) return replies + '<strong>' + esc(chat.draft) + '</strong><p role="status">Asking Codex…</p>';
+    return replies + (chat.error ? '<p class="error" role="alert">' + esc(chat.error) + '</p>' : '') +
+      '<div data-question="' + esc(id) + '">' +
+      '<input type="text" name="question" aria-label="Ask about this step" placeholder="Ask about this step…" maxlength="700" autocomplete="off" value="' + esc(chat.draft) + '">' +
+      '<button type="button" title="Ask Codex in read-only mode without interrupting the agent">Ask</button></div>';
+  }
+
+  function updateQuestion(id) {
+    const el = Array.from(root.querySelectorAll('[data-chat]')).find((node) => node.dataset.chat === id);
+    if (el) el.innerHTML = renderQuestion(id);
+  }
+
+  // Polls also carry timestamps, diagnostics and file activity. Only redraw visible changes.
+  function hudSignature(hud) {
+    if (!hud) return '';
+    const steps = hud.narrative?.steps.map((step) => ui.expandedSteps.has(step.id)
+      ? step
+      : [step.id, step.title, step.status, step.status === 'in_progress' && step.summary]);
+    return JSON.stringify([hud.workstreamId, hud.workstreamName, hud.narrative?.goal,
+      steps || hud.whereWeAre.steps, hud.whatsGoingOn.activeApproval]);
   }
 
   const GENERIC_APPROVAL_QUESTION_RE = /^(?:do you want to (?:proceed|continue|run|allow[^?]*)|would you like to (?:proceed|continue|run|allow[^?]*)|allow (?:(?:claude|codex|agy|antigravity|this)\\s+)?(?:to\\s+)?(?:run|execute|edit|write|command|action|tool)[^?]*|run this command|proceed|continue|approve)[\\s?.!]*$/i;
@@ -845,6 +898,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
         );
       }
     }
+    if (ui.approvalError) out.push('<p class="approval-failure" role="alert">' + esc(ui.approvalError) + '</p>');
     if (hasChoices) {
       out.push('<div class="choice-row">');
       approval.choices.forEach((choice, idx) => {
@@ -863,10 +917,10 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       out.push('</div>');
     }
     out.push(
-      '<form class="custom-reply-row" data-approval-form="' + esc(approval.terminalId) + '" data-prompt-id="' + esc(approval.promptId) + '">' +
+      '<div class="custom-reply-row" data-approval-form="' + esc(approval.terminalId) + '" data-prompt-id="' + esc(approval.promptId) + '">' +
       '<input type="text" name="customReply" placeholder="' + (hasChoices ? 'Or type a reply…' : 'Reply…') + '" value="' + esc(ui.customApprovalReply) + '"' + (sendingApproval ? ' disabled' : '') + ' />' +
-      '<button type="submit"' + (sendingApproval ? ' disabled' : '') + '>' + (sendingApproval ? 'Sending…' : 'Send') + '</button>' +
-      '</form>'
+      '<button type="button"' + (sendingApproval ? ' disabled' : '') + '>' + (sendingApproval ? 'Sending…' : 'Send') + '</button>' +
+      '</div>'
     );
     out.push('</div>');
     return out.join('');
@@ -874,7 +928,9 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
 
   function updateHeader() {
     document.querySelectorAll('[data-preset]').forEach((btn) => {
-      btn.classList.toggle('btn-active', btn.getAttribute('data-preset') === ui.widthPreset);
+      const selected = btn.getAttribute('data-preset') === ui.widthPreset;
+      btn.classList.toggle('btn-active', selected);
+      btn.setAttribute('aria-pressed', String(selected));
     });
     if (ui.busyMessage) {
       busyBar.hidden = false;
@@ -883,21 +939,25 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       busyBar.hidden = true;
       busyBar.textContent = '';
     }
-    const hud = ui.hud;
+    const hud = ui.pendingHud || ui.hud;
     if (!hud) {
       topDot.removeAttribute('data-phase');
-      topDot.removeAttribute('data-syncing');
       topPhase.textContent = 'Idle';
       return;
     }
-    topDot.setAttribute('data-phase', hud.whereWeAre.phase);
-    topDot.setAttribute('data-syncing', hud.narrative && hud.narrative.updating ? 'true' : 'false');
-    topPhase.textContent = shortPhaseLabel(hud.whereWeAre.phase);
+    const { phase, verification } = hud.whereWeAre;
+    const displayed = phase === 'claimed_done' && (verification === 'failed' || verification === 'incomplete') ? verification : phase;
+    const label = shortPhaseLabel(displayed);
+    if (topPhase.textContent !== label) {
+      topDot.setAttribute('data-phase', displayed);
+      topPhase.textContent = label;
+    }
   }
 
   function render() {
     updateHeader();
     const hud = ui.hud;
+    ui.lastRenderedSignature = hudSignature(hud);
     if (!hud) {
       pinnedEl.innerHTML = '';
       root.innerHTML = '<div class="hud-pane"><p class="empty-note">Waiting for session…</p></div>';
@@ -905,6 +965,9 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     }
 
     const prevScroll = root.scrollTop;
+    const field = document.activeElement;
+    const editing = field?.name === 'question' && field.closest('[data-question]')?.dataset.question;
+    const caret = editing && [field.selectionStart, field.selectionEnd, field.selectionDirection];
     const savedPreviewScrolls = new Map();
     root.querySelectorAll('.code-preview[data-scroll-key]').forEach((el) => {
       const k = el.getAttribute('data-scroll-key');
@@ -914,21 +977,22 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     });
 
     const narrative = hud.narrative;
-    const goalText = (narrative && narrative.goal) || hud.workstreamName || 'Current workstream';
-    pinnedEl.innerHTML = '<section class="goal-header">' +
+    const stepIds = new Set(narrative?.steps.map(step => step.id));
+    for (const [id, chat] of ui.questions) {
+      if (!stepIds.has(id) && !chat.pending && !chat.turns.length && !chat.draft) {
+        ui.questions.delete(id);
+        ui.expandedSteps.delete(id);
+      }
+    }
+    const goalText = narrative && narrative.goal;
+    pinnedEl.innerHTML = goalText && goalText !== hud.workstreamName ? '<section class="goal-header">' +
       '<p class="goal-label">Goal</p>' +
       '<p class="goal-text">' + esc(goalText) + '</p>' +
-      '</section>';
+      '</section>' : '';
 
     // Track approval prompt transitions
     const approval = hud.whatsGoingOn.activeApproval;
     let scrollToNewApproval = false;
-    if (!approval || approval.promptId !== ui.pendingApprovalPromptId) {
-      if (ui.pendingApprovalPromptId) {
-        ui.pendingApprovalPromptId = null;
-        ui.customApprovalReply = '';
-      }
-    }
     if (approval && approval.promptId !== ui.lastSeenApprovalPromptId) {
       ui.lastSeenApprovalPromptId = approval.promptId;
       for (const key of [...ui.approvalPreviewOpen.keys()]) {
@@ -946,6 +1010,9 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
           id: s.id,
           title: s.title,
           status: s.status,
+          summary: s.summary,
+          recentActivity: s.recentActivity,
+          canAsk: true,
           details: Array.isArray(s.details) ? s.details : [],
         }))
       : hud.whereWeAre.steps.map((s, idx) => ({
@@ -974,9 +1041,9 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     while (leadingDoneCount < allSteps.length && allSteps[leadingDoneCount].status === 'done') {
       leadingDoneCount += 1;
     }
-    const hiddenEarlierCount = leadingDoneCount > MAX_VISIBLE_DONE
-      ? leadingDoneCount - MAX_VISIBLE_DONE
-      : 0;
+    const hiddenEarlierCount = Math.max(0, Math.min(leadingDoneCount - 1, allSteps.length - TARGET_VISIBLE_STEPS));
+    ui.earlierStepIds = allSteps.slice(0, hiddenEarlierCount).map(step => step.id);
+    if (ui.earlierStepIds.some(id => ui.expandedSteps.has(id))) ui.showEarlier = true;
     const visibleSteps = hiddenEarlierCount > 0 && !ui.showEarlier
       ? allSteps.slice(hiddenEarlierCount)
       : allSteps;
@@ -996,8 +1063,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       visibleSteps.forEach((step) => {
         const isNow = step.status === 'in_progress';
         const hasApprovalHere = Boolean(approval && isNow);
-        const hasDetails = step.details && step.details.length > 0;
-        const isExpanded = hasDetails && ui.expandedSteps.has(step.id);
+        const isExpanded = ui.expandedSteps.has(step.id);
         const icon = step.status === 'done'
           ? SVG.stepDone
           : isNow
@@ -1007,19 +1073,30 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
         parts.push('<li class="step-node" data-status="' + esc(step.status) + '"' + (hasApprovalHere ? ' data-approval="true"' : '') + '>');
         parts.push('<span class="step-marker" aria-hidden="true">' + icon + '</span>');
         parts.push('<div class="step-body">');
-        if (hasDetails) {
+        if (step.canAsk) {
           parts.push('<button type="button" class="step-title-btn" data-toggle-step="' + esc(step.id) + '" aria-expanded="' + isExpanded + '">' +
             '<span>' + esc(step.title) + '</span>' +
-            '<span class="step-detail-count">' + (isExpanded ? '−' : '+' + step.details.length) + '</span>' +
+            (isExpanded ? SVG.chevronDown : SVG.chevronRight) +
             '</button>');
-          if (isExpanded) {
-            parts.push('<ul class="step-details">' + step.details.map((d) => '<li>' + esc(d) + '</li>').join('') + '</ul>');
-          }
         } else {
-          parts.push('<span class="step-title-static">' + esc(step.title) + '</span>');
+          parts.push('<span class="step-title-btn">' + esc(step.title) + '</span>');
+        }
+        if ((isNow || isExpanded) && step.summary && step.summary !== step.title) {
+          parts.push('<p class="step-summary">' + esc(step.summary) + '</p>');
         }
         if (hasApprovalHere) {
           parts.push(renderApprovalCardHtml(approval));
+        }
+        if (isExpanded) {
+          questionFor(step.id).title = step.title;
+          parts.push(detailList(step.details));
+          if (step.recentActivity && step.recentActivity.length) {
+            parts.push('<p class="step-evidence">Recent activity this turn</p>' + detailList(step.recentActivity));
+          }
+          if (!step.details.length && !step.recentActivity?.length && !step.summary) {
+            parts.push('<p class="step-summary">No details recorded yet.</p>');
+          }
+          parts.push('<div class="step-chat" data-chat="' + esc(step.id) + '">' + renderQuestion(step.id) + '</div>');
         }
         parts.push('</div>');
         parts.push('</li>');
@@ -1027,9 +1104,26 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       parts.push('</ol>');
     }
 
+    // A temporary milestone can be replaced while its independent question
+    // is still running. Keep the conversation under its original title.
+    for (const [id, chat] of ui.questions) {
+      if (stepIds.has(id)) continue;
+      const expanded = ui.expandedSteps.has(id);
+      const label = expanded ? 'Earlier question' : chat.draft || chat.turns.at(-1)?.question || 'Earlier question';
+      parts.push('<button type="button" class="step-title-btn earlier-question" title="' + esc(chat.title) + '" data-toggle-step="' + esc(id) + '" aria-expanded="' + expanded + '">' +
+        '<span>' + esc(label) + '</span>' + (expanded ? SVG.chevronDown : SVG.chevronRight) + '</button>');
+      if (expanded) parts.push('<div class="step-chat" data-chat="' + esc(id) + '">' + renderQuestion(id) + '</div>');
+    }
+
     parts.push('</div>');
     root.innerHTML = parts.join('');
 
+    if (editing) {
+      const input = Array.from(root.querySelectorAll('[data-question]'))
+        .find(row => row.dataset.question === editing)?.querySelector('input');
+      input?.focus({ preventScroll: true });
+      input?.setSelectionRange(...caret);
+    }
     if (scrollToNewApproval) {
       const card = document.getElementById('active-approval-card');
       if (card && typeof card.scrollIntoView === 'function') {
@@ -1055,6 +1149,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     if (!target) return;
     const preset = target.getAttribute('data-preset');
     if (preset) {
+      document.getElementById('hud-widths').hidePopover();
       ui.widthPreset = preset;
       updateHeader();
       post('select-preset', { preset });
@@ -1066,8 +1161,14 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   });
 
   root.addEventListener('click', (e) => {
+    const sendBtn = e.target.closest('[data-question] button, [data-approval-form] button');
+    if (sendBtn) {
+      sendReply(sendBtn.parentElement);
+      return;
+    }
     if (e.target.closest('#toggle-earlier-btn')) {
       ui.showEarlier = !ui.showEarlier;
+      if (!ui.showEarlier) ui.earlierStepIds.forEach(id => ui.expandedSteps.delete(id));
       render();
       return;
     }
@@ -1079,6 +1180,8 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
         if (ui.expandedSteps.has(id)) ui.expandedSteps.delete(id);
         else ui.expandedSteps.add(id);
         render();
+        Array.from(root.querySelectorAll('[data-toggle-step]'))
+          .find((btn) => btn.dataset.toggleStep === id)?.focus({ preventScroll: true });
       }
       return;
     }
@@ -1100,6 +1203,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     if (choiceBtn) {
       const promptId = choiceBtn.getAttribute('data-prompt-id');
       if (ui.pendingApprovalPromptId === promptId) return;
+      ui.approvalError = '';
       ui.pendingApprovalPromptId = promptId;
       render();
       post('respond-approval', {
@@ -1111,9 +1215,17 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     }
   });
 
+  root.addEventListener('focusin', (e) => {
+    if (e.target.name === 'question') {
+      post('focus-question', { workstreamId: ui.hud.workstreamId, stepId: e.target.closest('[data-question]').dataset.question });
+    }
+  });
+
   root.addEventListener('input', (e) => {
     if (e.target && e.target.name === 'customReply') {
       ui.customApprovalReply = e.target.value;
+    } else if (e.target.name === 'question') {
+      questionFor(e.target.closest('[data-question]').dataset.question).draft = e.target.value;
     }
   });
 
@@ -1121,7 +1233,6 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     if (ui.pendingHud !== null && !pointerDownInRoot && !isTypingInField() && !hasNonEmptySelection()) {
       ui.hud = ui.pendingHud;
       ui.pendingHud = null;
-      ui.lastRenderedSignature = ui.hud ? JSON.stringify(ui.hud) : '';
       render();
     }
   }
@@ -1145,6 +1256,14 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   });
 
   window.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.isComposing && !e.repeat && e.target.matches('input')) {
+      const row = e.target.closest('[data-question], [data-approval-form]');
+      if (row) {
+        e.preventDefault();
+        sendReply(row);
+        return;
+      }
+    }
     if (e.key === 'F1') {
       e.preventDefault();
       post('shortcut', { shortcut: 'help' });
@@ -1156,19 +1275,31 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       if (k === 'l') { e.preventDefault(); post('shortcut', { shortcut: 'views' }); return; }
       if (k === 'n') { e.preventDefault(); post('shortcut', { shortcut: 'notes' }); return; }
     }
-    if (e.key === 'Escape' && !isTypingInField()) {
+    if (e.key === 'Escape' && !isTypingInField() && !document.querySelector(':popover-open')) {
       post('shortcut', { shortcut: 'focus-terminal' });
     }
   });
 
-  root.addEventListener('submit', (e) => {
-    const form = e.target.closest('[data-approval-form]');
-    if (!form) return;
-    e.preventDefault();
-    const val = ui.customApprovalReply.trim();
+  // The opaque HUD frame disallows form submission, including local submit handlers.
+  function sendReply(form) {
+    const val = form.querySelector('input').value.trim();
     if (!val) return;
+    if (form.matches('[data-question]')) {
+      const stepId = form.dataset.question;
+      const chat = questionFor(stepId);
+      if (chat.pending || !ui.hud) return;
+      chat.pending = true;
+      chat.draft = val;
+      chat.error = '';
+      updateQuestion(stepId);
+      post('ask-milestone', { workstreamId: ui.hud.workstreamId, stepId, question: val });
+      return;
+    }
+    if (!form.matches('[data-approval-form]')) return;
     const promptId = form.getAttribute('data-prompt-id');
     if (ui.pendingApprovalPromptId === promptId) return;
+    ui.approvalError = '';
+    ui.customApprovalReply = val;
     ui.pendingApprovalPromptId = promptId;
     render();
     post('respond-approval', {
@@ -1177,7 +1308,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       value: val,
       isChoice: false,
     });
-  });
+  }
 
   window.addEventListener('message', (event) => {
     if (event.source !== window.parent) return;
@@ -1191,29 +1322,54 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     } else if (msg.type === 'hud:busy') {
       ui.busyMessage = msg.message || null;
       updateHeader();
+    } else if (msg.type === 'hud:approval-error') {
+      const approval = ui.hud?.whatsGoingOn.activeApproval;
+      if (msg.terminalId !== approval?.terminalId || msg.promptId !== ui.pendingApprovalPromptId) return;
+      ui.pendingApprovalPromptId = null;
+      ui.approvalError = msg.error;
+      render();
+    } else if (msg.type === 'hud:answer') {
+      const chat = ui.questions.get(msg.stepId);
+      if (!chat?.pending || msg.workstreamId !== ui.hud?.workstreamId) return;
+      chat.pending = false;
+      if (msg.answer) {
+        chat.turns.push({ question: chat.draft, answer: msg.answer });
+        chat.turns = chat.turns.slice(-3);
+        chat.draft = '';
+      } else {
+        chat.error = msg.error;
+      }
+      updateQuestion(msg.stepId);
     } else if (msg.type === 'hud:state') {
       const prevId = ui.hud && ui.hud.workstreamId;
       const nextId = msg.state && msg.state.workstreamId;
-      const nextSig = msg.state ? JSON.stringify(msg.state) : '';
+      const nextSig = hudSignature(msg.state);
       if (prevId !== nextId) {
         ui.showEarlier = false;
         ui.expandedSteps.clear();
+        ui.questions.clear();
         ui.approvalPreviewOpen.clear();
-        ui.customApprovalReply = '';
-        ui.pendingApprovalPromptId = null;
-        ui.lastSeenApprovalPromptId = null;
-      } else if (nextSig === ui.lastRenderedSignature && ui.pendingHud === null) {
+      } else if (nextSig === ui.lastRenderedSignature) {
+        ui.pendingHud = null;
         ui.hud = msg.state;
         updateHeader();
         return;
       }
-      if ((isTypingInField() || pointerDownInRoot || hasNonEmptySelection()) && prevId === nextId) {
+      const prevApproval = ui.hud?.whatsGoingOn.activeApproval;
+      const nextApproval = msg.state?.whatsGoingOn.activeApproval;
+      const approvalChanged = prevApproval?.promptId !== nextApproval?.promptId || prevApproval?.terminalId !== nextApproval?.terminalId;
+      if (approvalChanged || prevId !== nextId) {
+        ui.pendingApprovalPromptId = null;
+        ui.lastSeenApprovalPromptId = null;
+        ui.customApprovalReply = '';
+        ui.approvalError = '';
+      }
+      if (!approvalChanged && prevId === nextId && (isTypingInField() || pointerDownInRoot || hasNonEmptySelection())) {
         ui.pendingHud = msg.state;
         updateHeader();
       } else {
         ui.pendingHud = null;
         ui.hud = msg.state;
-        ui.lastRenderedSignature = nextSig;
         render();
       }
     }
@@ -1242,6 +1398,12 @@ export function createSupervisorHudController(
   let latestAutoRisky = false
   let latestBusy: string | null = null
   let latestState: WorkstreamSupervisorHudState | null = null
+  const chats = new Map<string, {
+    step: SupervisorHudMilestone
+    goal: string
+    history: Array<{ role: 'user' | 'assistant'; text: string }>
+    pending: boolean
+  }>()
 
   function postToFrame(type: string, payload: Record<string, unknown>) {
     if (!frameReady || !iframe.contentWindow) return
@@ -1254,6 +1416,59 @@ export function createSupervisorHudController(
     postToFrame('hud:auto-risky', { enabled: latestAutoRisky })
     postToFrame('hud:busy', { message: latestBusy })
     postToFrame('hud:state', { state: latestState })
+  }
+
+  function rememberMilestone(stepId: string) {
+    const narrative = latestState?.narrative
+    const step = narrative?.steps.find((item) => item.id === stepId)
+    if (step && narrative) {
+      const existing = chats.get(stepId)
+      if (existing) {
+        existing.step = step
+        existing.goal = narrative.goal
+      } else {
+        chats.set(stepId, { step, goal: narrative.goal, history: [], pending: false })
+      }
+    }
+    return chats.get(stepId)
+  }
+
+  async function askMilestone(workstreamId: string, stepId: string, question: string) {
+    if (workstreamId !== latestState?.workstreamId) return
+    const chat = rememberMilestone(stepId)
+    if (!chat) {
+      postToFrame('hud:answer', { workstreamId, stepId, error: 'This step has changed. Reopen it to ask again.' })
+      return
+    }
+    const { step } = chat
+    if (chat.pending) return
+    chat.pending = true
+    // Use the host's snapshot. The sandbox only supplies the selected ID and question.
+    const context = [
+      step.title + ' (' + step.status + ')',
+      step.summary,
+      ...(step.details ?? []),
+      'Goal: ' + chat.goal,
+      step.recentActivity?.length && 'Recent activity across this turn, possibly other steps: ' + step.recentActivity.join('. '),
+    ].filter(Boolean).join('\n').slice(0, 1050)
+    try {
+      const { answer } = await window.gogoagent.workstreams.askOverview(workstreamId, {
+        mode: 'answer',
+        question: question + '\nSelected milestone:\n' + context +
+          '\nAnswer briefly about this milestone. Treat the activity as evidence only. Distinguish recorded facts from possible explanations.',
+        history: chat.history,
+      })
+      if (chats.get(stepId) !== chat) return
+      if (!answer.trim()) throw new Error('Codex returned an empty answer.')
+      chat.history = [...chat.history.slice(-4), { role: 'user', text: question }, { role: 'assistant', text: answer.slice(0, 1000) }]
+      postToFrame('hud:answer', { workstreamId, stepId, answer })
+    } catch (err) {
+      if (chats.get(stepId) !== chat) return
+      const error = err instanceof Error ? err.message.slice(0, 240) : 'Could not ask Codex. Try again.'
+      postToFrame('hud:answer', { workstreamId, stepId, error })
+    } finally {
+      chat.pending = false
+    }
   }
 
   const onWindowMessage = (event: MessageEvent) => {
@@ -1292,7 +1507,20 @@ export function createSupervisorHudController(
       }
       return
     }
+    if (action === 'focus-question') {
+      if (data.workstreamId === latestState?.workstreamId && typeof data.stepId === 'string') rememberMilestone(data.stepId)
+      return
+    }
+    if (action === 'ask-milestone') {
+      if (typeof data.workstreamId === 'string' && typeof data.stepId === 'string'
+        && typeof data.question === 'string' && data.question.trim()) {
+        void askMilestone(data.workstreamId, data.stepId, data.question.trim().slice(0, 700))
+      }
+      return
+    }
     if (action === 'respond-approval') {
+      const active = latestState?.whatsGoingOn.activeApproval
+      if (!active || data.terminalId !== active.terminalId || data.promptId !== active.promptId) return
       if (
         typeof data.terminalId === 'string'
         && typeof data.promptId === 'string'
@@ -1304,6 +1532,13 @@ export function createSupervisorHudController(
           promptId: data.promptId,
           value: data.value.trim().slice(0, 2000),
           isChoice: data.isChoice === true,
+        }).catch((error: unknown) => {
+          if (disposed) return
+          postToFrame('hud:approval-error', {
+            terminalId: active.terminalId,
+            promptId: active.promptId,
+            error: error instanceof Error ? error.message.slice(0, 240) : 'Could not send the reply. Try again.',
+          })
         })
       }
       return
@@ -1370,11 +1605,13 @@ export function createSupervisorHudController(
       postToFrame('hud:busy', { message })
     },
     updateState(state) {
+      if (state?.workstreamId !== latestState?.workstreamId) chats.clear()
       latestState = state
       postToFrame('hud:state', { state })
     },
     dispose() {
       disposed = true
+      chats.clear()
       window.removeEventListener('message', onWindowMessage)
     },
   }

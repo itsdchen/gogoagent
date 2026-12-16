@@ -15,6 +15,12 @@ export function stableId(prefix: string, value: string) {
   return `${prefix}-${hash}`
 }
 
+// The lightweight transcript index keeps 400 normalized characters per opener.
+// Leave room for truncation and keep the prompt itself out of terminal metadata.
+export function launchPromptKey(text: string) {
+  return createHash('sha256').update(text.replace(/\s+/g, ' ').trim().slice(0, 350)).digest('hex')
+}
+
 export function slugName(value: string) {
   const trimmed = value.trim()
   if (!trimmed) return 'Unknown'

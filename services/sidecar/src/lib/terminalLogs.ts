@@ -4,7 +4,6 @@ import path from 'node:path'
 import type { ArtifactEvidence, ArtifactKind, ArtifactRecord, SessionMessageRecord } from '@gogoagent/shared'
 import {
   compactTranscriptParseResult,
-  extractMentionedUuidsFromText,
   type ParseTranscriptDeps,
   type TranscriptParseResult,
 } from './parseTranscript.js'
@@ -24,9 +23,11 @@ interface TerminalLogMetadata {
   workstreamId?: string
   gitBranch?: string
   resumeSessionId?: string
+  promptKey?: string
   command?: string
   status?: 'running' | 'exited'
   userInteracted?: boolean
+  retainedSource?: boolean
   exitCode?: number
   startedAt?: string
   lastActivityAt?: string
@@ -181,7 +182,6 @@ async function parseTerminalLogFile(
   const log = await readLogTail(logPath, logInfo)
   const updatedAt = metadata.endedAt ?? metadata.lastActivityAt ?? metadata.startedAt!
   const messages = chunkTerminalMessages(sessionId, log.text, updatedAt)
-  const mentionedUuids = extractMentionedUuidsFromText(log.text)
   // A persisted log only proves that a terminal existed. The sidecar
   // process that owned it may have exited without updating metadata, so
   // live status is applied later from the in-memory terminal registry.
@@ -231,9 +231,10 @@ async function parseTerminalLogFile(
     messages,
     candidates: [],
     contentMode: 'full',
-    mentionedUuids: mentionedUuids.length ? mentionedUuids : undefined,
     terminalMetadataPath: metadataPath,
     terminalResumeSessionId: metadata.resumeSessionId,
+    terminalPromptKey: metadata.promptKey,
+    terminalDraft: metadata.userInteracted === false,
     terminalEndedAt: metadata.endedAt,
   }
 }
@@ -274,7 +275,7 @@ export async function loadTerminalLogSessions(
             ? cached.metadata
             : safeJsonParse<TerminalLogMetadata>(await readFile(metadataPath, 'utf8'))
           if (!metadata?.id || !metadata.cwd || !metadata.startedAt || !metadata.logPath) return null
-          if (metadata.userInteracted === false) return null
+          if (metadata.userInteracted === false && !metadata.retainedSource) return null
 
           // Legacy metadata can point at its old app directory. Prefer the log
           // that sits beside the copied metadata so imported history is portable.

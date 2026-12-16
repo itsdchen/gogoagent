@@ -16,9 +16,15 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
 
 - Read a clean timeline of messages, tool calls, and touched files instead of
   scrolling through raw terminal output.
-- See when an agent is waiting for input and jump straight to its terminal.
-- Work from a prioritized **Needs you** inbox that explains whether an agent
-  is waiting, finished, or blocked.
+- See each workstream once in the desktop sidebar. A green dot means a live
+  agent or shell, amber means it needs input, and gray means inactive. Hover
+  over an amber dot to preview the question when available, or click the dot
+  to open the waiting terminal.
+- Click a workstream title to rename it. Open **…** in the header to view
+  the transcript, copy context, focus the terminal, or archive the workstream.
+- Open **…** beside **Workstreams** to improve names or turn automatic document
+  updates on or off for all workstreams. The sidebar leaves out the `main`
+  branch. The full branch name stays in the workstream header.
 - Keep a durable goal, current state, blocker, next action, and last
   verification handoff on each workstream. The desktop brief distinguishes
   saved notes from recent transcript evidence and flags newer activity.
@@ -33,6 +39,11 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
   are collapsed below the article and show only fields you saved. Use the
   separate chat to ask about the workstream or review a proposed edit beside
   the current text. Reader, Activity, and Terminal have their own tabs.
+- In **Terminal**, the **HUD** shows the goal and recent milestones. Expand a
+  milestone to see recorded actions, file changes, and checks immediately.
+  **Ask** starts a separate read-only Codex call using the selected milestone
+  and workstream history. It leaves the running agent alone. Follow-up questions
+  stay with that milestone while you have the workstream open.
 - Read workspace files and agent docs in the read-only **Reader** tab (open via
   `Ctrl/Cmd+Shift+L`, recent docs list, **Open file by path**, or right-clicking
   a selected path in a terminal). Markdown renders with clickable links,
@@ -51,15 +62,18 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
   `./remote_start.sh` or the footer **Host** switcher, and migrate existing
   projects to it by right-clicking a local workstream and choosing **Move to desktop**.
 - Press Ctrl/Cmd+Shift+P to search workstreams. The picker and sidebar put
-  **Pinned** workstreams in your saved order, followed by **Waiting** for input,
-  **Running**, and **Recent**. In the picker, Alt+P toggles a pin and Alt+↑/↓
-  moves it. Pinned sidebar cards also have arrow buttons. Pin order syncs through
-  the sidecar.
+  live workstreams ahead of inactive ones. Pins come first within each group.
+  Other live workstreams appear newest first by the time their first terminal
+  opened. Output and prompts leave that order in place until the last terminal
+  exits. Other inactive workstreams follow in order of last activity. Use Alt+P
+  in the picker to toggle a pin and Alt+↑/↓ or the sidebar arrows to move it
+  within its group. Pin order syncs through the sidecar.
 - Press Ctrl/Cmd+Shift+L to switch between **Overview**, **Terminal**, **Reader**,
   **Activity**, individual terminals, and files in the current workstream.
-  Switching tabs keeps your scroll position. The last open tab for each
-  workstream stays on this desktop. Both pickers work while a terminal has
-  focus. Use the arrow keys and Enter to select an item. Press F1 for help.
+  The desktop remembers your scroll position per workstream and tab while
+  the window is open. The last open tab for each workstream stays on this
+  desktop. Both pickers work while a terminal has focus. Use the arrow keys
+  and Enter to select an item. Press F1 for help.
 - Catch up from a short **Since your last visit** list of current attention,
   saved updates, and recent source-linked activity. Subtle color markers identify
   each kind of item; Activity holds the longer history.
@@ -70,10 +84,15 @@ doesn't disappear into a pile of terminal tabs. From a workstream, you can:
   Findings in the child article can be proposed back to the parent article.
 - Carry a short, reviewable memory handoff between Claude Code and Codex
   instead of pasting the whole transcript.
-- Resume the latest Claude, Codex, or Antigravity CLI conversation from the
-  workstream header, or choose an older session from Activity, after reviewing
-  the handoff and current Git state. The header also opens a running agent.
-  The **Terminal** tab holds the other agent and shell controls.
+- Return to **Terminal** to resume a saved Claude, Codex, or Antigravity CLI
+  conversation. With no tabs open, the latest conversation for each agent
+  appears with its title and last activity. Expand **Earlier conversations**
+  to choose an older session. With a tab open, select **Resume** beside
+  **+ Terminal** for the same list. A terminal log alone cannot restore a
+  conversation. The workstream header and Activity also offer resume actions.
+- Use **+ Terminal** to start a shell or open an agent. Open **…** next to **End** or
+  **Close** to copy the log, review context for pasting, or read the most
+  recent document when available.
 - Continue a discovered Claude, Codex, or Antigravity CLI session from the paired phone UI after
   reviewing its workstream state and current repository; see shared new-since-
   last-view markers across phone and desktop.
@@ -239,7 +258,7 @@ their original host.
 ### 4. Send context to a project already on the desktop
 
 For an existing checkout, including linked Git worktrees or projects with
-submodules, use **Send to remote** in the workstream header
+submodules, open **…** in the workstream header and choose **Send to remote**
 (or run `./remote_copy.sh`):
 
 ```bash

@@ -766,9 +766,38 @@ function parseCodexTail(lines: string[], transcriptPath: string, repoRoot: strin
   let steps: SupervisorHudStep[] = []
   let updatedAt = ''
   let currentPrompt: string | undefined
-  let latestReply: string | undefined
   let seq = 0
   const callById = new Map<string, LiveSessionEvent>()
+  // exec_command can yield repeatedly. A write_stdin poll has its own call ID,
+  // but its result belongs to the command that opened the process session.
+  const commandBySession = new Map<string, string>()
+  const pollById = new Map<string, string>()
+  let lastPollAt = ''
+
+  function recordUserMessage(text: string, at: string) {
+    const prompt = scrubSingleLine(text, 520)
+    const previous = events.at(-1)
+    if (previous?.kind === 'user_prompt' && previous.text === prompt) return
+    currentPrompt = scrubSingleLine(text, 200)
+    callById.clear()
+    commandBySession.clear()
+    pollById.clear()
+    lastPollAt = ''
+    events.push({ seq: ++seq, at, kind: 'user_prompt', text: prompt })
+  }
+
+  function recordAssistantMessage(text: string, phase: unknown, at: string) {
+    // Codex can emit both an event and a response item for one message.
+    // Commentary is a progress report, even if it mentions a completed task.
+    const previous = events.at(-1)
+    const progress = phase === 'commentary'
+    if (previous?.text === text && (previous.kind === 'assistant_reply' || previous.kind === 'assistant_note')) {
+      if (progress) previous.kind = 'assistant_note'
+      else if (phase === 'final_answer') previous.kind = 'assistant_reply'
+      return
+    }
+    events.push({ seq: ++seq, at, kind: progress ? 'assistant_note' : 'assistant_reply', text })
+  }
 
   for (const line of lines) {
     let row: Record<string, unknown>
@@ -787,12 +816,10 @@ function parseCodexTail(lines: string[], transcriptPath: string, repoRoot: strin
       if (pt === 'user_message' && typeof payload.message === 'string') {
         const txt = payload.message.trim()
         if (txt && !txt.startsWith('<environment_context>') && !txt.startsWith('# AGENTS.md')) {
-          currentPrompt = scrubSingleLine(txt, 200)
-          events.push({ seq: ++seq, at: ts, kind: 'user_prompt', text: scrubSingleLine(txt, 520) })
+          recordUserMessage(txt, ts)
         }
       } else if (pt === 'agent_message' && typeof payload.message === 'string' && payload.message.trim()) {
-        latestReply = payload.message.trim()
-        events.push({ seq: ++seq, at: ts, kind: 'assistant_reply', text: latestReply })
+        recordAssistantMessage(payload.message.trim(), payload.phase, ts)
       } else if (pt === 'agent_reasoning' && typeof payload.text === 'string' && payload.text.trim()) {
         const cleaned = scrubSingleLine(payload.text, 420)
         if (cleaned && (events.at(-1)?.kind !== 'thinking' || events.at(-1)?.text !== cleaned)) {
@@ -833,15 +860,9 @@ function parseCodexTail(lines: string[], transcriptPath: string, repoRoot: strin
         .trim()
       if (!txt || txt.startsWith('<environment_context>') || txt.startsWith('# AGENTS.md') || txt.startsWith('<permissions')) continue
       if (role === 'user') {
-        currentPrompt = scrubSingleLine(txt, 200)
-        if (events.at(-1)?.kind !== 'user_prompt') {
-          events.push({ seq: ++seq, at: ts, kind: 'user_prompt', text: scrubSingleLine(txt, 520) })
-        }
+        recordUserMessage(txt, ts)
       } else if (role === 'assistant') {
-        latestReply = txt
-        if (events.at(-1)?.kind !== 'assistant_reply') {
-          events.push({ seq: ++seq, at: ts, kind: 'assistant_reply', text: txt })
-        }
+        recordAssistantMessage(txt, payload.phase, ts)
       }
     } else if (pt === 'function_call' || pt === 'custom_tool_call') {
       const callId = typeof payload.call_id === 'string' ? payload.call_id : `codex-${seq}`
@@ -853,6 +874,15 @@ function parseCodexTail(lines: string[], transcriptPath: string, repoRoot: strin
         if (maybe && typeof maybe === 'object' && !Array.isArray(maybe)) parsedObj = maybe as Record<string, unknown>
       } catch {
         parsedObj = null
+      }
+
+      if (toolName === 'write_stdin' && parsedObj?.session_id != null) {
+        const sessionId = String(parsedObj.session_id)
+        if (commandBySession.has(sessionId)) {
+          pollById.set(callId, sessionId)
+          lastPollAt = ts
+          continue
+        }
       }
 
       if (toolName === 'update_plan' && parsedObj && Array.isArray(parsedObj.plan)) {
@@ -928,14 +958,35 @@ function parseCodexTail(lines: string[], transcriptPath: string, repoRoot: strin
       events.push(ev)
       callById.set(callId, ev)
     } else if (pt === 'function_call_output' || pt === 'custom_tool_call_output') {
-      const callId = typeof payload.call_id === 'string' ? payload.call_id : ''
-      const rawOut = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '')
-      const exitJson = rawOut.match(/"exit_code"\s*:\s*(-?\d+)/)
-      const exitText = rawOut.match(/Process exited with code (-?\d+)/)
-      const exitCode = exitJson ? Number(exitJson[1]) : exitText ? Number(exitText[1]) : undefined
-      const isUserRejection = /rejected by user|declined/i.test(rawOut)
-      const isError = isUserRejection || (exitCode !== undefined && exitCode !== 0) || /apply_patch verification failed/i.test(rawOut)
+      const resultId = typeof payload.call_id === 'string' ? payload.call_id : ''
+      const pollSession = pollById.get(resultId)
+      pollById.delete(resultId)
+      const callId = pollSession ? commandBySession.get(pollSession) : resultId
+      if (!callId) continue
       const linked = callById.get(callId)
+      const rawOut = typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '')
+      // Read command metadata only. Printed test fixtures can themselves
+      // contain exit codes or text that looks like a running process.
+      const header = rawOut.split(/^Output:\s*$/m, 1)[0]
+      const output = rawOut.trimStart().startsWith('{') ? parseMaybeJson(rawOut) : undefined
+      const meta = output && typeof output === 'object'
+        ? output as { session_id?: string | number; exit_code?: number; metadata?: { exit_code?: number } }
+        : undefined
+      const exitText = header.match(/^(?:Process exited with code |Exit code:\s*)(-?\d+)/im)
+      const exitCode = meta?.exit_code ?? meta?.metadata?.exit_code ?? (exitText ? Number(exitText[1]) : undefined)
+      const runningSession = meta?.session_id ?? header.match(/^Process running with session ID (\d+)/im)?.[1]
+      if (linked && runningSession != null && exitCode == null) {
+        if (pollSession) commandBySession.delete(pollSession)
+        commandBySession.set(String(runningSession), callId)
+        lastPollAt = ts
+        continue
+      }
+      const isUserRejection = exitCode == null && /rejected by user|declined/i.test(header)
+      const isToolFailure = exitCode == null && /(?:^|\n)(?:exec_command|write_stdin|shell(?:_command)?)\s+failed\b|timed out|aborted|no such session|session .* not found|failed to (?:start|spawn|run|execute)/i.test(header)
+      const isError = isUserRejection || isToolFailure || (exitCode != null && exitCode !== 0)
+        || (linked?.toolName === 'apply_patch' && /apply_patch verification failed/i.test(rawOut))
+      if (pollSession) commandBySession.delete(pollSession)
+      const unknownVerifyOutcome = linked?.category === 'verify' && exitCode == null && !isError
       events.push({
         seq: ++seq,
         at: ts,
@@ -946,15 +997,21 @@ function parseCodexTail(lines: string[], transcriptPath: string, repoRoot: strin
         commands: linked?.commands,
         isError,
         isUserRejection,
-        exitCode: exitCode ?? (isError ? 1 : 0),
+        exitCode: unknownVerifyOutcome ? undefined : (exitCode ?? (isError ? 1 : 0)),
         outputSnippet: scrubMultiline(rawOut, 14, 900),
       })
       callById.delete(callId)
     }
   }
 
-  const pendingToolCall = [...callById.values()].reverse().find((e) => !isBookkeepingToolName(e.toolName))
-  const latestTool = [...events].reverse().find((e) => e.kind === 'tool_call' && !isBookkeepingToolName(e.toolName))
+  const lastEvent = events.at(-1)
+  const repliedAfterTools = lastEvent?.kind === 'assistant_reply' && (!lastPollAt || lastPollAt <= lastEvent.at)
+  const pendingToolCall = repliedAfterTools
+    ? undefined
+    : [...callById.values()].reverse().find((e) => !isBookkeepingToolName(e.toolName))
+  const newestFirst = [...events].reverse()
+  const latestReply = newestFirst.find(e => e.kind === 'assistant_reply')?.text
+  const latestTool = newestFirst.find((e) => e.kind === 'tool_call' && !isBookkeepingToolName(e.toolName))
   const latestThinking = latestCurrentTurnThinking(events)
   return {
     harness: 'codex',
@@ -1731,6 +1788,17 @@ function findSilentCatchInLines(lines: string[]): string {
   return ''
 }
 
+function isInsideGitRepo(startDir: string): boolean {
+  if (!startDir) return false
+  let cur = path.resolve(startDir)
+  while (true) {
+    if (existsSync(path.join(cur, '.git'))) return true
+    const parent = path.dirname(cur)
+    if (parent === cur) return false
+    cur = parent
+  }
+}
+
 async function hasFullRepoReference(
   repoRoot: string,
   targetRelPath: string,
@@ -1740,7 +1808,7 @@ async function hasFullRepoReference(
   searchableFiles: string[],
 ): Promise<boolean> {
   // Fast git grep across ALL tracked files of any size (covers large >1MB bundles/renderers).
-  const hasGit = existsSync(path.join(repoRoot, '.git'))
+  const hasGit = isInsideGitRepo(repoRoot)
   if (hasGit) {
     const out = await runGit(repoRoot, ['grep', '-I', '-F', '-l', '--', stem])
     const matchedFiles = out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
@@ -1878,7 +1946,7 @@ async function detectTier1Regressions(params: {
 
   const sawCheckFailure =
     params.unresolvedFailures.length > 0
-    || Boolean(params.inspection?.events.some((e) => e.kind === 'tool_result' && e.category === 'verify' && e.isError))
+    || Boolean(params.inspection?.events.some((e) => e.kind === 'tool_result' && e.category === 'verify' && e.isError && !e.isUserRejection))
 
   // 2. Gate Retreat & 3. Swallow-After-Crash (verified against current file on disk so fixed regressions disappear immediately)
   for (const [relPath, diff] of candidateDiffs.entries()) {
@@ -2425,6 +2493,8 @@ export async function buildWorkstreamSupervisorHudState(params: {
   let lastGreenCheckSeq = -1
   let lastGreenCheck: { command: string; at: string } | undefined
   const recentChecks: SupervisorHudCheckRun[] = []
+  const turnChecks = new Map<string, { start: number; status: SupervisorHudCheckRun['status'] }>()
+  const toolResults = new Map<string, Pick<HudLiveActivity, 'isError' | 'unconfirmed'>>()
   const unresolvedFailureMap = new Map<string, { command: string; snippet: string; at: string }>()
   const lastMutatedSeqByFile = new Map<string, { seq: number; at: string }>()
   const patchesByFile = new Map<string, ParsedPatchFile>()
@@ -2434,12 +2504,19 @@ export async function buildWorkstreamSupervisorHudState(params: {
     for (const ev of inspection.events) {
       if (ev.kind === 'user_prompt') {
         lastUserPromptSeq = ev.seq
+        callById.clear()
+        turnChecks.clear()
+        toolResults.clear()
         continue
       }
       if (ev.kind === 'tool_call') {
         if (ev.callId) callById.set(ev.callId, ev)
+        if (ev.category === 'verify' && ev.commands?.[0]) {
+          turnChecks.set(ev.commands[0].trim(), { start: ev.seq, status: 'running' })
+        }
       } else if (ev.kind === 'tool_result') {
         const call = ev.callId ? callById.get(ev.callId) : undefined
+        if (ev.callId) callById.delete(ev.callId)
         // Only record file mutations whose tool execution actually succeeded (not user-rejected or errored).
         if (!ev.isError && !ev.isUserRejection && call?.patches && call.patches.length > 0) {
           for (const patch of call.patches) {
@@ -2465,48 +2542,67 @@ export async function buildWorkstreamSupervisorHudState(params: {
         }
         const cmd = (ev.commands?.[0] ?? call?.commands?.[0] ?? '').trim()
         const isVerify = (ev.category ?? call?.category) === 'verify'
-        if (cmd && (isVerify || ev.isError)) {
-          const checkKey = cmd.split(/\s+/).slice(0, 3).join(' ')
-          if (!ev.isError) {
-            unresolvedFailureMap.delete(checkKey)
-            if (isVerify) {
-              lastGreenCheckSeq = ev.seq
-              lastGreenCheck = { command: scrubSingleLine(cmd, 120), at: ev.at }
-              // A passing verification suite clears earlier transient command errors.
-              unresolvedFailureMap.clear()
-            }
-          } else if (!ev.isUserRejection) {
-            unresolvedFailureMap.set(checkKey, {
-              command: scrubSingleLine(cmd, 120),
-              snippet: scrubSingleLine(ev.outputSnippet ?? 'Command failed', 180),
-              at: ev.at,
-            })
+        const status = ev.isUserRejection ? 'declined' : ev.isError ? 'failed' : ev.exitCode === 0 ? 'passed' : 'unknown'
+        if (ev.callId) {
+          toolResults.set(ev.callId, status === 'unknown' || status === 'declined'
+            ? { unconfirmed: status }
+            : { isError: status === 'failed' })
+        }
+        if (!cmd || (!isVerify && !ev.isError)) continue
+        recentChecks.push({
+          command: scrubSingleLine(cmd, 130),
+          status,
+          exitCode: ev.isUserRejection ? undefined : ev.exitCode,
+          snippet: ev.outputSnippet,
+          at: ev.at,
+        })
+        // A delayed result from an earlier run must not override a rerun.
+        // Use the whole command because suites can share a launcher prefix.
+        const check = turnChecks.get(cmd)
+        if (isVerify) {
+          if (!check || check.start !== call?.seq) continue
+          check.status = status
+        }
+        if (status === 'passed' && check) {
+          // An asynchronous Codex check only covers edits made before it started.
+          const coveredThrough = inspection.harness === 'codex' ? check.start : ev.seq
+          if (coveredThrough > lastGreenCheckSeq) {
+            lastGreenCheckSeq = coveredThrough
+            lastGreenCheck = { command: scrubSingleLine(cmd, 120), at: ev.at }
           }
-          if (isVerify || ev.isError) {
-            recentChecks.push({
-              command: scrubSingleLine(cmd, 130),
-              status: ev.isError ? 'failed' : 'passed',
-              exitCode: ev.exitCode,
-              snippet: ev.outputSnippet,
-              at: ev.at,
-            })
+          unresolvedFailureMap.delete(cmd)
+          for (const key of unresolvedFailureMap.keys()) {
+            if (!turnChecks.has(key)) unresolvedFailureMap.delete(key)
           }
+        } else if (status === 'failed') {
+          unresolvedFailureMap.set(cmd, {
+            command: scrubSingleLine(cmd, 120),
+            snippet: scrubSingleLine(ev.outputSnippet ?? 'Command failed', 180),
+            at: ev.at,
+          })
         }
       }
     }
 
-    if (inspection.pendingToolCall?.category === 'verify' && inspection.pendingToolCall.commands?.[0]) {
-      recentChecks.push({
-        command: scrubSingleLine(inspection.pendingToolCall.commands[0], 130),
-        status: 'running',
-        at: inspection.pendingToolCall.at,
-      })
+    if (!inspection.pendingToolCall && inspection.events.at(-1)?.kind === 'assistant_reply') {
+      // No final result was recorded. Don't describe an abandoned check as
+      // either successful or still running in the milestone details.
+      for (const id of callById.keys()) toolResults.set(id, { unconfirmed: 'unknown' })
+    } else {
+      for (const pending of callById.values()) {
+        if (pending.category !== 'verify' || !pending.commands?.[0]) continue
+        recentChecks.push({
+          command: scrubSingleLine(pending.commands[0], 130),
+          status: 'running',
+          at: pending.at,
+        })
+      }
     }
   }
 
   const unverifiedCodeFiles: string[] = []
   const currentTurnUnverifiedFiles: string[] = []
-  const isGitRepo = existsSync(path.join(project.repoRoot, '.git'))
+  const isGitRepo = isInsideGitRepo(project.repoRoot)
   for (const [relPath, meta] of lastMutatedSeqByFile.entries()) {
     if (!isVerifiableTargetFile(relPath)) continue
     if (lastGreenCheckSeq < 0 || meta.seq > lastGreenCheckSeq) {
@@ -2523,6 +2619,7 @@ export async function buildWorkstreamSupervisorHudState(params: {
 
   // Derive current live phase.
   let phase: SupervisorHudPhase = 'idle'
+  let verification: WorkstreamSupervisorHudState['whereWeAre']['verification']
   let phaseLabel = runningBuilderTerm ? `${harnessDisplayName(runningBuilderTerm.kind as AgentHarnessKind)} ready in terminal` : 'Idle'
 
   if (activeApproval) {
@@ -2530,7 +2627,10 @@ export async function buildWorkstreamSupervisorHudState(params: {
     phaseLabel = `Waiting for Yes / No (${harnessDisplayName(activeApproval.agentKind)})`
   } else if (inspection) {
     const lastEv = inspection.events.at(-1)
-    const lastEvAgeMs = lastEv?.at ? nowMs - Date.parse(lastEv.at) : Number.POSITIVE_INFINITY
+    // Polling a running Codex command updates the transcript without creating
+    // another tool event. Keep the active phase until the polls go quiet.
+    const lastActivityAt = inspection.pendingToolCall && inspection.harness === 'codex' ? inspection.updatedAt : lastEv?.at
+    const lastEvAgeMs = lastActivityAt ? nowMs - Date.parse(lastActivityAt) : Number.POSITIVE_INFINITY
     const recentlyActive = Boolean(runningBuilderTerm) && (Number.isFinite(lastEvAgeMs) ? lastEvAgeMs < 35_000 : false)
 
     if (inspection.pendingToolCall && recentlyActive) {
@@ -2546,11 +2646,19 @@ export async function buildWorkstreamSupervisorHudState(params: {
       }
     } else if (lastEv?.kind === 'assistant_reply' && COMPLETION_CLAIM_RE.test(lastEv.text ?? '')) {
       phase = 'claimed_done'
-      phaseLabel = unverifiedCodeFiles.length > 0
-        ? `Claimed done · ${unverifiedCodeFiles.length} file(s) unverified`
-        : lastGreenCheck
-          ? 'Turn complete · verified'
-          : 'Turn complete'
+      const checks = [...turnChecks.values()]
+      if (checks.some(c => c.status === 'failed')) {
+        verification = 'failed'
+        phaseLabel = 'Claimed done · checks failed'
+      } else if (unverifiedCodeFiles.length || checks.some(c => c.status !== 'passed')) {
+        verification = 'incomplete'
+        phaseLabel = 'Claimed done · verification incomplete'
+      } else if (checks.length) {
+        verification = 'passed'
+        phaseLabel = 'Turn complete · verified'
+      } else {
+        phaseLabel = 'Turn complete'
+      }
     } else if (recentlyActive && lastEv) {
       if (lastEv.category === 'verify') {
         phase = 'verifying'
@@ -2697,16 +2805,6 @@ export async function buildWorkstreamSupervisorHudState(params: {
   const narrativeTurns: HudDialogueTurn[] = []
   const narrativeActivities: HudLiveActivity[] = []
   if (inspection) {
-    const errorByCallId = new Set<string>()
-    let lastUserPromptSeq = -1
-    for (const ev of inspection.events) {
-      if (ev.kind === 'tool_result' && ev.isError && ev.callId) {
-        errorByCallId.add(ev.callId)
-      }
-      if (ev.kind === 'user_prompt' && ev.text) {
-        lastUserPromptSeq = ev.seq
-      }
-    }
     let hasReplyAfterLastPrompt = false
     let latestCurrentTurnNote: { text: string; at: string } | null = null
     for (const ev of inspection.events) {
@@ -2731,7 +2829,7 @@ export async function buildWorkstreamSupervisorHudState(params: {
           kind,
           summary: ev.summary ?? ev.toolName,
           at: ev.at,
-          isError: ev.callId ? errorByCallId.has(ev.callId) : false,
+          ...(ev.callId ? toolResults.get(ev.callId) : undefined),
         })
       }
     }
@@ -2740,22 +2838,18 @@ export async function buildWorkstreamSupervisorHudState(params: {
     }
   }
   if (narrativeTurns.length < 4) {
+    // The index can lag the live tail. Only use it for earlier context.
+    const firstLiveAt = narrativeTurns[0]?.at
     const fallbackMsgs = sessionResults
       .filter((entry) => project.sessionIds.includes(entry.session.id))
       .flatMap((entry) => entry.messages)
-      .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text.trim().length > 0)
+      .filter((m) => (!firstLiveAt || m.timestamp < firstLiveAt)
+        && (m.role === 'user' || m.role === 'assistant') && m.text.trim().length > 0)
       .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
-      .slice(-14)
-    if (fallbackMsgs.length > narrativeTurns.length) {
-      narrativeTurns.length = 0
-      for (const m of fallbackMsgs) {
-        narrativeTurns.push({
-          role: m.role === 'user' ? 'user' : 'assistant',
-          text: m.text,
-          at: m.timestamp,
-        })
-      }
-    }
+      .slice(narrativeTurns.length - 14)
+    narrativeTurns.unshift(...fallbackMsgs.map((m): HudDialogueTurn => ({
+      role: m.role === 'user' ? 'user' : 'assistant', text: m.text, at: m.timestamp,
+    })))
   }
 
   const narrative = await resolveHudNarrative({
@@ -2765,9 +2859,9 @@ export async function buildWorkstreamSupervisorHudState(params: {
     turns: narrativeTurns,
     recentActivities: narrativeActivities,
     agentSteps: inspection?.steps ?? [],
-    latestThinking: inspection?.latestThinking,
     phase,
     activeApprovalHeadline: activeApproval?.headline,
+    activeApprovalId: activeApproval ? activeApproval.terminalId + ':' + activeApproval.promptId : undefined,
     isAgentRunning: Boolean(runningBuilderTerm),
     baseAuditDir: params.baseAuditDir,
     enableCodex: params.enableCodexNarrative === true,
@@ -2789,6 +2883,7 @@ export async function buildWorkstreamSupervisorHudState(params: {
     whereWeAre: {
       phase,
       phaseLabel,
+      verification,
       currentPrompt: inspection?.currentPrompt,
       latestAction: inspection?.latestAction,
       steps: inspection?.steps ?? [],

@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { buildSnapshotModel } from './lib/buildSnapshotModel.js'
+import { canonicalDirectory, changeDirectoryFinding, directoryFindings, directoryPrompt, FindingError } from './lib/directoryFindings.js'
 import {
   loadHistoryIndex,
   loadSessionMeta,
@@ -38,7 +39,9 @@ import {
   createTerminal,
   hasTerminal,
   killTerminal,
+  pasteReviewedContext,
   readTerminalLog,
+  retainDraftSource,
   resizeTerminal,
   shutdownAllTerminals,
   terminalRecords,
@@ -56,18 +59,19 @@ import {
   putIgnoredTranscript,
   stampTranscript,
 } from './lib/transcriptParseCache.js'
-import { clampTitle, compactHomePath, stableId } from './lib/utils.js'
+import { clampTitle, compactHomePath, launchPromptKey, stableId } from './lib/utils.js'
 import { applyArchivedWorkstreamState, archiveWorkstream, restoreWorkstream } from './lib/workstreamArchive.js'
 import { getWorkstreamLabelJob, startWorkstreamLabelJob } from './lib/workstreamLabelJobs.js'
 import {
   buildWorkstreamLabelInput,
   getStoredWorkstreamLabelIds,
+  discardUnstartedLabel,
   putManualWorkstreamLabel,
   putSuggestedWorkstreamLabel,
 } from './lib/workstreamLabels.js'
 import { getAllOverrides, setProjectTitle, setSessionTitle } from './lib/titleStore.js'
 import { migrateLegacyClauderatorState } from './lib/legacyClauderatorMigration.js'
-import { applyWorkstreamStates, setWorkstreamState } from './lib/workstreamState.js'
+import { applyWorkstreamStates, discardUnstartedState, setWorkstreamState } from './lib/workstreamState.js'
 import {
   askWorkstreamDocument,
   dismissPendingAutoDraft,
@@ -84,7 +88,7 @@ import {
   runAutoDocumentPass,
   setAutoDocumentEnabled,
 } from './lib/workstreamAutoDocument.js'
-import { addInvestigation, getInvestigation, listInvestigations, markInvestigationStarted, removeInvestigation } from './lib/linkedInvestigations.js'
+import { addInvestigation, getInvestigation, listInvestigations, markInvestigationStarted, removeInvestigation, rollbackInvestigationStart } from './lib/linkedInvestigations.js'
 import { applyWorkstreamViews, getWorkstreamViewRevision, markWorkstreamViewed } from './lib/workstreamViews.js'
 import { getWorkspaceUiState, patchWorkspaceUiState } from './lib/workspaceUiState.js'
 import {
@@ -358,7 +362,7 @@ function normalizedPathKey(value: string) {
 }
 
 function isAgentTerminalLog(result: TranscriptParseResult) {
-  return result.session.id.startsWith('terminal-')
+  return !result.terminalDraft && result.session.id.startsWith('terminal-')
     && (result.session.agentKind === 'claude' || result.session.agentKind === 'codex' || result.session.agentKind === 'agy')
 }
 
@@ -367,7 +371,7 @@ function findNativeTranscriptForTerminal(
   nativeResults: TranscriptParseResult[],
   usedNativeSessionIds: Set<string>,
   workstreamIdByNativeSessionId: Map<string, string>,
-  options: { allowAgyOverlapFallback?: boolean } = {},
+  options: { peers?: Set<TranscriptParseResult>; ambiguous: Set<string>; liveActivity: Map<string, string> },
 ) {
   const resumeSessionId = terminalResult.terminalResumeSessionId?.trim()
   if (resumeSessionId) {
@@ -376,65 +380,79 @@ function findNativeTranscriptForTerminal(
       const resumedResult = nativeResults.find((candidate) => candidate.session.id === resumeSessionId)
       if (resumedResult) return resumedResult
     }
-  }
-
-  // A newly created AGY conversation can be in last_conversations.json before
-  // conversation_metadata.json. Its ID may appear in the terminal's own file
-  // links, which is stronger evidence than a launch-time proximity guess.
-  if (terminalResult.session.agentKind === 'agy') {
-    const terminalCwd = normalizedPathKey(terminalResult.session.cwd)
-    const linkedResult = nativeResults.find((candidate) => (
-      !usedNativeSessionIds.has(candidate.session.id)
-      && candidate.session.agentKind === 'agy'
-      && candidate.session.projectId === terminalResult.session.projectId
-      && normalizedPathKey(candidate.session.cwd) === terminalCwd
-      && (
-        terminalResult.mentionedUuids?.includes(candidate.session.id.toLowerCase())
-        || terminalResult.messages.some((message) => message.text.includes(candidate.session.id))
-      )
-    ))
-    if (linkedResult) return linkedResult
+    return undefined
   }
 
   const terminalStarted = Date.parse(terminalResult.session.startedAt)
   const terminalCwd = normalizedPathKey(terminalResult.session.cwd)
   if (!Number.isFinite(terminalStarted)) return undefined
-  const liveTerminal = terminalRecords().find((record) => `terminal-${record.id}` === terminalResult.session.id)
-  const terminalLastActivity = Date.parse(liveTerminal?.lastActivityAt ?? terminalResult.session.updatedAt)
 
   const sameWorkspace = nativeResults
     .filter((candidate) => !usedNativeSessionIds.has(candidate.session.id))
+    .filter((candidate) => !workstreamIdByNativeSessionId.has(candidate.session.id)
+      || workstreamIdByNativeSessionId.get(candidate.session.id) === terminalResult.session.workstreamId)
     .filter((candidate) => candidate.session.projectId === terminalResult.session.projectId)
     .filter((candidate) => normalizedPathKey(candidate.session.cwd) === terminalCwd)
+
+  if (terminalResult.session.agentKind === 'agy') {
+    // AGY supplies last-update times and no user messages. Check ownership
+    // in both directions, independent of prompt hashes or quoted terminal text.
+    const overlaps = (terminal: TranscriptParseResult, updated: number) =>
+      updated >= Date.parse(terminal.session.startedAt)
+      && updated <= Date.parse(options.liveActivity.get(terminal.session.id) ?? terminal.session.updatedAt) + 25_000
+    const matches = sameWorkspace.filter(candidate => overlaps(terminalResult, Date.parse(candidate.session.updatedAt)))
+    if (!matches.length) return undefined
+    const reserved = matches.find(candidate =>
+      workstreamIdByNativeSessionId.get(candidate.session.id) === terminalResult.session.workstreamId)
+    if (reserved) return reserved
+    if (matches.length === 1) {
+      const updated = Date.parse(matches[0].session.updatedAt)
+      const competing = [...(options.peers ?? [])].some(peer => !peer.terminalResumeSessionId
+        && peer.session.workstreamId !== terminalResult.session.workstreamId && overlaps(peer, updated))
+      if (!competing) return matches[0]
+    }
+    for (const match of matches) options.ambiguous.add(match.session.id)
+    return undefined
+  }
+
   const nearLaunch = sameWorkspace
     .map((candidate) => ({ candidate, deltaMs: Date.parse(candidate.session.startedAt) - terminalStarted }))
     .filter(({ deltaMs }) => (
       Number.isFinite(deltaMs)
       && deltaMs >= 0
       && deltaMs <= 30 * 60 * 1000
-      && (terminalResult.session.agentKind !== 'agy'
-        || (Number.isFinite(terminalLastActivity) && terminalStarted + deltaMs <= terminalLastActivity + 25_000))
       // A launch that already exited cannot own a conversation started minutes later.
       && (!terminalResult.terminalEndedAt
         || Date.parse(terminalResult.terminalEndedAt) + 10_000 >= terminalStarted + deltaMs)
     ))
-    .sort((a, b) => a.deltaMs - b.deltaMs)[0]?.candidate
-  if (nearLaunch) return nearLaunch
+    .sort((a, b) => a.deltaMs - b.deltaMs)
+  const key = terminalResult.terminalPromptKey
+  const candidates = nearLaunch.filter(({ candidate }) => !key ||
+    candidate.messages.some(m => m.role === 'user' && launchPromptKey(m.text) === key))
+  // A resume reserves the conversation for its owner. The original terminal
+  // must still match it so it cannot compete for a sibling's next session.
+  const reserved = candidates.find(({ candidate }) =>
+    workstreamIdByNativeSessionId.get(candidate.session.id) === terminalResult.session.workstreamId)
+  if (reserved) return reserved.candidate
+  if (candidates.length) {
+    const first = candidates[0].candidate
+    const start = Date.parse(first.session.startedAt)
+    for (const other of options.peers ?? []) {
+      if (other.session.workstreamId === terminalResult.session.workstreamId || other.terminalResumeSessionId
+        || (key && other.terminalPromptKey !== key)) continue
+      const delta = start - Date.parse(other.session.startedAt)
+      if (delta >= 0 && delta <= 30 * 60 * 1000
+        && (!other.terminalEndedAt || Date.parse(other.terminalEndedAt) + 10_000 >= start)) {
+        // Leaving these unowned would let the normal repository/time grouping
+        // combine both private conversations into the same workstream.
+        for (const { candidate } of candidates) options.ambiguous.add(candidate.session.id)
+        return undefined
+      }
+    }
+    return first
+  }
 
-  // AGY metadata records the last update as both startedAt and updatedAt. A
-  // long-running terminal can therefore begin hours before its conversation
-  // appears to begin. Attach it only in the fallback pass when one AGY
-  // conversation in this workspace was updated during the terminal's activity.
-  if (!options.allowAgyOverlapFallback || terminalResult.session.agentKind !== 'agy') return undefined
-  if (!Number.isFinite(terminalLastActivity)) return undefined
-  const overlapping = sameWorkspace.filter((candidate) => {
-    if (candidate.session.agentKind !== 'agy' || !candidate.session.metadataOnly) return false
-    const updatedAt = Date.parse(candidate.session.updatedAt)
-    return Number.isFinite(updatedAt)
-      && updatedAt >= terminalStarted
-      && updatedAt <= terminalLastActivity + 25_000
-  })
-  return overlapping.length === 1 ? overlapping[0] : undefined
+  return undefined
 }
 
 function attachTerminalWorkstreamsToNativeTranscripts(
@@ -442,23 +460,39 @@ function attachTerminalWorkstreamsToNativeTranscripts(
   terminalSessions: TranscriptParseResult[],
 ) {
   const usedNativeSessionIds = new Set<string>()
+  const ambiguous = new Set<string>()
   const workstreamIdByNativeSessionId = new Map<string, string>()
   const workstreamTitleByNativeSessionId = new Map<string, string>()
   const keptTerminalSessions: TranscriptParseResult[] = []
-  const unmatchedAgyTerminals: TranscriptParseResult[] = []
+  const liveActivity = new Map(terminalRecords().map(record =>
+    [`terminal-${record.id}`, record.lastActivityAt ?? record.startedAt]))
+  const workspaceKey = (t: TranscriptParseResult) => t.session.agentKind + ':' + normalizedPathKey(t.session.cwd)
+  const peers = new Map<string, Set<TranscriptParseResult>>()
 
   const recordMatch = (terminalResult: TranscriptParseResult, nativeResult: TranscriptParseResult) => {
     if (!terminalResult.session.workstreamId) return
+    peers.get(workspaceKey(terminalResult))?.delete(terminalResult)
     workstreamIdByNativeSessionId.set(nativeResult.session.id, terminalResult.session.workstreamId)
     const terminalTitle = terminalResult.session.title
       .replace(/^(?:claude|codex|antigravity|agy|shell) terminal:\s*/i, '')
       .replace(/^(?:claude|codex|antigravity|agy|shell)\s*[·:]\s*/i, '')
       .trim()
     if (terminalTitle) workstreamTitleByNativeSessionId.set(nativeResult.session.id, terminalTitle)
-    usedNativeSessionIds.add(nativeResult.session.id)
+    if (!terminalResult.terminalResumeSessionId) usedNativeSessionIds.add(nativeResult.session.id)
   }
 
-  for (const terminalResult of terminalSessions) {
+  // Resolve explicit resumes and matching task prompts before timing guesses.
+  const priority = (t: TranscriptParseResult) => t.terminalResumeSessionId ? 0 : t.terminalPromptKey ? 1 : 2
+  for (const terminal of terminalSessions) {
+    if (!isAgentTerminalLog(terminal)) continue
+    const key = workspaceKey(terminal)
+    const group = peers.get(key) ?? new Set<TranscriptParseResult>()
+    group.add(terminal)
+    peers.set(key, group)
+  }
+  const ordered = terminalSessions.slice().sort((a, b) => priority(a) - priority(b)
+    || a.session.startedAt.localeCompare(b.session.startedAt))
+  for (const terminalResult of ordered) {
     if (!isAgentTerminalLog(terminalResult) || !terminalResult.session.workstreamId) {
       keptTerminalSessions.push(terminalResult)
       continue
@@ -469,24 +503,7 @@ function attachTerminalWorkstreamsToNativeTranscripts(
       nativeSessions.filter((candidate) => candidate.session.agentKind === terminalResult.session.agentKind),
       usedNativeSessionIds,
       workstreamIdByNativeSessionId,
-      { allowAgyOverlapFallback: false },
-    )
-    if (!nativeResult) {
-      if (terminalResult.session.agentKind === 'agy') unmatchedAgyTerminals.push(terminalResult)
-      else keptTerminalSessions.push(terminalResult)
-      continue
-    }
-
-    recordMatch(terminalResult, nativeResult)
-  }
-
-  for (const terminalResult of unmatchedAgyTerminals) {
-    const nativeResult = findNativeTranscriptForTerminal(
-      terminalResult,
-      nativeSessions.filter((candidate) => candidate.session.agentKind === 'agy'),
-      usedNativeSessionIds,
-      workstreamIdByNativeSessionId,
-      { allowAgyOverlapFallback: true },
+      { peers: peers.get(workspaceKey(terminalResult)), ambiguous, liveActivity },
     )
     if (!nativeResult) {
       keptTerminalSessions.push(terminalResult)
@@ -497,6 +514,7 @@ function attachTerminalWorkstreamsToNativeTranscripts(
 
   const attachedNativeSessions = nativeSessions.map((result) => {
     const workstreamId = workstreamIdByNativeSessionId.get(result.session.id)
+      ?? (ambiguous.has(result.session.id) ? stableId('workstream', `isolated:${result.session.agentKind}:${result.session.id}`) : undefined)
     const terminalTitle = workstreamTitleByNativeSessionId.get(result.session.id)
     return workstreamId
       ? { ...result, session: {
@@ -555,6 +573,36 @@ function terminalKindLabel(kind: TerminalSessionRecord['kind']) {
   return 'Shell'
 }
 
+// Commit the link and the child state before an agent can act on its task.
+// Only this function owns the fresh child ID, so rollback cannot affect a sibling.
+async function launchNamedWorkstream(
+  input: CreateTerminalInput,
+  title: string,
+  goal: string,
+  parentId?: string,
+  queuedId?: string,
+) {
+  const id = (queuedId ? 'investigation-' : 'terminal-workstream-') + randomUUID()
+  const link = parentId ? (queuedId
+    ? await markInvestigationStarted(parentId, queuedId, id)
+    : await addInvestigation(parentId, title, goal, id)) : undefined
+  try {
+    await setWorkstreamState(id, { goal, nextAction: queuedId ? 'Investigate this question and report findings to the parent workstream.' : undefined })
+    await putManualWorkstreamLabel(id, title)
+    const terminal = createTerminal({ ...input, workstreamId: id, indexImmediately: true })
+    return { link, terminal }
+  } catch (error) {
+    const cleanup = await Promise.allSettled([
+      discardUnstartedState(id), discardUnstartedLabel(id),
+      link && rollbackInvestigationStart(id, !!queuedId),
+    ])
+    for (const result of cleanup) {
+      if (result.status === 'rejected') recordError('launchRollback', String(result.reason))
+    }
+    throw error
+  }
+}
+
 function latestTerminalTime(record: TerminalSessionRecord) {
   return record.endedAt ?? record.lastActivityAt ?? record.startedAt
 }
@@ -599,7 +647,8 @@ async function applyTerminalWorkstreams(snapshot: SidecarSnapshot) {
 
     const first = terminals.slice().sort((a, b) => a.startedAt.localeCompare(b.startedAt))[0]
     if (!first) continue
-    const repoRoot = await resolveProjectRoot(first.cwd)
+    // Keep the same exact directory as buildWorkstreams once the draft is indexed.
+    const repoRoot = path.resolve(first.cwd)
     const branch = first.gitBranch && first.gitBranch !== 'HEAD' ? first.gitBranch : undefined
     const title = first.title?.trim() || `${terminalKindLabel(first.kind)} · ${path.basename(first.cwd) || first.cwd}`
     const workstream: Project = {
@@ -1105,7 +1154,6 @@ async function hydrateSessionResult(
         workstreamId: entry.session.workstreamId ?? full.session.workstreamId,
       },
       contentMode: 'full',
-      ...(entry.mentionedUuids ? { mentionedUuids: entry.mentionedUuids } : {}),
       ...(entry.terminalMetadataPath ? { terminalMetadataPath: entry.terminalMetadataPath } : {}),
       ...(entry.terminalResumeSessionId ? { terminalResumeSessionId: entry.terminalResumeSessionId } : {}),
       ...(entry.terminalEndedAt ? { terminalEndedAt: entry.terminalEndedAt } : {}),
@@ -1358,8 +1406,6 @@ async function readJsonBody(req: http.IncomingMessage, maxBytes = 1_000_000): Pr
 const activeSseResponses = new Set<http.ServerResponse>()
 const resumingSessions = new Set<string>()
 
-const AGY_BRAIN_UUID_IN_PATH = /antigravity-cli\/brain\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|\\)/gi
-
 async function resolveWorkstreamAgyBrainRoots(args: {
   project: Project
   workstreamTerminals: ReturnType<typeof terminalRecords>
@@ -1383,30 +1429,12 @@ async function resolveWorkstreamAgyBrainRoots(args: {
   const currentAgyConversationId = agyTerminal && workspaceResume
     ? (mapUpdatedAt >= Date.parse(agyTerminal.startedAt)
       && mapUpdatedAt <= Date.parse(agyTerminal.lastActivityAt ?? agyTerminal.startedAt) + 25_000
-      && (!repoAgySessionIds.has(workspaceResume.id) || ownedAgySessionIds.has(workspaceResume.id))
+      && (ownedAgySessionIds.has(workspaceResume.id) || (!repoAgySessionIds.has(workspaceResume.id)
+        && !terminalRecords().some(record => record.kind === 'agy' && record.status === 'running'
+          && record.workstreamId !== project.id && canonicalDirectory(record.cwd) === canonicalDirectory(agyTerminal.cwd))))
       ? workspaceResume.id
       : undefined)
     : (!agyTerminal && workspaceResume && ownedAgySessionIds.has(workspaceResume.id) ? workspaceResume.id : undefined)
-
-  // Only accept brain UUIDs mentioned in AGY terminal logs if they correspond to a
-  // conversation already associated with this repository/workspace.
-  const allowedWorkspaceBrainIds = new Set<string>(repoAgySessionIds)
-  if (workspaceResume?.id) allowedWorkspaceBrainIds.add(workspaceResume.id)
-  const terminalMentionedBrainIds: string[] = []
-  for (const record of workstreamTerminals) {
-    if (record.kind !== 'agy') continue
-    try {
-      const replay = readTerminalLog(record.id, 65_536)
-      AGY_BRAIN_UUID_IN_PATH.lastIndex = 0
-      for (const match of replay.data.matchAll(AGY_BRAIN_UUID_IN_PATH)) {
-        if (match[1] && allowedWorkspaceBrainIds.has(match[1])) {
-          terminalMentionedBrainIds.push(match[1])
-        }
-      }
-    } catch {
-      // Ignore unreadable terminal logs.
-    }
-  }
 
   const agyConversationIds = [...new Set([
     ...(terminal?.kind === 'agy' && terminal.resumeSessionId ? [terminal.resumeSessionId] : []),
@@ -1415,7 +1443,6 @@ async function resolveWorkstreamAgyBrainRoots(args: {
       .map((record) => record.resumeSessionId!),
     ...agySessions.map((session) => session.id).filter((id) => !id.startsWith('terminal-')),
     ...(currentAgyConversationId ? [currentAgyConversationId] : []),
-    ...terminalMentionedBrainIds,
   ].filter((id) => id !== '.' && id !== '..' && /^[A-Za-z0-9._-]+$/.test(id)))]
   const agyBrainRoots = agyConversationIds.map((id) => path.join(brainBase, id))
   return { agyBrainRoots }
@@ -1604,6 +1631,29 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  if (req.method === 'GET' && url.pathname === '/directory-context') {
+    const directory = path.resolve(expandDirectoryInput((url.searchParams.get('path') ?? '').trim()))
+    const canonical = canonicalDirectory(directory)
+    const rawFindings = await directoryFindings(directory)
+    let findings = rawFindings
+    if (rawFindings.length > 0) {
+      const generation = snapshotCache ?? await buildSnapshotGeneration(false, true).catch(() => null)
+      if (generation) {
+        const nameById = new Map(generation.snapshot.workstreams.map((ws) => [ws.id, ws.name]))
+        findings = rawFindings.map((f) => {
+          const liveName = nameById.get(f.sourceWorkstreamId)
+          return liveName && liveName !== f.sourceName ? { ...f, sourceName: liveName } : f
+        })
+      }
+    }
+    const runningAgents = terminalRecords().filter(t =>
+      t.status === 'running' && t.kind !== 'shell' && canonicalDirectory(t.cwd) === canonical,
+    ).length
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ directory, host: os.hostname(), runningAgents, findings, prompt: directoryPrompt(findings) }))
+    return
+  }
+
   if (url.pathname === '/terminals') {
     if (req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -1624,7 +1674,47 @@ const server = http.createServer(async (req, res) => {
           cols: typeof body?.cols === 'number' ? body.cols : undefined,
           rows: typeof body?.rows === 'number' ? body.rows : undefined,
         }
-        const terminal = createTerminal(input)
+        const task = typeof body?.task === 'string' ? body.task.trim() : ''
+        const parentId = typeof body?.branchFrom === 'string' ? body.branchFrom : ''
+        const handoff = typeof body?.handoff === 'string' ? body.handoff.trim() : ''
+        if ((parentId && !task) || (handoff && (!parentId || handoff.length > 1200 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(handoff)))) {
+          throw new HttpRequestError(400, 'A branch needs a task and an optional handoff of up to 1200 characters.')
+        }
+        if (task && (!input.kind || input.kind === 'shell' || input.workstreamId || input.resumeSessionId
+          || task.length > 1200 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(task))) {
+          throw new HttpRequestError(400, 'Use a task of up to 1200 characters with a new agent.')
+        }
+        if (input.cwd !== undefined || (input.kind && input.kind !== 'shell')) {
+          input.cwd = path.resolve(expandDirectoryInput(input.cwd ?? ''))
+          if (!(await stat(input.cwd).catch(() => null))?.isDirectory()) {
+            throw new HttpRequestError(400, 'Directory unavailable.')
+          }
+        }
+        if (input.kind && input.kind !== 'shell') {
+          if (parentId) {
+            const parent = (await getGenerationForWorkstream(parentId)).snapshot.workstreams.find(p => p.id === parentId)
+            if (!parent || parent.archivedAt || canonicalDirectory(parent.repoRoot) !== canonicalDirectory(input.cwd!)) {
+              throw new HttpRequestError(409, 'The source workstream changed. Review it again before branching.')
+            }
+            input.gitBranch = parent.branch
+          }
+          const reviewed = !task && body?.directoryContextReviewed === true
+          const prompt = reviewed ? '' : directoryPrompt(await directoryFindings(input.cwd!))
+          if (task) {
+            input.title = clampTitle(task.replace(/\s+/g, ' '), 52)
+            input.includesFindings = !!prompt
+            input.initialPrompt = ['Task: ' + task, prompt, handoff && 'Reviewed handoff:\n' + handoff].filter(Boolean).join('\n\n')
+          } else {
+            const reviewedText = reviewed && typeof body?.reviewedContext === 'string' ? body.reviewedContext.trim() : ''
+            if (reviewedText.length > 32_000) {
+              throw new HttpRequestError(400, 'Reviewed context exceeds the 32,000-character limit.')
+            }
+            input.contextDraft = reviewed ? reviewedText : prompt
+          }
+        }
+        const terminal = task
+          ? (await launchNamedWorkstream(input, input.title ?? task, task, parentId)).terminal
+          : createTerminal(input)
         invalidateSnapshotCache()
         recordActivity(`Started ${terminalKindLabel(terminal.kind)} terminal in ${compactHomePath(terminal.cwd, os.homedir())}`)
         res.writeHead(201, { 'content-type': 'application/json' })
@@ -1638,7 +1728,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  const terminalMatch = url.pathname.match(/^\/terminals\/([^/]+)\/(log|decision|write|respond|resize|kill|close)$/)
+  const terminalMatch = url.pathname.match(/^\/terminals\/([^/]+)\/(log|decision|write|paste-context|respond|resize|kill|close)$/)
   if (terminalMatch) {
     const id = decodeURIComponent(terminalMatch[1])
     const action = terminalMatch[2]
@@ -1664,6 +1754,25 @@ const server = http.createServer(async (req, res) => {
         const receipt = storedReceipt && terminal ? { ...storedReceipt, terminalStatus: terminal.status } : null
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ waiting, prompt: waiting ? decisionPromptFromLog(readTerminalLog(id, 12_000).data) : null, receipt }))
+        return
+      }
+
+      if (action === 'paste-context' && req.method === 'POST') {
+        const body = await readJsonBody(req)
+        if (typeof body?.directory !== 'string' || typeof body?.text !== 'string') throw new HttpRequestError(400, 'Missing reviewed context.')
+        const trimmedText = body.text.trim()
+        if (!trimmedText || trimmedText.length > 32_000) {
+          throw new HttpRequestError(400, 'Reviewed context must be between 1 and 32,000 characters.')
+        }
+        const pasteOutcome = pasteReviewedContext(id, path.resolve(expandDirectoryInput(body.directory)), trimmedText)
+        if (pasteOutcome === 'directory_mismatch') {
+          throw new HttpRequestError(409, 'Terminal directory does not match the reviewed context.')
+        }
+        if (pasteOutcome !== 'ok') {
+          throw new HttpRequestError(409, 'Wait for the agent prompt before pasting context.')
+        }
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
         return
       }
 
@@ -1710,12 +1819,14 @@ const server = http.createServer(async (req, res) => {
         const normalizedChoice = isQuickChoice ? text.toLowerCase() : text
         const decisionId = typeof body?.decisionId === 'string' ? body.decisionId : undefined
         let reviewedChoice: { value: string; label: string } | undefined
-        if (body?.choice === true && decisionId) {
+        // Prompt-bound text must pass the same freshness check as a numbered
+        // choice. Ordinary feedback from the phone has no associated prompt.
+        if (body?.choice === true || body?.decisionId !== undefined) {
           const current = decisionPromptFromLog(readTerminalLog(id, 12_000).data)
-          reviewedChoice = current.choices.find((choice) => choice.value.toLowerCase() === normalizedChoice)
-          if (!terminal.needsInput || current.id !== decisionId || !reviewedChoice) {
+          if (body?.choice === true) reviewedChoice = current.choices.find((choice) => choice.value.toLowerCase() === normalizedChoice)
+          if (!terminal.needsInput || current.id !== decisionId || (body?.choice === true && !reviewedChoice)) {
             res.writeHead(409, { 'content-type': 'application/json' })
-            res.end(JSON.stringify({ error: 'Approval prompt changed. Review the current terminal output before choosing.' }))
+            res.end(JSON.stringify({ error: 'Approval prompt changed. Review the current terminal output before replying.' }))
             return
           }
         }
@@ -2262,6 +2373,22 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  const findingMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/directory-findings$/)
+  if (req.method === 'POST' && findingMatch) {
+    const id = decodeURIComponent(findingMatch[1])
+    const project = (await getGenerationForWorkstream(id)).snapshot.workstreams.find(p => p.id === id)
+    if (!project || project.archivedAt) throw new HttpRequestError(404, 'Active workstream not found.')
+    const findings = await changeDirectoryFinding(project, await readJsonBody(req), () => {
+      if (project.draft) {
+        if (!retainDraftSource(project.id)) throw new FindingError('Cannot keep this draft as a source. Reopen it and try again.', 409)
+        invalidateSnapshotCache()
+      }
+    })
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ findings }))
+    return
+  }
+
   const investigationMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/investigations(?:\/([^/]+)\/(start|remove))?$/)
   if (investigationMatch && (req.method === 'GET' || req.method === 'POST')) {
     try {
@@ -2311,32 +2438,24 @@ const server = http.createServer(async (req, res) => {
         }
         startingInvestigations.add(startKey)
         try {
-        const item = await getInvestigation(workstreamId, id)
-        const kind = body?.kind === 'claude' || body?.kind === 'codex' || body?.kind === 'agy' ? body.kind : null
-        if (!item || item.childWorkstreamId || !kind) {
-          res.writeHead(400, { 'content-type': 'application/json' })
-          res.end(JSON.stringify({ error: 'Choose a queued investigation and an agent.' }))
+          const item = await getInvestigation(workstreamId, id)
+          const kind = body?.kind === 'claude' || body?.kind === 'codex' || body?.kind === 'agy' ? body.kind : null
+          if (!item || item.childWorkstreamId || !kind) {
+            res.writeHead(400, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: 'Choose a queued investigation and an agent.' }))
+            return
+          }
+          const prompt = directoryPrompt(await directoryFindings(project.repoRoot))
+          const { link, terminal } = await launchNamedWorkstream({
+            kind, cwd: project.repoRoot, gitBranch: project.branch,
+            title: `${terminalKindLabel(kind)} · ${item.title}`,
+            contextDraft: [prompt, item.question].filter(Boolean).join('\n\n'),
+          }, item.title, item.question, workstreamId, id)
+          invalidateSnapshotCache()
+          recordActivity(`Started linked investigation ${item.title}`)
+          res.writeHead(201, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ item: link, terminal }))
           return
-        }
-        const childWorkstreamId = `investigation-${randomUUID()}`
-        const terminal = createTerminal({
-          kind, cwd: project.repoRoot, gitBranch: project.branch, workstreamId: childWorkstreamId,
-          title: `${terminalKindLabel(kind)} · ${item.title}`,
-          indexImmediately: true,
-        })
-        try {
-          await markInvestigationStarted(workstreamId, id, childWorkstreamId)
-        } catch (error) {
-          closeTerminal(terminal.id)
-          throw error
-        }
-        await putManualWorkstreamLabel(childWorkstreamId, item.title)
-        await setWorkstreamState(childWorkstreamId, { goal: item.question, nextAction: 'Investigate this question and report findings to the parent workstream.' })
-        invalidateSnapshotCache()
-        recordActivity(`Started linked investigation ${item.title}`)
-        res.writeHead(201, { 'content-type': 'application/json' })
-        res.end(JSON.stringify({ item, terminal }))
-        return
         } finally {
           startingInvestigations.delete(startKey)
         }
@@ -2695,6 +2814,7 @@ const server = http.createServer(async (req, res) => {
           workstreamId,
           gitBranch: detail.project.branch,
           resumeSessionId: session.id,
+          contextDraft: directoryPrompt(await directoryFindings(session.cwd)),
           title: `${terminalKindLabel(kind)} · ${detail.project.name}`,
         })
         invalidateSnapshotCache()
@@ -3012,7 +3132,7 @@ const server = http.createServer(async (req, res) => {
       if (!res.writableEnded) res.end()
       return
     }
-    if (error instanceof HttpRequestError) {
+    if (error instanceof HttpRequestError || error instanceof FindingError) {
       res.writeHead(error.status, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: error.message }))
       return

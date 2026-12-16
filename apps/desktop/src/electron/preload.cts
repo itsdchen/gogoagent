@@ -22,6 +22,7 @@ interface TerminalSessionRecord {
   userInteracted?: boolean
   needsInput?: boolean
   bracketedPasteMode?: boolean
+  contextStatus?: import('@gogoagent/shared').TerminalContextStatus
   exitCode?: number
   startedAt: string
   lastActivityAt?: string
@@ -38,7 +39,7 @@ interface TerminalLogReplay {
   logPath?: string
 }
 
-type TerminalDataPayload = { id: string; data: string; logBytes?: number; lastActivityAt?: string; needsInput?: boolean; needsInputChanged?: boolean }
+type TerminalDataPayload = { id: string; data: string; logBytes?: number; lastActivityAt?: string; needsInput?: boolean; needsInputChanged?: boolean; contextStatus?: import('@gogoagent/shared').TerminalContextStatus }
 type TerminalExitPayload = { id: string; record: TerminalSessionRecord }
 type TerminalClosedPayload = { id: string }
 
@@ -475,6 +476,10 @@ contextBridge.exposeInMainWorld('gogoagent', {
       requestJson<{ project: import('@gogoagent/shared').Project }>(`/workstreams/${encodeURIComponent(id)}/archive`, { method: 'POST' }),
     restore: (id: string) =>
       requestJson<{ project: import('@gogoagent/shared').Project }>(`/workstreams/${encodeURIComponent(id)}/restore`, { method: 'POST' }),
+    directoryContext: (directory: string) =>
+      requestJson<import('@gogoagent/shared').DirectoryContext>(`/directory-context?path=${encodeURIComponent(directory)}`),
+    changeDirectoryFinding: (id: string, input: import('@gogoagent/shared').DirectoryFindingChange) =>
+      requestJson<{ findings: import('@gogoagent/shared').DirectoryFinding[] }>(`/workstreams/${encodeURIComponent(id)}/directory-findings`, { method: 'POST', body: input }),
     updateState: (id: string, state: Partial<Omit<WorkstreamState, 'workstreamId' | 'updatedAt'>>) =>
       requestJson<{ project: import('@gogoagent/shared').Project }>(`/workstreams/${encodeURIComponent(id)}/state`, { method: 'PATCH', body: state }),
     getDocument: (id: string) =>
@@ -527,7 +532,7 @@ contextBridge.exposeInMainWorld('gogoagent', {
       requestJson<import('@gogoagent/shared').RefineJobStatus>(`/lessons/refine/status/${encodeURIComponent(jobId)}`),
   },
   terminals: {
-    create: (input: { kind?: TerminalKind; cwd?: string; title?: string; workstreamId?: string; gitBranch?: string; resumeSessionId?: string; cols?: number; rows?: number }) =>
+    create: (input: { kind?: TerminalKind; cwd?: string; title?: string; task?: string; branchFrom?: string; handoff?: string; directoryContextReviewed?: boolean; reviewedContext?: string; workstreamId?: string; gitBranch?: string; resumeSessionId?: string; cols?: number; rows?: number }) =>
       requestJson<TerminalSessionRecord>('/terminals', { method: 'POST', body: input }),
     list: async () => {
       const response = await requestJson<{ terminals: TerminalSessionRecord[] }>('/terminals')
@@ -539,6 +544,8 @@ contextBridge.exposeInMainWorld('gogoagent', {
       requestJson<TerminalDecision>(terminalPath(id, 'decision')),
     respondDecision: (id: string, input: { text: string; choice?: boolean; decisionId?: string; submit?: boolean }) =>
       requestJson<{ ok: boolean; submitted: boolean; receipt: TerminalDecisionReceipt | null }>(terminalPath(id, 'respond'), { method: 'POST', body: input }),
+    pasteContext: (id: string, directory: string, text: string) =>
+      requestJson<void>(terminalPath(id, 'paste-context'), { method: 'POST', body: { directory, text } }),
     write: (id: string, data: string) =>
       requestJson<void>(terminalPath(id, 'write'), { method: 'POST', body: { data } }),
     resize: (id: string, cols: number, rows: number, options?: { forceRedraw?: boolean }) =>

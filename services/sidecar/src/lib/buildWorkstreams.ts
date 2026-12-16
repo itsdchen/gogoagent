@@ -1,3 +1,4 @@
+import path from 'node:path'
 import type { Project, SessionRecord, WorkLocationRecord } from '@gogoagent/shared'
 import { clampTitle, slugName, stableId } from './utils.js'
 
@@ -14,6 +15,10 @@ function branchKey(session: SessionRecord) {
   const b = session.gitBranch
   if (!b || b === 'HEAD') return '__no_branch__'
   return b
+}
+
+function discoveredKey(session: SessionRecord) {
+  return `${session.projectId}::${branchKey(session)}:${session.startedAt}`
 }
 
 function titleCase(value: string) {
@@ -206,28 +211,44 @@ export function buildWorkstreams(
   const hardAttachedSessions = sessions.filter((session) => session.workstreamId)
   const bucketableSessions = sessions.filter((session) => !session.workstreamId)
 
-  // Group by (repoId, branch), then split each group into runs separated by
-  // gaps > threshold. Each run is one workstream.
+  // Discovered sessions in sibling folders may share a Git root and branch.
+  // Keep the original ID formula for runs that stay in the same folder.
   const buckets = new Map<string, SessionRecord[]>()
   for (const session of bucketableSessions) {
-    const key = `${session.projectId}::${branchKey(session)}`
+    const key = JSON.stringify([session.projectId, branchKey(session), path.resolve(session.cwd)])
     const bucket = buckets.get(key) ?? []
     bucket.push(session)
     buckets.set(key, bucket)
   }
 
   const workstreams: Project[] = []
-  for (const [bucketKey, bucketSessions] of buckets) {
+  // Two folders can have the same first timestamp. Reserve explicit resume
+  // owners first and break ties by folder, independent of scan order. A
+  // terminal added later from a different cwd cannot move the original.
+  const directoryById = new Map<string, string>()
+  for (const session of hardAttachedSessions) {
+    if (session.workstreamId?.startsWith('workstream-') && session.workstreamId === stableId('workstream', discoveredKey(session))) {
+      directoryById.set(session.workstreamId, path.resolve(session.cwd))
+    }
+  }
+  for (const key of [...buckets.keys()].sort()) {
+    const bucketSessions = buckets.get(key)!
     bucketSessions.sort((a, b) => a.startedAt.localeCompare(b.startedAt))
 
     let run: SessionRecord[] = []
     const flush = () => {
       if (run.length === 0) return
       const first = run[0]
-      const repoRoot = first.cwd // cwd is close enough; repoRoot proper requires the artifact lookup
+      const repoRoot = path.resolve(first.cwd)
       const branch = first.gitBranch && first.gitBranch !== 'HEAD' ? first.gitBranch : undefined
+      const legacyKey = discoveredKey(first)
+      let id = stableId('workstream', legacyKey)
+      if (directoryById.has(id) && directoryById.get(id) !== repoRoot) {
+        id = stableId('workstream', `${legacyKey}:${repoRoot}`)
+      }
+      directoryById.set(id, repoRoot)
       workstreams.push(makeWorkstream(
-        stableId('workstream', `${bucketKey}:${first.startedAt}`),
+        id,
         run,
         repoRoot,
         branch,
@@ -267,7 +288,7 @@ export function buildWorkstreams(
     const fallback = makeWorkstream(
       attachedId,
       [session],
-      session.cwd,
+      path.resolve(session.cwd),
       branch,
       statsIndex,
     )

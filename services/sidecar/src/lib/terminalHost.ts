@@ -2,7 +2,9 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import * as pty from 'node-pty'
-import { compactHomePath } from './utils.js'
+import type { TerminalContextStatus } from '@gogoagent/shared'
+import { canonicalDirectory } from './directoryFindings.js'
+import { compactHomePath, launchPromptKey } from './utils.js'
 
 export type TerminalKind = 'shell' | 'claude' | 'codex' | 'agy'
 type TerminalStatus = 'running' | 'exited'
@@ -20,6 +22,7 @@ export interface TerminalSessionRecord {
   userInteracted?: boolean
   needsInput?: boolean
   bracketedPasteMode?: boolean
+  contextStatus?: TerminalContextStatus
   altScreenMode?: boolean
   exitCode?: number
   startedAt: string
@@ -38,16 +41,21 @@ interface TerminalSession {
   redrawBounceTimer?: ReturnType<typeof setTimeout>
   logStream?: fs.WriteStream
   metadataPath?: string
+  promptKey?: string
+  retainedSource?: boolean
+  contextDraft?: string
+  pasteTimer?: ReturnType<typeof setTimeout>
   closed?: boolean
   finalized?: boolean
   lastWriteBreadcrumbAt?: number
   lastActivityMetadataWriteAt?: number
   recentVisibleOutput?: string
+  ansiModeTail?: string
 }
 
 export type TerminalEvent =
   | { type: 'created'; payload: TerminalSessionRecord }
-  | { type: 'data'; payload: { id: string; data: string; logBytes?: number; lastActivityAt?: string; needsInput?: boolean; needsInputChanged?: boolean } }
+  | { type: 'data'; payload: { id: string; data: string; logBytes?: number; lastActivityAt?: string; needsInput?: boolean; needsInputChanged?: boolean; contextStatus?: TerminalContextStatus } }
   | { type: 'exit'; payload: { id: string; record: TerminalSessionRecord } }
   | { type: 'closed'; payload: { id: string } }
 
@@ -68,6 +76,8 @@ export interface CreateTerminalInput {
   readOnlyPlan?: boolean
   addDirs?: string[]
   initialPrompt?: string
+  contextDraft?: string
+  includesFindings?: boolean
   cols?: number
   rows?: number
   indexImmediately?: boolean
@@ -101,12 +111,8 @@ export function addTerminalEventListener(listener: (event: TerminalEvent) => voi
 
 function safeCwd(cwd: string | undefined) {
   if (!cwd) return os.homedir()
-  try {
-    if (fs.existsSync(cwd) && fs.statSync(cwd).isDirectory()) return cwd
-  } catch {
-    // Fall through to home.
-  }
-  return os.homedir()
+  if (fs.statSync(cwd).isDirectory()) return cwd
+  throw new Error('The requested working directory is unavailable.')
 }
 
 function shellArgPosix(value: string) {
@@ -244,7 +250,8 @@ function makeTerminalMetadataPath(record: TerminalSessionRecord) {
 function writeTerminalMetadata(session: TerminalSession) {
   if (!session.metadataPath) return
   try {
-    fs.writeFileSync(session.metadataPath, `${JSON.stringify({ version: 1, ...session.record }, null, 2)}\n`, { mode: 0o600 })
+    const metadata = { version: 1, ...session.record, promptKey: session.promptKey, retainedSource: session.retainedSource }
+    fs.writeFileSync(session.metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, { mode: 0o600 })
   } catch (error) {
     session.record.logError = error instanceof Error ? error.message : String(error)
   }
@@ -441,6 +448,9 @@ function closeTerminalLog(session: TerminalSession) {
 }
 
 function finalizeTerminalSession(session: TerminalSession, exitCode?: number, notify = true) {
+  clearTimeout(session.pasteTimer)
+  session.contextDraft = undefined
+  if (session.record.contextStatus === 'waiting') session.record.contextStatus = 'skipped'
   if (session.redrawBounceTimer) {
     clearTimeout(session.redrawBounceTimer)
     session.redrawBounceTimer = undefined
@@ -459,12 +469,78 @@ function finalizeTerminalSession(session: TerminalSession, exitCode?: number, no
   if (notify && !session.closed) emit({ type: 'exit', payload: { id: session.record.id, record: session.record } })
 }
 
+// Sharing is durable work, but it is not a keystroke or a native conversation.
+export function retainDraftSource(workstreamId: string) {
+  for (const session of terminalSessions.values()) {
+    if (session.record.workstreamId !== workstreamId || session.closed || !session.metadataPath
+      || session.record.logError || !session.record.logPath) continue
+    session.retainedSource = true
+    writeTerminalMetadata(session)
+    if (!session.record.logError) return true
+  }
+  return false
+}
+
 export function terminalRecords() {
   return [...terminalSessions.values()].map((session) => session.record)
 }
 
 export function hasTerminal(id: string) {
   return terminalSessions.has(id)
+}
+
+function contextReady(session: TerminalSession) {
+  const { record } = session
+  return !session.closed && record.status === 'running' && record.kind !== 'shell'
+    && record.bracketedPasteMode && !record.needsInput
+}
+
+function finishDraft(session: TerminalSession, status: 'pasted' | 'skipped') {
+  clearTimeout(session.pasteTimer)
+  session.contextDraft = undefined
+  session.record.contextStatus = status
+  emit({ type: 'data', payload: { id: session.record.id, data: '', contextStatus: status } })
+}
+
+function contextPayload(text: string) {
+  return '\x1b[200~' + text.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, '') + '\n\n\x1b[201~'
+}
+
+// Keep the draft until a stable paste window, actual user input, or exit.
+// Automatic paste must never count as a submitted task or advance an approval.
+function scheduleDraft(session: TerminalSession) {
+  if (!session.contextDraft) return
+  if (!contextReady(session)) {
+    clearTimeout(session.pasteTimer)
+    session.pasteTimer = undefined
+    return
+  }
+  if (session.pasteTimer) return
+  session.pasteTimer = setTimeout(() => {
+    session.pasteTimer = undefined
+    if (!session.contextDraft || !contextReady(session)) return
+    try {
+      session.ptyProcess.write(contextPayload(session.contextDraft))
+      finishDraft(session, 'pasted')
+    } catch {
+      finishDraft(session, 'skipped')
+    }
+  }, 300)
+  session.pasteTimer.unref()
+}
+
+export function pasteReviewedContext(
+  id: string,
+  directory: string,
+  text: string,
+): 'ok' | 'directory_mismatch' | 'not_ready' {
+  const session = terminalSessions.get(id)
+  if (!session || !text.trim()) return 'not_ready'
+  if (canonicalDirectory(session.record.cwd) !== canonicalDirectory(directory)) return 'directory_mismatch'
+  if (!contextReady(session)) return 'not_ready'
+  session.ptyProcess.write(contextPayload(text))
+  finishDraft(session, 'pasted')
+  return 'ok'
 }
 
 export function createTerminal(input: CreateTerminalInput) {
@@ -507,6 +583,15 @@ export function createTerminal(input: CreateTerminalInput) {
   }
 
   const session: TerminalSession = { record, ptyProcess, cols: initialCols, rows: initialRows }
+  if (kind !== 'shell' && input.contextDraft) {
+    session.contextDraft = input.contextDraft
+    record.contextStatus = 'waiting'
+  } else if (input.initialPrompt && input.includesFindings) {
+    record.contextStatus = 'sent'
+  }
+  if (input.initialPrompt && !input.readOnlyPlan && !input.resumeSessionId && (kind === 'codex' || kind === 'claude' || kind === 'agy')) {
+    session.promptKey = launchPromptKey(input.initialPrompt)
+  }
   session.logStream = startTerminalLog(session)
   session.metadataPath = makeTerminalMetadataPath(record)
   appendTerminalLog(session, terminalLogHeader(record))
@@ -520,13 +605,15 @@ export function createTerminal(input: CreateTerminalInput) {
   ptyProcess.onData((data) => {
     if (session.closed) return
     appendTerminalLog(session, data)
-    const lastEnablePaste = data.lastIndexOf('\x1b[?2004h')
-    const lastDisablePaste = data.lastIndexOf('\x1b[?2004l')
+    const ansiScan = (session.ansiModeTail ?? '') + data
+    session.ansiModeTail = ansiScan.slice(-16)
+    const lastEnablePaste = ansiScan.lastIndexOf('\x1b[?2004h')
+    const lastDisablePaste = ansiScan.lastIndexOf('\x1b[?2004l')
     if (lastEnablePaste !== -1 || lastDisablePaste !== -1) {
       record.bracketedPasteMode = lastEnablePaste > lastDisablePaste
     }
-    const lastEnterAlt = Math.max(data.lastIndexOf('\x1b[?1049h'), data.lastIndexOf('\x1b[?1047h'), data.lastIndexOf('\x1b[?47h'))
-    const lastExitAlt = Math.max(data.lastIndexOf('\x1b[?1049l'), data.lastIndexOf('\x1b[?1047l'), data.lastIndexOf('\x1b[?47l'))
+    const lastEnterAlt = Math.max(ansiScan.lastIndexOf('\x1b[?1049h'), ansiScan.lastIndexOf('\x1b[?1047h'), ansiScan.lastIndexOf('\x1b[?47h'))
+    const lastExitAlt = Math.max(ansiScan.lastIndexOf('\x1b[?1049l'), ansiScan.lastIndexOf('\x1b[?1047l'), ansiScan.lastIndexOf('\x1b[?47l'))
     if (lastEnterAlt !== -1 || lastExitAlt !== -1) {
       record.altScreenMode = lastEnterAlt > lastExitAlt
     }
@@ -534,6 +621,7 @@ export function createTerminal(input: CreateTerminalInput) {
     session.recentVisibleOutput = appendNeedsInputContext(session.recentVisibleOutput, data)
     const needsInput = inferNeedsInput(record, data, session.recentVisibleOutput)
     const needsInputChanged = updateNeedsInput(session, needsInput)
+    scheduleDraft(session)
     emit({ type: 'data', payload: { id, data, logBytes: record.logBytes, lastActivityAt, needsInput: record.needsInput ?? false, needsInputChanged } })
   })
   ptyProcess.onExit(({ exitCode }) => {
@@ -586,6 +674,9 @@ export function writeTerminal(id: string, data: string) {
   const session = terminalSessions.get(id)
   if (!session || session.closed || session.record.status !== 'running') return false
   const inputDetail = terminalInputBreadcrumbDetail(data)
+  if (session.contextDraft && (inputDetail.meaningful || inputDetail.ctrlC || inputDetail.ctrlD)) {
+    finishDraft(session, 'skipped')
+  }
   if (data) {
     markTerminalActivity(session, inputDetail.submitted || inputDetail.ctrlC || inputDetail.ctrlD)
   }

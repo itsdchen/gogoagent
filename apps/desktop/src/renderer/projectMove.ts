@@ -16,6 +16,8 @@ function readLinks(): Map<string, DesktopLink> {
 export function setupProjectMoves(ui: {
   find: (id: string) => Project | undefined
   openLocal: (id: string) => void
+  launch: (project: Project, branch: boolean) => void
+  related: (project: Project) => void
   refresh: (ids: string[]) => void
   save: (ids: string[]) => Promise<void>
   notice: (message: string) => void
@@ -86,31 +88,40 @@ export function setupProjectMoves(ui: {
     menuId = project.id
     const link = links.get(menuId)
     action.textContent = link ? 'Open on ' + link.label : busy || scanning ? 'View project transfer' : 'Move to desktop…'
+    action.classList.toggle('hidden', window.gogoagent.system.remote)
+    for (const id of ['project-new-here', 'project-branch', 'project-related']) {
+      const button = get(id)
+      button.classList.toggle('hidden', !!link)
+      button.onclick = () => {
+        menu.hidePopover()
+        if (id === 'project-related') ui.related(project)
+        else ui.launch(project, id === 'project-branch')
+      }
+    }
     get('move-local').classList.toggle('hidden', !link)
     get('move-unlink').classList.toggle('hidden', !link)
     menu.showPopover()
     menu.style.left = Math.max(4, Math.min(x, innerWidth - menu.offsetWidth - 6)) + 'px'
     menu.style.top = Math.max(4, Math.min(y, innerHeight - menu.offsetHeight - 6)) + 'px'
-    action.focus()
+    const firstAction = link ? action : get('project-new-here')
+    firstAction.focus()
   }
 
   const list = get('projects-list')
-  if (!window.gogoagent.system.remote) {
-    list.addEventListener('contextmenu', event => {
-      const card = (event.target as Element).closest<HTMLElement>('.project-card:not(.archived)')
-      if (!card) return
-      event.preventDefault()
-      showMenu(card, event.clientX, event.clientY)
-    })
-    list.addEventListener('keydown', event => {
-      if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
-      const card = (event.target as Element).closest<HTMLElement>('.project-card:not(.archived)')
-      if (!card) return
-      event.preventDefault()
-      const rect = card.getBoundingClientRect()
-      showMenu(card, rect.left + 20, rect.top + 25)
-    })
-  }
+  list.addEventListener('contextmenu', event => {
+    const card = (event.target as Element).closest<HTMLElement>('.project-card:not(.archived)')
+    if (!card) return
+    event.preventDefault()
+    showMenu(card, event.clientX, event.clientY)
+  })
+  list.addEventListener('keydown', event => {
+    if (event.key !== 'ContextMenu' && !(event.shiftKey && event.key === 'F10')) return
+    const card = (event.target as Element).closest<HTMLElement>('.project-card:not(.archived)')
+    if (!card) return
+    event.preventDefault()
+    const rect = card.getBoundingClientRect()
+    showMenu(card, rect.left + 20, rect.top + 25)
+  })
   get('move-local').onclick = () => { menu.hidePopover(); ui.openLocal(menuId) }
   get('move-unlink').onclick = () => {
     menu.hidePopover()

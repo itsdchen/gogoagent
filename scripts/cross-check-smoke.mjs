@@ -622,14 +622,269 @@ try {
   assert.equal(cleanHud.whereWeAre.unverifiedEditFiles.length, 0, 'Trailing doc-only AGENTS.md edit must not dirty code verification')
   assert.equal(cleanHud.regressionWatch.alerts.length, 0, 'Quiet-by-default: clean verified turn must trigger 0 alerts')
 
+  // Codex may return a process session first and the actual exit code on a later poll.
+  const processLog = path.join(base, 'codex-process.jsonl')
+  const processRows = []
+  const indexedMessages = []
+  const processHud = async (...payloads) => {
+    const at = new Date().toISOString()
+    for (const payload of payloads) processRows.push(JSON.stringify({ type: 'response_item', timestamp: at, payload }))
+    await writeFile(processLog, processRows.join('\n') + '\n')
+    return buildWorkstreamSupervisorHudState({
+      project: { ...hudProject, id: 'process-test', repoRoot: cleanRepo, sessionIds: ['process-session'] },
+      sessionResults: [{
+        session: { id: 'process-session', agentKind: 'codex', transcriptPath: processLog, title: 'Run tests', updatedAt: at },
+        messages: indexedMessages, artifacts: [], candidates: [],
+      }],
+      terminals: [], baseAuditDir: auditBase,
+    })
+  }
+  const command = (call_id, args) => ({
+    type: 'function_call', call_id, name: args.cmd ? 'exec_command' : 'write_stdin', arguments: JSON.stringify(args),
+  })
+  const output = (call_id, output) => ({ type: 'function_call_output', call_id, output })
+  const running = await processHud(
+    command('first', { cmd: 'pnpm test:reader' }),
+    output('first', 'Process running with session ID 123\nOutput:\nFixture {"exit_code":0}'),
+    command('second', { cmd: 'pnpm typecheck' }),
+    output('second', JSON.stringify({ session_id: 456, exit_code: null })),
+    command('poll1', { session_id: 123, chars: '' }),
+    output('poll1', 'Process running with session ID 123\nOutput:\nstill running'),
+  )
+  assert.equal(running.whereWeAre.lastGreenCheck, undefined)
+  assert.deepEqual(running.whatsGoingOn.recentChecks.map(c => c.status), ['running', 'running'])
+  assert.match(running.narrative.steps[0].details.join(' '), /test:reader \(running\)/)
+  const settled = await processHud(
+    command('poll2', { session_id: 456, chars: '' }),
+    output('poll2', JSON.stringify({ exit_code: 0, output: 'OK' })),
+    command('poll3', { session_id: 123, chars: '' }),
+    output('poll3', 'Process exited with code 1\nOutput:\nFAIL'),
+    { type: 'custom_tool_call', name: 'apply_patch', call_id: 'patch', input: '*** Begin Patch\n*** Update File: src/reader.ts\n@@\n-a\n+b\n*** End Patch' },
+  )
+  assert.deepEqual(settled.whatsGoingOn.recentChecks.map(c => [c.command, c.status, c.exitCode]), [
+    ['pnpm test:reader', 'failed', 1], ['pnpm typecheck', 'passed', 0],
+  ])
+  assert.equal(settled.whereWeAre.lastGreenCheck.command, 'pnpm typecheck')
+  assert.equal(settled.whereWeAre.unresolvedFailures[0].command, 'pnpm test:reader')
+  const outcome = settled.narrative.steps[0].details.join(' ')
+  assert.match(outcome, /test:reader \(failed\)/)
+  assert.match(outcome, /reader.ts \(pending\)/)
+  assert.doesNotMatch(outcome, /write_stdin|Edited reader.ts/)
+
+  // Tool-level verify failure without an exit code must settle as failed (not stuck running),
+  // and an abandoned backgrounded process followed by assistant_reply must not wedge phase.
+  const toolFailed = await processHud(
+    command('third', { cmd: 'pnpm test:unit' }),
+    output('third', 'exec_command failed: sandbox unavailable'),
+  )
+  assert.equal(toolFailed.whatsGoingOn.recentChecks[0]?.command, 'pnpm test:unit')
+  assert.equal(toolFailed.whatsGoingOn.recentChecks[0]?.status, 'failed')
+  assert.ok(!toolFailed.whatsGoingOn.recentChecks.some(c => c.status === 'running'))
+
+  const bgAndDone = await processHud(
+    command('bg', { cmd: 'pnpm test:watch' }),
+    output('bg', 'Process running with session ID 789\nOutput:\nwatching'),
+    { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'All done and verified.' }] },
+  )
+  assert.equal(bgAndDone.whereWeAre.phase, 'claimed_done', 'abandoned background command must not wedge phase after assistant_reply')
+  assert.ok(!bgAndDone.whatsGoingOn.recentChecks.some(c => c.status === 'running'), 'completed reply must not show orphaned running checks')
+  assert.match(bgAndDone.narrative.steps[0].details.join(' '), /test:watch \(outcome unknown\)/)
+
+  const reply = (text, phase) => ({ type: 'message', role: 'assistant', phase, content: [{ type: 'output_text', text }] })
+  const userMessage = text => ({ type: 'message', role: 'user', content: [{ type: 'input_text', text }] })
+  const done = reply('All done and verified.', 'final_answer')
+  const passed = id => output(id, 'Process exited with code 0\nOutput:\nOK')
+  const failed = id => output(id, 'Process exited with code 1\nOutput:\nFAIL')
+  const reader = { cmd: 'pnpm --filter @demo/app test:reader' }
+  processRows.length = 0
+  const mixed = await processHud(
+    command('reader', reader), failed('reader'),
+    command('types', { cmd: 'pnpm --filter @demo/app typecheck' }), passed('types'), done,
+  )
+  assert.equal(mixed.whereWeAre.verification, 'failed')
+  assert.deepEqual(mixed.whereWeAre.unresolvedFailures.map(f => f.command), [reader.cmd])
+  const rerun = await processHud(command('retry', reader), passed('retry'), done)
+  assert.equal(rerun.whereWeAre.verification, 'passed')
+  assert.deepEqual(rerun.whereWeAre.unresolvedFailures, [])
+  const nextTurn = await processHud(userMessage('Check a different component'), done)
+  assert.equal(nextTurn.whereWeAre.verification, undefined, 'previous checks cannot verify a fresh turn')
+
+  processRows.length = 0
+  const progressReport = reply('The first step is done.', 'commentary')
+  await processHud(command('long', { cmd: 'pnpm test' }), output('long', 'Process running with session ID 12\nOutput:'))
+  processRows.push(JSON.stringify({ type: 'event_msg', timestamp: new Date().toISOString(), payload: {
+    type: 'agent_message', message: progressReport.content[0].text,
+  } }))
+  const progress = await processHud(progressReport)
+  assert.equal(progress.whatsGoingOn.recentChecks[0].status, 'running')
+  const editedDuringCheck = await processHud(
+    { type: 'custom_tool_call', name: 'apply_patch', call_id: 'edit', input: '*** Begin Patch\n*** Update File: src/reader.ts\n@@\n-a\n+b\n*** End Patch' },
+    output('edit', 'Success'), command('finish', { session_id: 12, chars: '' }), passed('finish'), done,
+  )
+  assert.deepEqual(editedDuringCheck.whereWeAre.unverifiedEditFiles, ['src/reader.ts'])
+  assert.equal(editedDuringCheck.whereWeAre.verification, 'incomplete')
+
+  processRows.length = 0
+  const outOfOrder = await processHud(
+    command('old', reader), output('old', 'Process running with session ID 13\nOutput:'),
+    command('new', reader), failed('new'),
+    command('late', { session_id: 13, chars: '' }), passed('late'), done,
+  )
+  assert.equal(outOfOrder.whereWeAre.verification, 'failed', 'a late pass cannot override the newer failure')
+  assert.equal(outOfOrder.whereWeAre.unresolvedFailures[0].command, reader.cmd)
+  processRows.length = 0
+  const partial = await processHud(command('partial', reader), output('partial', 'Partial output without a code'), done)
+  assert.equal(partial.whatsGoingOn.recentChecks[0].status, 'unknown')
+  assert.match(partial.narrative.steps[0].details.join(' '), /outcome unknown/)
+  assert.equal(partial.whereWeAre.verification, 'incomplete')
+  processRows.length = 0
+  const declined = await processHud(command('declined', reader), output('declined', 'exec_command failed: rejected by user'), done)
+  assert.equal(declined.whatsGoingOn.recentChecks[0].status, 'declined')
+  assert.equal(declined.whatsGoingOn.recentChecks[0].exitCode, undefined)
+  assert.deepEqual(declined.whereWeAre.unresolvedFailures, [])
+  assert.match(declined.narrative.steps[0].details.join(' '), /declined/)
+  assert.equal(declined.whereWeAre.verification, 'incomplete')
+
+  processRows.length = 0
+  indexedMessages.push(
+    { role: 'user', text: 'Restore position in Reader', timestamp: '2025-01-01T00:00:00Z' },
+    { role: 'assistant', text: 'I will try that.', timestamp: '2025-01-01T00:00:01Z' },
+  )
+  const freshPrompt = await processHud(userMessage('Check the test suite'))
+  assert.equal(freshPrompt.narrative.goal, 'Check the test suite', 'indexed history must not displace the live request')
+  const followUp = await processHud(userMessage('Focus on the failed tests'))
+  assert.equal(followUp.narrative.goal, 'Focus on the failed tests', 'keep consecutive user messages')
+  processRows.length = 0
+  const continued = await processHud(userMessage('yes'))
+  assert.equal(continued.narrative.goal, 'Restore position in Reader', 'keep context for short acknowledgments')
+
   // 4) Validate compiled Webview HUD srcdoc runtime HTML, script syntax & CSP isolation
   const hudClientMod = path.join(root, 'apps/desktop/dist/renderer/supervisorHud.js')
-  const { buildHudSrcdoc } = await import(pathToFileURL(hudClientMod).href)
+  const { buildHudSrcdoc, createSupervisorHudController } = await import(pathToFileURL(hudClientMod).href)
   const runtimeSrcdoc = buildHudSrcdoc('test-nonce-1234', 'dark')
   const scriptMatch = runtimeSrcdoc.match(/<script>([\s\S]*?)<\/script>/)
   assert.ok(scriptMatch, 'Runtime srcdoc must contain inline Webview <script>')
   assert.doesNotThrow(() => new Function(scriptMatch[1]), 'Webview srcdoc inline script must have valid JS syntax')
   assert.ok(runtimeSrcdoc.includes("default-src 'none'"), 'Webview srcdoc must enforce strict default-src none CSP')
+
+  // Exercise the compiled frame's event handlers, including an approval that
+  // arrives while normal updates are deferred by a focused question field.
+  {
+    const handlers = {}
+    const posted = []
+    const parent = { postMessage: msg => posted.push(msg) }
+    const root = {
+      addEventListener: (name, handler) => { handlers[name] = handler },
+      querySelectorAll: () => [], setAttribute() {}, removeAttribute() {},
+    }
+    const topPhase = {}
+    const doc = {
+      getElementById: id => id === 'hud-root' ? root : id === 'top-phase' ? topPhase : { ...root },
+      querySelector: () => ({ ...root }), querySelectorAll: () => [], addEventListener() {},
+    }
+    const startFrame = new Function('window', 'document', scriptMatch[1])
+    startFrame({ parent, addEventListener: root.addEventListener }, doc)
+    const notify = data => handlers.message({ source: parent, data: { nonce: 'test-nonce-1234', ...data } })
+    const approval = { terminalId: 't1', promptId: 'p1', headline: 'Run tests?', choices: [] }
+    const update = activeApproval => notify({ type: 'hud:state', state: {
+      workstreamId: 'ws', whereWeAre: { phase: activeApproval ? 'waiting_approval' : 'editing', steps: [] },
+      narrative: { steps: [{ id: 'a', title: 'Check Reader', status: 'in_progress' }] },
+      whatsGoingOn: { activeApproval },
+    } })
+    for (const [verification, label] of [['failed', 'Checks failed'], ['incomplete', 'Verification incomplete']]) {
+      notify({ type: 'hud:state', state: {
+        workstreamId: 'ws', whereWeAre: { phase: 'claimed_done', verification, steps: [] },
+        narrative: { steps: [] }, whatsGoingOn: {},
+      } })
+      assert.equal(topPhase.textContent, label)
+    }
+    update(null)
+    doc.activeElement = { name: 'question', tagName: 'INPUT', type: 'text', closest: () => ({ dataset: { question: 'a' } }) }
+    update(approval)
+    assert.match(root.innerHTML, /active-approval-card/, 'Ask focus must not hide a new approval')
+    doc.activeElement = null
+    const row = {
+      matches: selector => selector === '[data-approval-form]',
+      querySelector: () => ({ value: 'Wait for me' }),
+      getAttribute: name => name === 'data-prompt-id' ? approval.promptId : approval.terminalId,
+    }
+    handlers.click({ target: { closest: () => ({ parentElement: row }) } })
+    assert.equal(posted.at(-1).promptId, approval.promptId)
+    assert.match(root.innerHTML, /Sending…/)
+    notify({ type: 'hud:approval-error', ...approval, error: 'Send failed' })
+    update(approval)
+    assert.match(root.innerHTML, /Send failed/)
+    assert.match(root.innerHTML, /value="Wait for me"/)
+    assert.doesNotMatch(root.innerHTML, /Sending…|disabled/)
+    update({ ...approval, promptId: 'p2' })
+    assert.doesNotMatch(root.innerHTML, /Wait for me|Send failed/)
+  }
+
+  // The question uses the host snapshot, never the terminal or a frame-supplied description.
+  const frameReplies = []
+  const questions = []
+  const frame = { contentWindow: { postMessage: msg => frameReplies.push(msg) } }
+  let receive
+  let finishQuestion
+  globalThis.window = {
+    addEventListener: (_, listener) => { receive = listener },
+    removeEventListener: () => {},
+    gogoagent: { workstreams: {
+      askOverview: async (id, request) => {
+        questions.push({ id, ...request })
+        return new Promise(resolve => { finishQuestion = resolve })
+      },
+    } },
+  }
+  try {
+    const controller = createSupervisorHudController(frame, 'dark', {
+      onRespondApproval: async () => { throw new Error('Send failed') },
+    })
+    const nonce = JSON.parse(frame.srcdoc.match(/const NONCE = (".*?")/)[1])
+    const send = data => receive({ source: frame.contentWindow, origin: 'null', data: { nonce, ...data } })
+    const state = {
+      workstreamId: 'reader',
+      narrative: { goal: 'Preserve position', steps: [
+        { id: 'scroll', title: 'Check scroll restore', summary: 'Resize resets the position.', details: ['Edited reader.ts'], status: 'in_progress' },
+      ] },
+    }
+    controller.updateState(state)
+    send({ action: 'hud-ready' })
+    const question = { action: 'ask-milestone', workstreamId: 'reader', stepId: 'scroll', question: 'Why?', details: ['untrusted detail'] }
+    send({ ...question, workstreamId: 'another' })
+    send({ ...question, stepId: 'unknown' })
+    assert.equal(questions.length, 0)
+    send(question)
+    send(question)
+    assert.equal(questions.length, 1)
+    assert.equal(questions[0].mode, 'answer')
+    assert.match(questions[0].question, /Resize resets the position.*\nEdited reader.ts/)
+    assert.doesNotMatch(questions[0].question, /untrusted detail/)
+    controller.updateState({
+      ...state, narrative: { ...state.narrative, steps: [{ id: 'generated', title: 'Investigating lost position', status: 'in_progress' }] },
+    })
+    finishQuestion({ answer: 'First reply.' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(frameReplies.at(-1).answer, 'First reply.', 'summary replacement must not discard the pending answer')
+    assert.equal(frameReplies.at(-1).stepId, 'scroll')
+    send({ ...question, question: 'What else?' })
+    assert.match(questions[1].question, /Edited reader.ts/, 'follow-ups use the original milestone evidence')
+    assert.deepEqual(questions[1].history.map(t => t.text), ['Why?', 'First reply.'])
+    controller.updateState(null)
+    controller.updateState(state)
+    finishQuestion({ answer: 'Stale reply.' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.ok(!frameReplies.some(msg => msg.answer === 'Stale reply.'))
+    const activeApproval = { terminalId: 'term', promptId: 'approval-1' }
+    controller.updateState({ ...state, whatsGoingOn: { activeApproval } })
+    send({ action: 'respond-approval', ...activeApproval, value: 'Wait for me', isChoice: false })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(frameReplies.at(-1).type, 'hud:approval-error')
+    assert.equal(frameReplies.at(-1).promptId, activeApproval.promptId)
+    controller.dispose()
+  } finally {
+    delete globalThis.window
+  }
 
   // 5) Real monorepo check on gogoagent itself: large (>300KB) renderer.ts importer must prevent false orphan alert on supervisorHud.ts
   const realRepoHud = await buildWorkstreamSupervisorHudState({
@@ -667,6 +922,124 @@ try {
   assert.ok(grouped.some((d) => d.includes('supervisorHud.ts')))
   assert.ok(grouped.some((d) => d.includes('Inspected 3 files')))
   assert.ok(grouped.length <= 3, 'Rapid micro-actions must collapse into compact grouped details')
+
+  // File churn should update the open disclosure without calling the narrator.
+  const milestonePrompts = []
+  let previousId = ''
+  const milestoneInput = {
+    workstreamId: 'ws-milestones', workstreamName: 'Reader', baseAuditDir: auditBase,
+    turns: [{ role: 'user', text: 'Keep my place in Reader' }],
+    agentSteps: [], phase: 'exploring', isAgentRunning: true, recentActivities: [],
+    enableCodex: true, minIntervalMs: 0,
+    codexRunner: async ({ prompt }) => {
+      milestonePrompts.push(prompt)
+      return JSON.stringify({
+        goal: 'Keep my place in Reader', goalChanged: false,
+        steps: [{
+          previousId, title: previousId ? 'Checking scroll after resize' : 'Investigating lost scroll position',
+          status: 'in_progress', details: ['Inspected Reader'],
+          summary: previousId ? 'The resize test failed.' : 'Testing whether resizing resets the scroll position.',
+        }],
+      })
+    },
+  }
+  await resolveHudNarrative(milestoneInput)
+  await waitForHudNarrativeIdle(milestoneInput.workstreamId)
+  const original = (await resolveHudNarrative(milestoneInput)).steps[0]
+  previousId = original.id
+  for (let i = 0; i < 20; i++) {
+    milestoneInput.recentActivities.push({ kind: 'read', summary: 'Read src/file-' + i + '.ts' })
+    const progress = await resolveHudNarrative(milestoneInput)
+    assert.equal(progress.steps[0].title, original.title)
+  }
+  milestoneInput.phase = 'verifying'
+  milestoneInput.recentActivities.push({ kind: 'mutate', summary: 'Patch src/reader.ts, src/resize.ts', isError: false })
+  const check = { kind: 'verify', summary: 'pnpm test:reader' }
+  milestoneInput.recentActivities.push(check)
+  const live = await resolveHudNarrative(milestoneInput)
+  await waitForHudNarrativeIdle(milestoneInput.workstreamId)
+  assert.equal(milestonePrompts.length, 1)
+  assert.match(live.steps[0].recentActivity.join(' '), /reader.ts, resize.ts/)
+  assert.match(live.steps[0].recentActivity.join(' '), /file-19.ts/)
+  assert.deepEqual(live.steps[0].details, ['Inspected Reader'])
+  check.isError = true
+  await resolveHudNarrative(milestoneInput)
+  await waitForHudNarrativeIdle(milestoneInput.workstreamId)
+  clearHudNarrativeCacheForTests(milestoneInput.workstreamId)
+  const refreshed = (await resolveHudNarrative(milestoneInput)).steps[0]
+  assert.equal(milestonePrompts.length, 2)
+  assert.match(milestonePrompts[1], /pnpm test:reader \(failed\)/)
+  assert.equal(refreshed.id, previousId)
+  assert.equal(refreshed.title, original.title)
+  assert.equal(refreshed.summary, 'The resize test failed.')
+
+  // Updating savedGoal must be allowed to update the goal even while an in_progress step continues,
+  // and pivoting to a new goal must not recycle a previous goal's step ID.
+  let recycleMode = 'goal-update'
+  const goalAndIdInput = {
+    ...milestoneInput,
+    savedGoal: 'Preserve scroll position across desktop resizes',
+    codexRunner: async () => {
+      if (recycleMode === 'goal-update') {
+        return JSON.stringify({
+          goal: 'Preserve scroll position across desktop resizes', goalChanged: false,
+          steps: [{ previousId, title: original.title, status: 'in_progress', summary: 'Updated goal.', details: ['Inspected Reader'] }],
+        })
+      }
+      return JSON.stringify({
+        goal: 'Start a fresh goal', goalChanged: true,
+        steps: [{ previousId: '', title: original.title, status: 'in_progress', summary: 'Fresh attempt.', details: [] }],
+      })
+    },
+  }
+  await resolveHudNarrative(goalAndIdInput)
+  await waitForHudNarrativeIdle(goalAndIdInput.workstreamId)
+  const withNewGoal = await resolveHudNarrative(goalAndIdInput)
+  assert.equal(withNewGoal.goal, 'Preserve scroll position across desktop resizes', 'savedGoal change must not be frozen by continuingGoal')
+  recycleMode = 'goal-pivot'
+  const replacedInput = {
+    ...goalAndIdInput,
+    turns: [...goalAndIdInput.turns, { role: 'user', text: 'Start a fresh goal.' }],
+  }
+  await resolveHudNarrative(replacedInput)
+  await waitForHudNarrativeIdle(replacedInput.workstreamId)
+  const replaced = await resolveHudNarrative(replacedInput)
+  assert.notEqual(replaced.steps[0].id, previousId, 'new goal step with same title must not recycle previous goal step ID')
+
+  // Repeated failed mutations should deduplicate inside grouped compact details.
+  const dedupedMutates = groupActivitiesIntoCompactDetails([
+    { kind: 'mutate', summary: 'Edit reader.ts', isError: true },
+    { kind: 'mutate', summary: 'Edit reader.ts', isError: true },
+    { kind: 'mutate', summary: 'Edit resize.ts', isError: undefined },
+    { kind: 'mutate', summary: 'Edit resize.ts', isError: undefined },
+  ])
+  assert.deepEqual(dedupedMutates, ['Edit reader.ts (failed)', 'Edit resize.ts (pending)'])
+
+  let emptyCalls = 0
+  const emptyInput = {
+    ...milestoneInput, workstreamId: 'ws-empty-steps', recentActivities: [], phase: 'exploring',
+    codexRunner: async () => {
+      emptyCalls++
+      return JSON.stringify({ goal: 'Keep my place in Reader', goalChanged: false, steps: [] })
+    },
+  }
+  await resolveHudNarrative(emptyInput)
+  await waitForHudNarrativeIdle(emptyInput.workstreamId)
+  const recovered = await resolveHudNarrative({
+    ...emptyInput, phase: 'editing', recentActivities: [{ kind: 'mutate', summary: 'Edit reader.ts', isError: false }],
+  })
+  assert.equal(recovered.steps[0].status, 'in_progress')
+  assert.deepEqual(recovered.steps[0].details, ['Edited reader.ts'])
+  assert.equal(recovered.updating, undefined)
+  assert.equal(emptyCalls, 1, 'recovery must not require another model call')
+
+  const temporary = { ...milestoneInput, workstreamId: 'ws-temporary', enableCodex: false, recentActivities: [], phase: 'editing' }
+  const stepId = async overrides => (await resolveHudNarrative({ ...temporary, ...overrides })).steps[0].id
+  const firstStep = await stepId({})
+  assert.equal(await stepId({ phase: 'exploring', recentActivities: [{ kind: 'read', summary: 'Read reader.ts' }] }), firstStep)
+  assert.notEqual(await stepId({ turns: [...temporary.turns, { role: 'user', text: 'Check the test suite' }] }), firstStep)
+  const waiting = { phase: 'waiting_approval', activeApprovalHeadline: 'Run tests?' }
+  assert.notEqual(await stepId({ ...waiting, activeApprovalId: 't:1' }), await stepId({ ...waiting, activeApprovalId: 't:2' }))
 
   const seenPrompts = []
   let codexCalls = 0

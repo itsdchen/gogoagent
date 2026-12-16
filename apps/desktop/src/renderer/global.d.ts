@@ -15,6 +15,7 @@ interface TerminalSessionRecord {
   userInteracted?: boolean
   needsInput?: boolean
   bracketedPasteMode?: boolean
+  contextStatus?: import('@gogoagent/shared').TerminalContextStatus
   altScreenMode?: boolean
   exitCode?: number
   startedAt: string
@@ -95,6 +96,8 @@ declare global {
       buffer?: {
         active: {
           readonly length: number
+          readonly baseY: number
+          readonly viewportY: number
           getLine: (y: number) => TerminalBufferLine | undefined
         }
       }
@@ -198,6 +201,9 @@ declare global {
         rename: (id: string, name: string) => Promise<{ project: import('@gogoagent/shared').Project }>
         archive: (id: string) => Promise<{ project: import('@gogoagent/shared').Project }>
         restore: (id: string) => Promise<{ project: import('@gogoagent/shared').Project }>
+        directoryContext: (directory: string) => Promise<import('@gogoagent/shared').DirectoryContext>
+        changeDirectoryFinding: (id: string, input: import('@gogoagent/shared').DirectoryFindingChange) =>
+          Promise<{ findings: import('@gogoagent/shared').DirectoryFinding[] }>
         updateState: (
           id: string,
           state: Partial<Omit<import('@gogoagent/shared').WorkstreamState, 'workstreamId' | 'updatedAt'>>,
@@ -240,6 +246,11 @@ declare global {
           workstreamId?: string
           gitBranch?: string
           resumeSessionId?: string
+          task?: string
+          branchFrom?: string
+          handoff?: string
+          directoryContextReviewed?: boolean
+          reviewedContext?: string
           cols?: number
           rows?: number
         }) => Promise<TerminalSessionRecord>
@@ -247,12 +258,13 @@ declare global {
         readLog: (id: string, maxBytes?: number) => Promise<TerminalLogReplay>
         getDecision: (id: string) => Promise<import('@gogoagent/shared').TerminalDecision>
         respondDecision: (id: string, input: { text: string; choice?: boolean; decisionId?: string; submit?: boolean }) => Promise<{ ok: boolean; submitted: boolean; receipt: import('@gogoagent/shared').TerminalDecisionReceipt | null }>
+        pasteContext: (id: string, directory: string, text: string) => Promise<void>
         write: (id: string, data: string) => Promise<void>
         resize: (id: string, cols: number, rows: number, options?: { forceRedraw?: boolean }) => Promise<void>
         kill: (id: string) => Promise<void>
         close: (id: string) => Promise<void>
         onCreated: (callback: (record: TerminalSessionRecord) => void) => () => void
-        onData: (callback: (payload: { id: string; data: string; logBytes?: number; lastActivityAt?: string; needsInput?: boolean; needsInputChanged?: boolean }) => void) => () => void
+        onData: (callback: (payload: { id: string; data: string; logBytes?: number; lastActivityAt?: string; needsInput?: boolean; needsInputChanged?: boolean; contextStatus?: import('@gogoagent/shared').TerminalContextStatus }) => void) => () => void
         onExit: (callback: (payload: { id: string; record: TerminalSessionRecord }) => void) => () => void
         onClosed: (callback: (payload: { id: string }) => void) => () => void
       }

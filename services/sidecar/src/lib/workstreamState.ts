@@ -92,6 +92,13 @@ export async function applyWorkstreamStates(workstreams: Project[]) {
   }
 }
 
+export async function discardUnstartedState(id: string) {
+  const store = await load()
+  if (!store.entries[id]) return
+  delete store.entries[id]
+  await persist()
+}
+
 export async function setWorkstreamState(
   workstreamId: string,
   patch: Partial<Omit<WorkstreamState, 'workstreamId' | 'updatedAt'>>,

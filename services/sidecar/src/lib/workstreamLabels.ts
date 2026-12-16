@@ -372,6 +372,13 @@ export async function putSuggestedWorkstreamLabel(input: WorkstreamLabelInput, n
   return label
 }
 
+export async function discardUnstartedLabel(id: string) {
+  const cache = await load()
+  if (!cache.entries[id]) return
+  delete cache.entries[id]
+  await persist()
+}
+
 export async function putManualWorkstreamLabel(workstreamId: string, name: string) {
   const label = cleanLabel(name)
   if (!label) return null

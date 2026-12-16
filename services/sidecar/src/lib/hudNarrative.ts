@@ -21,7 +21,9 @@ export interface HudLiveActivity {
   kind: 'read' | 'mutate' | 'verify' | 'other'
   summary: string
   at?: string
+  /** Set only for a known success or failure. */
   isError?: boolean
+  unconfirmed?: 'unknown' | 'declined'
 }
 
 export interface ResolveHudNarrativeParams {
@@ -31,9 +33,9 @@ export interface ResolveHudNarrativeParams {
   turns: HudDialogueTurn[]
   recentActivities: HudLiveActivity[]
   agentSteps: SupervisorHudStep[]
-  latestThinking?: string
   phase: SupervisorHudPhase
   activeApprovalHeadline?: string
+  activeApprovalId?: string
   isAgentRunning: boolean
   baseAuditDir?: string
   enableCodex?: boolean
@@ -48,6 +50,7 @@ interface PersistedNarrativeRecord {
   workstreamId: string
   fingerprint: string
   goal: string
+  savedGoal?: string
   steps: SupervisorHudMilestone[]
   updatedAt: string
 }
@@ -82,13 +85,15 @@ const NARRATIVE_OUTPUT_SCHEMA = {
         additionalProperties: false,
         properties: {
           title: { type: 'string' },
+          previousId: { type: 'string' },
+          summary: { type: 'string' },
           status: { type: 'string', enum: ['done', 'in_progress', 'upcoming'] },
           details: {
             type: 'array',
             items: { type: 'string' },
           },
         },
-        required: ['title', 'status', 'details'],
+        required: ['title', 'previousId', 'summary', 'status', 'details'],
       },
     },
   },
@@ -148,16 +153,23 @@ function stableStepId(title: string, occurrence = 1): string {
   return `step-${hash}`
 }
 
-function assignStableStepIds(items: Array<Omit<SupervisorHudMilestone, 'id'> & { id?: string }>): SupervisorHudMilestone[] {
-  const counts = new Map<string, number>()
+function assignStableStepIds(
+  items: Array<Omit<SupervisorHudMilestone, 'id'> & { id?: string }>,
+  previousGoalSteps: SupervisorHudMilestone[] = [],
+): SupervisorHudMilestone[] {
+  // A completed step can keep its ID while its old title is reused by a new step.
+  const reserved = new Set([...previousGoalSteps, ...items].map(item => item.id))
+  const used = new Set<string>()
   return items.map((item) => {
-    const norm = item.title.toLowerCase().trim()
-    const occ = (counts.get(norm) ?? 0) + 1
-    counts.set(norm, occ)
-    return {
-      ...item,
-      id: item.id && item.id.trim() ? item.id : stableStepId(item.title, occ),
+    let id = item.id
+    if (!id || used.has(id)) {
+      let occurrence = 1
+      do {
+        id = stableStepId(item.title, occurrence++)
+      } while (reserved.has(id) || used.has(id))
     }
+    used.add(id)
+    return { ...item, id }
   })
 }
 
@@ -189,6 +201,7 @@ async function loadDiskRecord(workstreamId: string, baseAuditDir?: string): Prom
           .map((s) => ({
             id: typeof s.id === 'string' && s.id ? s.id : undefined,
             title: cleanOneLine(s.title, 90),
+            summary: typeof s.summary === 'string' ? cleanOneLine(s.summary, 200) : undefined,
             status: s.status === 'done' || s.status === 'in_progress' || s.status === 'upcoming' ? s.status : 'done',
             details: Array.isArray(s.details)
               ? s.details.filter((d): d is string => typeof d === 'string' && Boolean(d.trim())).slice(0, MAX_STEP_DETAILS)
@@ -200,6 +213,7 @@ async function loadDiskRecord(workstreamId: string, baseAuditDir?: string): Prom
         workstreamId,
         fingerprint: parsed.fingerprint,
         goal: cleanOneLine(parsed.goal, 120),
+        ...(typeof parsed.savedGoal === 'string' && parsed.savedGoal.trim() ? { savedGoal: cleanOneLine(parsed.savedGoal, 110) } : {}),
         steps,
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
       }
@@ -228,6 +242,7 @@ export function groupActivitiesIntoCompactDetails(activities: HudLiveActivity[])
   if (activities.length === 0) return []
   const out: string[] = []
   let readCount = 0
+  const readFiles = new Set<string>()
   const editedFiles = new Set<string>()
   const verifyCommands: string[] = []
   const otherItems: string[] = []
@@ -235,14 +250,28 @@ export function groupActivitiesIntoCompactDetails(activities: HudLiveActivity[])
   for (const act of activities.slice(-16)) {
     const sum = cleanOneLine(act.summary, 90)
     if (!sum) continue
-    if (act.kind === 'read') {
+    if (act.unconfirmed) {
+      const label = sum + (act.unconfirmed === 'declined' ? ' (declined)' : ' (outcome unknown)')
+      const items = act.kind === 'verify' ? verifyCommands : otherItems
+      if (!items.includes(label)) items.push(label)
+    } else if (act.kind === 'read') {
       readCount += 1
+      const file = sum.match(/^Read (.+)$/i)?.[1]
+      if (file) readFiles.add(path.basename(file))
     } else if (act.kind === 'mutate') {
       const m = sum.match(/^(?:Edit|Write|Patch)\s+(.+)$/i)
-      editedFiles.add(m ? path.basename(m[1].trim()) : sum)
+      if (act.isError === undefined) {
+        const label = sum + ' (pending)'
+        if (!otherItems.includes(label)) otherItems.push(label)
+      } else if (act.isError) {
+        const label = cleanOneLine(sum, 70) + ' (failed)'
+        if (!otherItems.includes(label)) otherItems.push(label)
+      } else if (m) {
+        for (const file of m[1].split(', ')) editedFiles.add(path.basename(file.trim()))
+      } else editedFiles.add(sum)
     } else if (act.kind === 'verify') {
-      const short = sum.split(':')[0].trim()
-      const label = act.isError ? `${short} (failed)` : short
+      const short = sum.split(': ')[0].trim()
+      const label = short + (act.isError ? ' (failed)' : act.isError === false ? ' (finished)' : ' (running)')
       if (!verifyCommands.includes(label)) verifyCommands.push(label)
     } else if (!otherItems.includes(sum)) {
       otherItems.push(sum)
@@ -258,14 +287,12 @@ export function groupActivitiesIntoCompactDetails(activities: HudLiveActivity[])
     )
   }
   if (verifyCommands.length > 0) {
-    out.push(
-      verifyCommands.length <= 2
-        ? `Checks: ${verifyCommands.join(', ')}`
-        : `Ran ${verifyCommands.length} checks`,
-    )
+    out.push('Checks: ' + verifyCommands.slice(-3).join(', ') + (verifyCommands.length > 3 ? ' + more' : ''))
   }
   if (readCount > 0) {
-    out.push(readCount === 1 ? 'Inspected 1 file' : `Inspected ${readCount} files`)
+    const names = [...readFiles].slice(-3).join(', ')
+    const label = readCount === 1 ? 'Inspected 1 file' : `Inspected ${readCount} files`
+    out.push(names ? label + ' · ' + names : label)
   }
   for (const item of otherItems.slice(-2)) {
     out.push(item)
@@ -276,28 +303,15 @@ export function groupActivitiesIntoCompactDetails(activities: HudLiveActivity[])
 function summarizeLiveNowTitle(params: ResolveHudNarrativeParams): string {
   const activeAgentStep = params.agentSteps.find((s) => s.status === 'in_progress')
   if (activeAgentStep?.title) return cleanOneLine(activeAgentStep.title, 76)
-  if (params.activeApprovalHeadline) return cleanOneLine(params.activeApprovalHeadline, 76)
+  if (params.activeApprovalHeadline) return 'Waiting for approval'
+  return isActivePhase(params.phase) ? 'Working on the current request' : 'Recent activity'
+}
 
-  const latest = params.recentActivities.at(-1)
-  if (latest) {
-    if (latest.kind === 'verify') {
-      const label = latest.summary.split(':')[0].trim()
-      return cleanOneLine(`Run ${label}`, 76)
-    }
-    if (latest.kind === 'mutate') {
-      const m = latest.summary.match(/^(?:Edit|Write|Patch)\s+(.+)$/i)
-      const target = m ? path.basename(m[1].trim()) : latest.summary
-      return cleanOneLine(`Update ${target}`, 76)
-    }
-    if (latest.kind === 'read') return 'Inspecting workspace context'
-    return cleanOneLine(latest.summary, 76)
-  }
-
-  if (params.phase === 'waiting_approval') return 'Waiting for approval'
-  if (params.phase === 'verifying') return 'Running checks'
-  if (params.phase === 'editing') return 'Applying edits'
-  if (params.phase === 'exploring') return 'Exploring codebase'
-  return 'Working on current request'
+// Questions attach to the ID. A generic label can recur across unrelated
+// requests, while new tool output in the same request should keep its ID.
+function temporaryStepId(params: ResolveHudNarrativeParams, title: string): string {
+  const request = params.turns.slice().reverse().find(turn => turn.role === 'user')
+  return stableStepId(JSON.stringify(['temporary', title, request?.at, request?.text ?? params.savedGoal, params.activeApprovalId]))
 }
 
 function inferHeuristicGoal(params: ResolveHudNarrativeParams): string {
@@ -336,7 +350,7 @@ function buildHeuristicNarrative(params: ResolveHudNarrativeParams, nowIso: stri
     const title = summarizeLiveNowTitle(params)
     steps = [
       {
-        id: stableStepId(title, 1),
+        id: temporaryStepId(params, title),
         title,
         status: active ? 'in_progress' : 'done',
         details: groupedDetails.length > 0 ? groupedDetails : undefined,
@@ -370,7 +384,7 @@ function ensureApprovalAnchorStep(
   if (steps.some((s) => s.status === 'in_progress')) return steps
   const title = summarizeLiveNowTitle(params)
   return insertBeforeUpcoming(steps, {
-    id: stableStepId(`live-approval:${title}`, 1),
+    id: temporaryStepId(params, title),
     title,
     status: 'in_progress',
     details: groupedDetails.length > 0 ? groupedDetails : undefined,
@@ -379,17 +393,18 @@ function ensureApprovalAnchorStep(
 
 function computeNarrativeFingerprint(params: ResolveHudNarrativeParams): string {
   const compactTurns = params.turns.slice(-14).map((t) => `${t.role}:${cleanOneLine(t.text, 320)}`)
-  const compactActs = groupActivitiesIntoCompactDetails(params.recentActivities)
   const compactSteps = params.agentSteps.map((s) => `${s.status}:${s.title}`)
-  const activeThinking = isActivePhase(params.phase) && compactActs.length === 0 && params.latestThinking
-    ? cleanOneLine(params.latestThinking, 140)
-    : ''
+  // File reads and edits refresh the local disclosure, not the model. A check
+  // returning a result, a plan change, or a progress report can change the story.
+  const outcomes = params.recentActivities
+    .filter(a => a.kind === 'verify' && (a.isError !== undefined || a.unconfirmed))
+    .slice(-6).map(a => [cleanOneLine(a.summary, 90), a.unconfirmed ?? a.isError])
   return createHash('sha1')
     .update(JSON.stringify({
+      goal: params.savedGoal,
       turns: compactTurns,
-      acts: compactActs,
       steps: compactSteps,
-      thinking: activeThinking,
+      outcomes,
       phaseBucket: isActivePhase(params.phase) ? 'active' : 'settled',
     }))
     .digest('hex')
@@ -415,7 +430,7 @@ function buildNarrativePrompt(
         `Goal: ${previous.goal}`,
         `Steps:`,
         ...(previous.steps.length > 0
-          ? previous.steps.map((s) => `- [${s.status}] ${s.title}${s.details?.length ? ` (${s.details.join('; ')})` : ''}`)
+          ? previous.steps.map(s => JSON.stringify(s))
           : ['- (none)']),
       ].join('\n')
     : 'Previous HUD state: (none yet)'
@@ -427,10 +442,13 @@ function buildNarrativePrompt(
     `   - Infer the goal from BOTH the user's prompts AND the agent's clarifications/proposals/responses.`,
     `   - If the user replied "yes", "ok", "1", or "let's start", incorporate what they actually agreed to from the surrounding dialogue.`,
     `2. "goalChanged": true ONLY if the user clearly finished/abandoned the previous goal and pivoted to a distinct new goal. When true, start a fresh step list for the new goal only.`,
-    `3. "steps": A compact sequence of 1 to 10 meaningful milestones showing the trajectory from Before -> Now toward the current goal.`,
+    `3. "steps": A short sequence of meaningful milestones. Aim for three visible steps: the last outcome, current work and at most one agreed next step. Retain earlier completed milestones for expansion (up to ten total).`,
     `   - Each step title must be short (4 to 9 words, max 72 chars), concrete, and human-readable (never raw tool calls like "Ran grep" or "Read lines 1-200").`,
     `   - Group related micro-work and rapid back-to-back approvals/commands into ONE logical milestone (e.g. typecheck + build + smoke test = "Verify desktop build and smoke tests").`,
-    `   - Put 0 to 3 brief sub-items in "details" ONLY when grouping multiple notable sub-actions under one milestone; otherwise use an empty array [].`,
+    `   - Keep the current title and goal verbatim while the same problem is being investigated. Change milestones only for a new objective, a change in approach or completion. A file read, edit or rerun alone is not a milestone.`,
+    `   - "previousId" is the exact id of the same previous milestone, including when its status changes. Use "" for new milestones or a new goal.`,
+    `   - "summary" is one short sentence about what was learned, why it matters or what is being tested. Keep it unchanged unless the evidence changes. Use "" if unknown or redundant. Never expose private reasoning.`,
+    `   - "details" is for expansion only. List up to five concrete actions, edited files and check results supported by the evidence for THAT milestone. Never assume success from a command being started. Use [] if unknown.`,
     `   - Use status "done" for completed milestones, at most ONE "in_progress" for what the agent is trying to do RIGHT NOW ("Now"), and "upcoming" ONLY for concrete next steps explicitly agreed upon (do not invent filler upcoming steps).`,
     `   - If the agent is currently idle/waiting for the user with no active work or approval pause, mark completed milestones "done" and do not fabricate a fake "in_progress" step.`,
     ``,
@@ -445,13 +463,6 @@ function buildNarrativePrompt(
     ``,
     `Grouped recent agent tool activity:`,
     ...(groupedActs.length > 0 ? groupedActs.map((a) => `- ${a}`) : ['- (none)']),
-    ...(params.latestThinking
-      ? [
-          ``,
-          `Latest agent reasoning (current turn — use only to understand intent behind the current milestone; do not quote verbatim):`,
-          cleanOneLine(params.latestThinking, 360),
-        ]
-      : []),
     ``,
     `Agent self-reported steps (optional hint only):`,
     activeStepsText,
@@ -460,7 +471,11 @@ function buildNarrativePrompt(
   ].filter(Boolean).join('\n')
 }
 
-function parseCodexNarrativeResponse(raw: string): {
+function parseCodexNarrativeResponse(
+  raw: string,
+  previous: PersistedNarrativeRecord | null,
+  savedGoal?: string,
+): {
   goal: string
   goalChanged: boolean
   steps: SupervisorHudMilestone[]
@@ -484,8 +499,10 @@ function parseCodexNarrativeResponse(raw: string): {
   if (!goal) return null
   const goalChanged = obj.goalChanged === true
   const rawSteps = Array.isArray(obj.steps) ? obj.steps : []
-  const rawBuilt: Array<Omit<SupervisorHudMilestone, 'id'>> = []
+  const rawBuilt: Array<Omit<SupervisorHudMilestone, 'id'> & { id?: string }> = []
+  const prior = new Map((goalChanged ? [] : previous?.steps ?? []).map(s => [s.id, s]))
   let seenInProgress = false
+  let continuingGoal = false
   for (let i = 0; i < rawSteps.length && rawBuilt.length < MAX_STORED_STEPS; i += 1) {
     const item = rawSteps[i]
     if (!item || typeof item !== 'object') continue
@@ -506,13 +523,25 @@ function parseCodexNarrativeResponse(raw: string): {
           .map((d) => cleanOneLine(d, 90))
           .slice(0, MAX_STEP_DETAILS)
       : []
+    const match = typeof rec.previousId === 'string' ? prior.get(rec.previousId) : undefined
+    if (match) prior.delete(match.id)
+    const continuing = match?.status === 'in_progress' && status === 'in_progress'
+    if (continuing) continuingGoal = true
+    const summary = typeof rec.summary === 'string' ? cleanOneLine(rec.summary, 200) : ''
     rawBuilt.push({
-      title,
+      id: match?.id,
+      title: continuing ? match.title : title,
+      summary: summary || (continuing ? match.summary : undefined),
       status,
-      ...(details.length > 0 ? { details } : {}),
+      details: details.length ? details : match?.details,
     })
   }
-  return { goal, goalChanged, steps: assignStableStepIds(rawBuilt) }
+  const savedGoalChanged = cleanOneLine(savedGoal ?? '', 110) !== cleanOneLine(previous?.savedGoal ?? '', 110)
+  return {
+    goal: continuingGoal && previous && !savedGoalChanged ? previous.goal : goal,
+    goalChanged,
+    steps: assignStableStepIds(rawBuilt, goalChanged ? previous?.steps : undefined),
+  }
 }
 
 function overlayLiveStateOnCachedRecord(
@@ -530,20 +559,18 @@ function overlayLiveStateOnCachedRecord(
   const isStale = record.fingerprint !== fingerprint
   const isActivelyWorking = isActivePhase(params.phase)
 
-  if (isStale && isActivelyWorking) {
+  if (isActivelyWorking) {
     const activeIdx = steps.findIndex((s) => s.status === 'in_progress')
     if (activeIdx >= 0) {
-      if (groupedDetails.length > 0) {
-        const merged = [...(steps[activeIdx].details ?? [])]
-        for (const d of groupedDetails) {
-          if (!merged.includes(d) && merged.length < MAX_STEP_DETAILS) merged.push(d)
-        }
-        steps[activeIdx].details = merged
-      }
-    } else {
+      // This turn can span multiple milestones. Keep its live actions separate
+      // from evidence attributed to this milestone, and out of the disk cache.
+      const active = steps[activeIdx]
+      const recent = groupedDetails.filter(d => !active.details?.includes(d))
+      if (recent.length) active.recentActivity = recent
+    } else if (isStale || !steps.length || groupedDetails.length > 0) {
       const liveTitle = summarizeLiveNowTitle(params)
       steps = insertBeforeUpcoming(steps, {
-        id: stableStepId(`live:${liveTitle}`, 1),
+        id: temporaryStepId(params, liveTitle),
         title: liveTitle,
         status: 'in_progress',
         ...(groupedDetails.length > 0 ? { details: groupedDetails } : {}),
@@ -611,16 +638,18 @@ function scheduleCodexRefresh(
       await writeFile(schemaPath, JSON.stringify(NARRATIVE_OUTPUT_SCHEMA), { encoding: 'utf8', mode: 0o600 })
       const prompt = buildNarrativePrompt(params, rt.record)
       const raw = await runner({ prompt, schemaPath })
-      const parsed = parseCodexNarrativeResponse(raw)
+      const parsed = parseCodexNarrativeResponse(raw, rt.record, params.savedGoal)
       if (!parsed) {
         rt.lastErrorAtMs = Date.now()
         return
       }
+      const normalizedSavedGoal = params.savedGoal?.trim() ? cleanOneLine(params.savedGoal, 110) : undefined
       const nextRecord: PersistedNarrativeRecord = {
         version: 1,
         workstreamId: params.workstreamId,
         fingerprint,
         goal: parsed.goal,
+        ...(normalizedSavedGoal ? { savedGoal: normalizedSavedGoal } : {}),
         steps: parsed.steps,
         updatedAt: new Date().toISOString(),
       }

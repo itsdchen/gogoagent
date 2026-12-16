@@ -353,6 +353,44 @@ export async function draftWorkstreamDocument(args: {
   }
 }
 
+// Keep the evidence budget small, but include the exchange where the question
+// was discussed even if the agent has moved on to a different task.
+function chatEvidence(result: TranscriptParseResult, terms: string[]) {
+  const conversation = result.messages.filter(m => m.role === 'user' || m.role === 'assistant')
+  const messages = conversation.length ? conversation : result.messages.filter(m => m.role === 'terminal')
+  const title = result.session.title.toLowerCase()
+  let best = -1
+  let bestScore = 0
+  let offset = 0
+  if (terms.length > 0) {
+    for (let i = 0; i < messages.length; i++) {
+      const text = messages[i].text.toLowerCase()
+      // Overlap the windows so a match near a boundary has surrounding context.
+      for (let start = 0; start < text.length; start += 300) {
+        const passage = text.slice(start, start + 400)
+        const score = terms.reduce((sum, term) => sum + Number(passage.includes(term)), 0)
+        if (score > 0 && (score > bestScore || (score === bestScore && i > best))) {
+          best = i
+          bestScore = score
+          offset = start
+        }
+        if (start + 400 >= text.length) break
+      }
+    }
+  }
+  const indices = new Set<number>()
+  if (best >= 0) {
+    for (let i = Math.max(0, best - 1); i <= Math.min(best + 2, messages.length - 1); i++) indices.add(i)
+  }
+  for (let i = messages.length - 1; i >= 0 && indices.size < 6; i--) indices.add(i)
+  const lines = [...indices].sort((a, b) => a - b).map((i) => {
+    const { role, text } = messages[i]
+    const excerpt = i === best && offset ? '…' + text.slice(offset) : text
+    return role + ': ' + clip(excerpt.slice(0, 401), 400)
+  })
+  return { lines, score: bestScore + terms.reduce((sum, term) => sum + (title.includes(term) ? 4 : 0), 0) }
+}
+
 export async function askWorkstreamDocument(args: {
   project: Project
   sessionResults: TranscriptParseResult[]
@@ -366,14 +404,17 @@ export async function askWorkstreamDocument(args: {
   const available = args.sessionResults
     .filter((result) => args.project.sessionIds.includes(result.session.id))
     .sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt))
-  const ignoredTerms = new Set(['what', 'where', 'when', 'which', 'would', 'could', 'should', 'have', 'with', 'from', 'this', 'that', 'there', 'about', 'been', 'were', 'does', 'workstream', 'article', 'rewrite', 'section'])
-  const terms = [...new Set((args.question.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter((term) => !ignoredTerms.has(term)))].slice(0, 12)
-  const scored = available.map((result) => {
-    const title = result.session.title.toLowerCase()
-    const userText = result.messages.filter((message) => message.role === 'user').map((message) => message.text.toLowerCase()).join(' ').slice(0, 20_000)
-    const assistantText = result.messages.filter((message) => message.role === 'assistant').map((message) => message.text.toLowerCase()).join(' ').slice(0, 20_000)
-    return { result, score: terms.reduce((sum, term) => sum + (title.includes(term) ? 4 : 0) + (userText.includes(term) ? 2 : 0) + (assistantText.includes(term) ? 1 : 0), 0) }
-  }).filter(({ score }) => score > 0).sort((a, b) => b.score - a.score || b.result.session.updatedAt.localeCompare(a.result.session.updatedAt))
+  const ignoredTerms = new Set(['what', 'where', 'when', 'which', 'would', 'could', 'should', 'have', 'with', 'from', 'this', 'that', 'there', 'about', 'been', 'were', 'does', 'workstream', 'article', 'rewrite', 'section',
+    'the', 'was', 'are', 'for', 'and', 'did', 'why', 'how', 'selected', 'milestone', 'progress', 'done', 'upcoming', 'goal'])
+  // Exclude HUD-injected prompt instructions from retrieval terms so short
+  // questions like "Why?" match milestone facts rather than instruction prose.
+  const searchQuestion = args.question
+    .replace(/\nAnswer briefly about this milestone\.[^\n]*$/i, '')
+    .replace(/\bRecent activity across this turn, possibly other steps:/gi, '')
+  const terms = [...new Set((searchQuestion.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter((term) => !ignoredTerms.has(term)))].slice(0, 12)
+  const evidence = new Map(available.map(result => [result.session.id, chatEvidence(result, terms)]))
+  const scored = available.map(result => ({ result, score: evidence.get(result.session.id)!.score }))
+    .filter(({ score }) => score > 0).sort((a, b) => b.score - a.score || b.result.session.updatedAt.localeCompare(a.result.session.updatedAt))
   const selected = [...new Map([
     ...available.slice(0, 3),
     ...scored.map(({ result }) => result),
@@ -388,7 +429,7 @@ export async function askWorkstreamDocument(args: {
   ].slice(0, MAX_DOCUMENT_SOURCES)
   const sources = sourceSessionIds.map((id, index) => {
     const result = byId.get(id)!
-    const messages = sessionExcerptLines(result, 6, 400)
+    const messages = evidence.get(id)!.lines
     return [`[${index + 1}] ${result.session.title} · ${result.session.updatedAt}`, ...messages].join('\n')
   }).join('\n\n')
   const article = sectionNames.map((name) => `${name}: ${clip(args.current.sections[name], 5_000) || '(empty)'}`).join('\n\n')

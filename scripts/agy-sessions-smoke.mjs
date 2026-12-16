@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import assert from 'node:assert/strict'
+import { createHash, randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { chmod, mkdtemp, mkdir, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import http from 'node:http'
@@ -69,9 +70,17 @@ try {
     AppDataDir: appDataDir,
     Cloud: false,
   })
+  const parallel = path.join(testHome, 'parallel')
+  await mkdir(parallel)
+  const concurrentIds = [randomUUID(), randomUUID()]
+  const parallelEntry = id => ({ summary: {
+    ...summary(id, path.dirname(cacheDir)), WorkspaceURIs: [pathToFileURL(parallel).href],
+  } })
   await writeFile(path.join(cacheDir, 'conversation_metadata.json'), JSON.stringify({ conversations: {
     [cliId]: { summary: summary(cliId, path.join(testHome, '.gemini', 'antigravity-cli')) },
     [appId]: { summary: summary(appId, path.join(testHome, '.gemini', 'antigravity')) },
+    [unrelatedId]: { summary: { ...summary(unrelatedId, path.dirname(cacheDir)), UpdatedAt: '2026-11-14T09:00:00.000Z' } },
+    [concurrentIds[0]]: parallelEntry(concurrentIds[0]),
   } }))
   const resumeMapPath = path.join(cacheDir, 'last_conversations.json')
   await writeFile(resumeMapPath, JSON.stringify({ [workdir]: cliId, [mapOnlyWorkdir]: mapOnlyId }))
@@ -87,15 +96,28 @@ try {
     endedAt: '2026-11-14T11:20:00.000Z', logPath,
   }))
   const lateLogPath = path.join(terminalLogDir, 'late-metadata.ansi.log')
-  await writeFile(lateLogPath, 'Antigravity CLI session\r\n')
+  await writeFile(lateLogPath, `Compare this work with the older conversation ${unrelatedId}\r\n`)
   await writeFile(path.join(terminalLogDir, 'late-metadata.json'), JSON.stringify({
     id: 'term-late-metadata', kind: 'agy', title: 'Antigravity · Build race', cwd: workdir,
     workstreamId: 'terminal-workstream-term-late-metadata', status: 'exited', userInteracted: true,
     startedAt: '2026-11-14T11:00:00.000Z', lastActivityAt: '2026-11-14T12:05:00.000Z',
     endedAt: '2026-11-14T12:05:00.000Z', logPath: lateLogPath,
   }))
+  for (const task of ['research', 'testing']) {
+    const logPath = path.join(terminalLogDir, task + '.ansi.log')
+    await writeFile(logPath, 'Antigravity CLI session\r\n')
+    await writeFile(path.join(terminalLogDir, task + '.json'), JSON.stringify({
+      id: task, kind: 'agy', cwd: parallel, userInteracted: true, workstreamId: 'task-' + task,
+      promptKey: createHash('sha256').update('Task: ' + task).digest('hex'), logPath,
+      startedAt: '2026-11-14T11:00:00.000Z', endedAt: '2026-11-14T12:05:00.000Z',
+    }))
+  }
   const fakeAgy = path.join(binDir, 'agy')
-  await writeFile(fakeAgy, '#!/bin/sh\nprintf "%s\\n" "$@" > "$GOGOAGENT_TEST_AGY_ARGS"\nsleep 30\n')
+  await writeFile(fakeAgy, `#!/bin/sh
+echo "Compare with $HOME/.gemini/antigravity-cli/brain/${unrelatedId}/private.md"
+printf "%s\\n" "$@" > "$GOGOAGENT_TEST_AGY_ARGS"
+sleep 30
+`)
   await chmod(fakeAgy, 0o755)
 
   const port = await freePort()
@@ -123,7 +145,24 @@ try {
     return response.json()
   }
 
+  const firstScan = await request('/snapshot')
+  const owner = (model, id) => model.workstreams.find(ws => ws.sessionIds.includes(id)).id
+  assert(!owner(firstScan, concurrentIds[0]).startsWith('task-'), 'Neither simultaneous task can claim the first update')
+  assert.notEqual(owner(firstScan, mapOnlyId), 'terminal-workstream-term-map-only',
+    'Quoting an ID cannot claim a resume-map entry updated well after exit')
+  const metadataPath = path.join(cacheDir, 'conversation_metadata.json')
+  const metadata = JSON.parse(await readFile(metadataPath, 'utf8'))
+  metadata.conversations[concurrentIds[1]] = parallelEntry(concurrentIds[1])
+  await writeFile(metadataPath, JSON.stringify(metadata))
+  const duringLaunch = new Date('2026-11-14T11:05:00.000Z')
+  await utimes(resumeMapPath, duringLaunch, duringLaunch)
+  await request('/debug/rescan', { method: 'POST' })
   const snapshot = await request('/snapshot')
+  assert.equal(owner(firstScan, concurrentIds[0]), owner(snapshot, concurrentIds[0]))
+  assert.notEqual(owner(snapshot, concurrentIds[0]), owner(snapshot, concurrentIds[1]),
+    'Overlapping named AGY tasks must never merge through directory and time grouping')
+  assert.notEqual(owner(snapshot, unrelatedId), 'terminal-workstream-term-late-metadata',
+    'An older conversation quoted in the terminal must stay separate')
   const session = snapshot.sessions.find((entry) => entry.id === cliId)
   assert(session, 'Antigravity CLI conversation should be discovered')
   assert.equal(session.agentKind, 'agy')
@@ -137,7 +176,7 @@ try {
   assert.equal(mapOnlySession.metadataOnly, true)
   const mapOnlyWorkstream = snapshot.workstreams.find((entry) => entry.sessionIds.includes(mapOnlyId))
   assert.equal(mapOnlyWorkstream?.id, 'terminal-workstream-term-map-only',
-    'A map-only conversation mentioned by its terminal should attach to that workstream')
+    'A single map-only conversation updated during one terminal should attach to that workstream')
   const mapOnlyReview = await request(`/workstreams/${encodeURIComponent(mapOnlyWorkstream.id)}/continuation`)
   assert(mapOnlyReview.sessions.some((entry) => entry.id === mapOnlyId))
   const workstream = snapshot.workstreams.find((entry) => entry.sessionIds.includes(cliId))
@@ -206,8 +245,6 @@ try {
     AppDataDir: path.join(testHome, '.gemini', 'antigravity-cli'),
     Cloud: false,
   }
-  const metadataPath = path.join(cacheDir, 'conversation_metadata.json')
-  const metadata = JSON.parse(await readFile(metadataPath, 'utf8'))
   metadata.conversations[laterId] = { summary: laterSummary }
   await writeFile(metadataPath, JSON.stringify(metadata))
   await request('/debug/rescan', { method: 'POST' })

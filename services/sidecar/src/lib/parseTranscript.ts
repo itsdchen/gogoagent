@@ -47,36 +47,21 @@ export interface TranscriptParseResult {
   candidateCounts?: TranscriptCandidateCounts
   contentMode?: 'full' | 'index'
   historyGap?: SessionHistoryGap
-  mentionedUuids?: string[]
   terminalMetadataPath?: string
   terminalResumeSessionId?: string
+  terminalPromptKey?: string
+  terminalDraft?: boolean
   terminalEndedAt?: string
 }
 
 const INDEX_OPENER_LIMIT = 5
 const INDEX_OPENER_CHARS = 400
 const INDEX_MAX_ARTIFACTS = 200
-const INDEX_MAX_MENTIONED_UUIDS = 64
-const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi
 
 function clipIndexOpenerText(text: string): string {
   const normalized = text.replace(/\s+/g, ' ').trim()
   if (normalized.length <= INDEX_OPENER_CHARS) return normalized
   return `${normalized.slice(0, INDEX_OPENER_CHARS - 1).trimEnd()}…`
-}
-
-export function extractMentionedUuidsFromText(text: string): string[] {
-  const found: string[] = []
-  const seen = new Set<string>()
-  UUID_RE.lastIndex = 0
-  for (const match of text.matchAll(UUID_RE)) {
-    const id = match[0].toLowerCase()
-    if (seen.has(id)) continue
-    seen.add(id)
-    found.push(id)
-    if (found.length >= INDEX_MAX_MENTIONED_UUIDS) break
-  }
-  return found
 }
 
 export function computeCandidateCounts(candidates: ExtractionCandidate[]): TranscriptCandidateCounts {
@@ -138,9 +123,10 @@ export function compactTranscriptParseResult(full: TranscriptParseResult): Trans
     candidates: [],
     candidateCounts,
     contentMode: 'index',
-    ...(full.mentionedUuids?.length ? { mentionedUuids: full.mentionedUuids } : {}),
     ...(full.terminalMetadataPath ? { terminalMetadataPath: full.terminalMetadataPath } : {}),
     ...(full.terminalResumeSessionId ? { terminalResumeSessionId: full.terminalResumeSessionId } : {}),
+    ...(full.terminalPromptKey ? { terminalPromptKey: full.terminalPromptKey } : {}),
+    ...(full.terminalDraft ? { terminalDraft: true } : {}),
     ...(full.terminalEndedAt ? { terminalEndedAt: full.terminalEndedAt } : {}),
   }
 }

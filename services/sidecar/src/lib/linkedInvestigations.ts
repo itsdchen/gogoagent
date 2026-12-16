@@ -67,7 +67,7 @@ export async function listInvestigations(workstreamId: string) {
   }
 }
 
-export async function addInvestigation(parentWorkstreamId: string, title: string, question: string) {
+export async function addInvestigation(parentWorkstreamId: string, title: string, question: string, childWorkstreamId?: string) {
   return mutateSerialized((draft) => {
     if (draft.length >= MAX_INVESTIGATIONS) {
       throw new Error('Linked investigation limit reached.')
@@ -75,6 +75,7 @@ export async function addInvestigation(parentWorkstreamId: string, title: string
     const item: LinkedInvestigation = {
       id: randomUUID(), parentWorkstreamId, title: title.trim().slice(0, 120),
       question: question.trim().slice(0, 2000), createdAt: new Date().toISOString(),
+      ...(childWorkstreamId ? { childWorkstreamId, startedAt: new Date().toISOString() } : {}),
     }
     draft.push(item)
     return item
@@ -92,6 +93,19 @@ export async function removeInvestigation(parentWorkstreamId: string, id: string
     if (index < 0) return false
     draft.splice(index, 1)
     return true
+  })
+}
+
+// A new handoff owns its link. A queued investigation should go back to the queue.
+export async function rollbackInvestigationStart(childWorkstreamId: string, wasQueued: boolean) {
+  return mutateSerialized(draft => {
+    const index = draft.findIndex(item => item.childWorkstreamId === childWorkstreamId)
+    if (index < 0) return
+    if (!wasQueued) draft.splice(index, 1)
+    else {
+      delete draft[index].childWorkstreamId
+      delete draft[index].startedAt
+    }
   })
 }
 

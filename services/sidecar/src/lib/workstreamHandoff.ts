@@ -14,6 +14,7 @@ import type {
   WorkstreamHandoffImportResult,
 } from '@gogoagent/shared'
 import type { TranscriptParseResult } from './parseTranscript.js'
+import { exportDirectoryFindings, importDirectoryFindings } from './directoryFindings.js'
 import { addInvestigation, listInvestigations } from './linkedInvestigations.js'
 import { readTerminalLog, terminalRecords } from './terminalHost.js'
 import { setProjectTitle } from './titleStore.js'
@@ -499,6 +500,7 @@ export async function buildWorkstreamHandoffBundle(args: {
     investigations: investigationsResult.items
       .filter((item) => !item.childWorkstreamId)
       .map((item) => ({ title: item.title, question: item.question, createdAt: item.createdAt })),
+    ...await exportDirectoryFindings(project),
     files,
   }
 }
@@ -622,6 +624,17 @@ function renderHandoffIndexMarkdown(args: {
     lines.push('## Scratchpad Notes', '', bundle.scratchpad.trim(), '')
   }
 
+  if (Array.isArray(bundle.directoryFindings) && bundle.directoryFindings.length > 0) {
+    lines.push(
+      '## Shared Directory Findings',
+      '',
+      ...bundle.directoryFindings
+        .filter((f) => f && typeof f.text === 'string' && f.text.trim())
+        .map((f) => `- ${f.text.trim()}${f.evidence?.trim() ? ` (${f.evidence.trim()})` : ''}`),
+      '',
+    )
+  }
+
   if (patch) {
     const patchFullPath = path.join(handoffDir, patch.relativePath)
     lines.push(
@@ -684,6 +697,10 @@ export async function importWorkstreamHandoffBundle(args: {
     'ws-handoff',
     `${bundle.sourceHost || 'remote'}:${bundle.workstream.id}:${resolvedTargetRoot}`,
   )
+  const importedName = clampTitle(bundle.workstream.name.trim(), 80)
+  // Validate and import directory findings before mutating handoff files or
+  // workstream state so corrupt stores or finding limits reject cleanly.
+  const directoryFindings = await importDirectoryFindings(resolvedTargetRoot, workstreamId, importedName, bundle)
   const handoffDir = path.join(HANDOFFS_ROOT, workstreamId)
   await mkdir(handoffDir, { recursive: true, mode: 0o700 })
   await mkdir(path.join(handoffDir, 'docs'), { recursive: true, mode: 0o700 })
@@ -710,15 +727,6 @@ export async function importWorkstreamHandoffBundle(args: {
   }
 
   const handoffIndexPath = path.join(handoffDir, 'HANDOFF.md')
-  const indexMarkdown = renderHandoffIndexMarkdown({
-    bundle,
-    targetRepoRoot: resolvedTargetRoot,
-    handoffDir,
-    writtenFiles,
-  })
-  await writeFile(handoffIndexPath, indexMarkdown, { encoding: 'utf8', mode: 0o600 })
-
-  const importedName = clampTitle(bundle.workstream.name.trim(), 80)
   await setProjectTitle(workstreamId, importedName)
 
   if (bundle.state) {
@@ -781,6 +789,16 @@ export async function importWorkstreamHandoffBundle(args: {
       await addInvestigation(workstreamId, inv.title, inv.question)
     }
   }
+
+  // Use the effective destination copy so a retry or local correction cannot
+  // leave a contradictory version in the handoff document.
+  const indexMarkdown = renderHandoffIndexMarkdown({
+    bundle: { ...bundle, directoryFindings },
+    targetRepoRoot: resolvedTargetRoot,
+    handoffDir,
+    writtenFiles,
+  })
+  await writeFile(handoffIndexPath, indexMarkdown, { encoding: 'utf8', mode: 0o600 })
 
   const now = new Date().toISOString()
   const hasUncommittedPatch = writtenFiles.some((file) => file.relativePath === 'uncommitted.patch')

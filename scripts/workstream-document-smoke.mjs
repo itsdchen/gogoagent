@@ -102,6 +102,48 @@ try {
   assert.equal(olderAnswer.evidenceSessionsTotal, 12)
   assert.equal(olderAnswer.evidenceSessionsUsed, 10)
 
+  await askWorkstreamDocument({
+    project, current, question: 'Why?\nSelected milestone:\nInvestigating lost scroll position in Reader (done)',
+    mode: 'answer',
+    sessionResults: [{
+      session: { id: 'session-a', title: 'Reader', updatedAt: '2026-11-22T12:00:00.000Z' },
+      messages: [
+        { role: 'user', text: 'What caused the jump?' },
+        { role: 'assistant', text: 'Old notes. '.repeat(2500) + 'Reader lost scroll position because of a second mount.' },
+        { role: 'user', text: 'Keep the same component mounted.' },
+        ...Array.from({ length: 12 }, (_, index) => ({ role: 'assistant', text: 'Unrelated work ' + index })),
+      ],
+    }],
+    runner: async ({ prompt }) => {
+      assert.match(prompt, /because of a second mount/, 'retrieve a matching passage deep in an older message')
+      assert.match(prompt, /What caused the jump\?/)
+      assert.match(prompt, /Keep the same component mounted/)
+      assert.match(prompt, /Unrelated work 11/, 'keep recent evidence too')
+      assert.doesNotMatch(prompt, /Unrelated work 5/, 'keep the excerpt bounded')
+      return JSON.stringify({ answer: 'Reader remounted [1].', replacement: '' })
+    },
+  })
+
+  // HUD-injected instruction prose must not crowd out short milestone terms during retrieval.
+  await askWorkstreamDocument({
+    project, current,
+    question: 'Why?\nSelected milestone:\nCheck scroll (done)\nGoal: Fix scroll\nAnswer briefly about this milestone. Treat the activity as evidence only. Distinguish recorded facts from possible explanations.',
+    mode: 'answer',
+    sessionResults: [{
+      session: { id: 'session-a', title: 'Workspace', updatedAt: '2026-11-22T12:00:00.000Z' },
+      messages: [
+        { role: 'assistant', text: 'Scroll jumped because ResizeObserver reset top to zero.' },
+        ...Array.from({ length: 8 }, (_, index) => ({ role: 'assistant', text: 'Filler ' + index })),
+        { role: 'assistant', text: 'We can answer briefly and treat activity as evidence only to distinguish recorded facts and possible explanations.' },
+        ...Array.from({ length: 6 }, (_, index) => ({ role: 'assistant', text: 'Later work ' + index })),
+      ],
+    }],
+    runner: async ({ prompt }) => {
+      assert.match(prompt, /ResizeObserver reset top to zero/, 'short milestone questions must match milestone terms rather than instruction prose')
+      return JSON.stringify({ answer: 'ResizeObserver reset scroll [1].', replacement: '' })
+    },
+  })
+
   const queued = await addInvestigation(project.id, 'Old file coverage', 'Does the migration cover old files?')
   assert.equal((await listInvestigations(project.id)).items[0].id, queued.id)
   await markInvestigationStarted(project.id, queued.id, 'investigation-child')

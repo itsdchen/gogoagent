@@ -61,6 +61,8 @@
             </div>
             <div id="global-cwd-suggestions" class="directory-suggestions hidden" role="listbox" aria-label="Directory suggestions"></div>
           </div>
+          <div id="launch-location" class="meta"></div>
+          <div id="launch-warning" class="meta" role="status"></div>
           <div class="launch-kind-control" role="radiogroup" aria-label="Tool to start">
             <label>
               <input id="global-launch-claude" type="radio" name="global-launch-kind" value="claude" checked />
@@ -79,6 +81,14 @@
               <span><span class="button-icon" data-icon="terminal" aria-hidden="true"></span>Shell</span>
             </label>
           </div>
+          <details id="launch-findings" class="hidden">
+            <summary></summary>
+            <div></div>
+          </details>
+          <label id="launch-handoff" class="hidden">Review handoff
+            <textarea maxlength="1200" rows="4" placeholder="What should the new agent know?"></textarea>
+          </label>
+          <textarea id="global-task" maxlength="1200" rows="2" aria-label="Task to send on start" placeholder="Optional task to send on start"></textarea>
           <button id="new-workstream-button" type="button" title="Start Claude in this directory.">
             <span class="button-icon" data-icon="bot" aria-hidden="true"></span>
             <span class="button-label">Start Claude</span>
@@ -86,22 +96,9 @@
           <p id="global-launch-status" class="meta"></p>
         </section>
 
-        <section id="attention-section" class="attention-panel hidden" aria-labelledby="attention-label">
-          <div class="mini-section-header">
-            <p id="attention-label" class="label">Needs you</p>
-            <span id="attention-count" class="badge attention-count">0</span>
-          </div>
-          <div id="attention-list" class="attention-list"></div>
-        </section>
-
         <div class="projects-column">
           <div class="mini-section-header">
             <p class="label">Workstreams</p>
-            <button id="label-workstreams-button" class="link-button" type="button" title="Use the local Codex CLI to improve workstream names that are missing or out of date.">
-              <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
-              <span class="button-label">Improve names</span>
-            </button>
-            <button id="label-workstreams-retry-button" class="link-button hidden" type="button" title="Retry the workstream names that failed.">Retry</button>
             <button
               id="show-archived-button"
               class="link-button"
@@ -111,9 +108,31 @@
               <span class="button-icon" data-icon="archive" aria-hidden="true"></span>
               <span class="button-label">Archived</span>
             </button>
+            <button id="workstreams-more" class="icon-button link-button" type="button" popovertarget="workstreams-menu" title="Workstream list options" aria-label="Workstream list options">
+              <span class="button-icon" data-icon="more" aria-hidden="true"></span>
+            </button>
+            <div id="workstreams-menu" class="action-menu" popover="auto" role="group" aria-label="All workstreams">
+              <button id="label-workstreams-button" type="button" title="Use the local Codex CLI to improve workstream names that are missing or out of date.">
+                <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
+                <span class="button-label">Improve names</span>
+              </button>
+              <button id="label-workstreams-retry-button" class="hidden" type="button">Retry failed names</button>
+              <button id="document-auto-toggle" type="button" aria-pressed="true">
+                <span class="button-icon" data-icon="refresh-cw" aria-hidden="true"></span>
+                <span class="button-label">Auto-update documents</span>
+                <span class="toggle-state" aria-hidden="true"></span>
+              </button>
+            </div>
           </div>
           <p class="meta" id="label-workstreams-status"></p>
           <input id="projects-search" type="search" placeholder="Search workstreams…" />
+          <div id="directory-filter" class="hidden">
+            <div class="mini-section-header">
+              <span></span>
+              <button type="button" class="link-button" id="clear-directory" aria-label="Clear directory filter">×</button>
+            </div>
+            <button type="button" class="link-button" id="new-in-directory">+ New workstream here…</button>
+          </div>
           <div id="projects-list" class="list"></div>
         </div>
       </aside>
@@ -131,7 +150,7 @@
               <button id="workstreams-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="sidebar">← Workstreams <span id="workstreams-toggle-count" class="badge attention-count hidden"></span></button>
               <p class="eyebrow" id="detail-subtitle">Workstream</p>
               <div class="detail-title-row">
-                <h2 id="detail-title">—</h2>
+                <h2 class="detail-heading"><button id="detail-title" type="button" title="Rename workstream">—</button></h2>
                 <input
                   id="rename-input"
                   class="detail-title-input hidden"
@@ -140,42 +159,6 @@
                   spellcheck="true"
                   aria-label="Workstream name"
                 />
-                <button
-                  id="rename-workstream-button"
-                  class="icon-button secondary-button project-only"
-                  type="button"
-                  title="Edit this workstream's saved display name."
-                  aria-label="Rename workstream"
-                >
-                  <span class="button-icon" data-icon="pencil" aria-hidden="true"></span>
-                </button>
-                <button
-                  id="archive-workstream-button"
-                  class="icon-button secondary-button project-only"
-                  type="button"
-                  title="Archive this workstream and hide it from the default list."
-                  aria-label="Archive workstream"
-                >
-                  <span class="button-icon" data-icon="archive" aria-hidden="true"></span>
-                </button>
-                <button
-                  id="suggest-title-button"
-                  class="icon-button secondary-button project-only"
-                  type="button"
-                  title="Suggest a cleaner title for this workstream."
-                  aria-label="Suggest workstream title"
-                >
-                  <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
-                </button>
-                <button
-                  id="terminal-focus-button"
-                  class="icon-button secondary-button project-only"
-                  type="button"
-                  title="Focus terminal."
-                  aria-label="Focus terminal"
-                >
-                  <span class="button-icon" data-icon="maximize-2" aria-hidden="true"></span>
-                </button>
                 <button
                   id="rename-save-button"
                   class="icon-button secondary-button hidden"
@@ -199,18 +182,23 @@
               <p id="rename-status" class="meta block"></p>
             </div>
             <div class="button-row workstream-action-row">
-              <button id="transcript-button" class="secondary-button project-only" type="button" title="Open the full transcript series for this workstream.">
-                <span class="button-icon" data-icon="book-open" aria-hidden="true"></span>
-                <span class="button-label">Transcript</span>
+              <button id="detail-new-here" class="icon-button secondary-button project-only" type="button" title="New workstream here…" aria-label="New workstream here">
+                <span class="button-icon" data-icon="plus" aria-hidden="true"></span>
               </button>
-              <button id="header-copy-context-button" class="secondary-button project-only" type="button" title="Copy a resume-context prompt for this workstream.">
-                <span class="button-icon" data-icon="copy" aria-hidden="true"></span>
-                <span class="button-label">Copy context</span>
+              <button id="detail-more" class="icon-button secondary-button project-only" type="button" popovertarget="detail-actions" title="More workstream actions" aria-label="More workstream actions">
+                <span class="button-icon" data-icon="more" aria-hidden="true"></span>
               </button>
-              <button id="header-send-remote-button" class="secondary-button project-only" type="button" title="Copy this workstream (Overview doc, notes, docs, transcripts, and optional git diff) to a saved remote host.">
-                <span class="button-icon" data-icon="send" aria-hidden="true"></span>
-                <span class="button-label">Send to remote</span>
-              </button>
+              <div id="detail-actions" class="action-menu" popover="auto" role="group" aria-label="Workstream actions">
+                <button id="transcript-button" type="button"><span class="button-icon" data-icon="book-open" aria-hidden="true"></span>Transcript</button>
+                <button id="header-copy-context-button" type="button"><span class="button-icon" data-icon="copy" aria-hidden="true"></span><span class="button-label">Copy context</span></button>
+                <button id="terminal-focus-button" type="button"><span class="button-icon" data-icon="maximize-2" aria-hidden="true"></span><span class="button-label">Focus terminal</span></button>
+                <hr />
+                <button id="rename-workstream-button" type="button"><span class="button-icon" data-icon="pencil" aria-hidden="true"></span>Rename</button>
+                <button id="suggest-title-button" type="button"><span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>Suggest name</button>
+                <button id="header-send-remote-button" type="button"><span class="button-icon" data-icon="send" aria-hidden="true"></span>Send to remote…</button>
+                <hr />
+                <button id="archive-workstream-button" type="button"><span class="button-icon" data-icon="archive" aria-hidden="true"></span>Archive</button>
+              </div>
             </div>
           </header>
 
@@ -231,12 +219,13 @@
           <section class="detail-card workstream-document-card">
             <div class="section-heading-row">
               <div>
-                <p class="label">Working document</p>
-                <p class="meta">A living reference for this workstream, organized by topic and linked to source sessions.</p>
+                <div class="document-heading">
+                  <p class="label">Working document</p>
+                  <span class="meta" id="document-saved"></span>
+                </div>
                 <div class="document-file-actions">
                   <button id="reading-list-toggle" class="document-file-link" type="button" aria-expanded="false" aria-controls="reading-list-card">Files to read <span id="reading-list-count">(0)</span></button>
                   <button id="read-file-by-path" class="document-file-link" type="button">Open file by path</button>
-                  <button id="document-auto-toggle" class="document-file-link" type="button" aria-pressed="true" title="Automatically draft highlights after 60 minutes of active work and ~6 screens of output. Auto-saves untouched docs; stages a review banner if you have edited it.">Auto-update: On</button>
                 </div>
               </div>
               <div class="button-row">
@@ -287,6 +276,13 @@
           </aside>
           <button id="overview-chat-backdrop" class="overview-chat-backdrop" type="button" tabindex="-1" aria-label="Close knowledge desk"></button>
           </div>
+
+          <details id="directory-findings" class="detail-card project-only overview-view">
+            <summary>Shared findings <span class="meta"></span></summary>
+            <p class="meta" id="findings-location"></p>
+            <div id="findings-list"></div>
+            <button type="button" class="secondary-button" id="share-finding">Share a finding…</button>
+          </details>
 
           <section class="detail-card workstream-changes-card project-only overview-view" aria-labelledby="workstream-changes-title">
             <div class="section-heading-row">
@@ -364,41 +360,43 @@
           </section>
 
           <section id="terminal-card" class="detail-card terminal-card terminal-view">
-            <div class="section-heading-row">
-              <div>
-                <p class="label">Terminals</p>
-                <p id="terminal-help" class="meta"></p>
-              </div>
-              <div class="terminal-toolbar-right">
-                <div id="terminal-launch-controls" class="button-row">
-                  <button id="new-claude-button" class="secondary-button" type="button" title="Start Claude Code from this directory.">
-                    <span class="button-icon" data-icon="bot" aria-hidden="true"></span>
-                    <span class="button-label">Claude</span>
-                  </button>
-                  <button id="new-codex-button" class="secondary-button" type="button" title="Start Codex from this directory.">
-                    <span class="button-icon" data-icon="code-2" aria-hidden="true"></span>
-                    <span class="button-label">Codex</span>
-                  </button>
-                  <button id="new-agy-button" class="secondary-button" type="button" title="Start Antigravity CLI from this directory.">
-                    <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
-                    <span class="button-label">AGY</span>
-                  </button>
-                  <button id="new-shell-button" class="secondary-button" type="button" title="Start a shell attached to this workstream.">
-                    <span class="button-icon" data-icon="terminal" aria-hidden="true"></span>
-                    <span class="button-label">Shell</span>
-                  </button>
-                </div>
-                <button id="terminal-hud-toggle" class="secondary-button project-only" type="button" aria-expanded="true" aria-controls="terminal-hud-pane" title="Toggle Supervisor HUD beside the terminal.">
-                  <span id="terminal-hud-toggle-dot" class="hud-toggle-dot" aria-hidden="true"></span>
-                  <span id="terminal-hud-toggle-label" class="button-label">HUD</span>
+            <div class="terminal-toolbar">
+              <div id="terminal-tabs" class="terminal-tabs" role="tablist" aria-label="Open terminals"></div>
+              <button id="terminal-resume" class="secondary-button hidden" type="button" popovertarget="terminal-resume-menu" title="Resume a saved conversation in this workstream">
+                Resume<span class="button-icon" data-icon="chevron-down" aria-hidden="true"></span>
+              </button>
+              <div id="terminal-resume-menu" class="action-menu" popover="auto" role="group" aria-label="Resume a conversation"></div>
+              <button id="terminal-add" class="secondary-button" type="button" popovertarget="terminal-launch-controls" aria-label="Add terminal" title="Start or resume a terminal in this workstream">
+                <span class="button-icon" data-icon="plus" aria-hidden="true"></span>Terminal
+              </button>
+              <div id="terminal-launch-controls" class="action-menu" popover="auto" role="group" aria-label="Start or resume a terminal">
+                <button id="new-claude-button" type="button" title="Start Claude Code from this directory.">
+                  <span class="button-icon" data-icon="bot" aria-hidden="true"></span>
+                  <span class="button-label">Claude</span>
+                </button>
+                <button id="new-codex-button" type="button" title="Start Codex from this directory.">
+                  <span class="button-icon" data-icon="code-2" aria-hidden="true"></span>
+                  <span class="button-label">Codex</span>
+                </button>
+                <button id="new-agy-button" type="button" title="Start Antigravity CLI from this directory.">
+                  <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
+                  <span class="button-label">Antigravity</span>
+                </button>
+                <button id="new-shell-button" type="button" title="Start a shell attached to this workstream.">
+                  <span class="button-icon" data-icon="terminal" aria-hidden="true"></span>
+                  <span class="button-label">Shell</span>
                 </button>
               </div>
+              <button id="terminal-hud-toggle" class="secondary-button project-only" type="button" aria-expanded="true" aria-controls="terminal-hud-pane" title="Toggle Supervisor HUD beside the terminal.">
+                <span id="terminal-hud-toggle-dot" class="hud-toggle-dot" aria-hidden="true"></span>
+                <span id="terminal-hud-toggle-label" class="button-label">HUD</span>
+              </button>
             </div>
-            <div id="terminal-tabs" class="terminal-tabs"></div>
             <div id="terminal-workspace-row" class="terminal-workspace-row">
               <div class="terminal-main-column">
                 <div id="terminal-empty" class="terminal-empty">
                   <p>No terminal running.</p>
+                  <div id="terminal-conversations" role="group" aria-label="Recent conversations"></div>
                 </div>
                 <div id="terminal-host" class="terminal-host"></div>
               </div>
@@ -414,30 +412,33 @@
                 ></iframe>
               </aside>
             </div>
-            <div id="terminal-actions" class="terminal-actions hidden">
-              <span id="terminal-status" class="meta">—</span>
-              <div class="button-row">
-                <button id="terminal-quick-read-button" class="secondary-button hidden" type="button" title="Open the most recently updated Markdown document in Reader.">
+            <div id="terminal-actions" class="terminal-actions">
+              <span id="terminal-status" class="meta" role="status"></span>
+              <button id="terminal-more" class="icon-button secondary-button hidden" type="button" popovertarget="terminal-tools" title="Terminal actions" aria-label="Terminal actions">
+                <span class="button-icon" data-icon="more" aria-hidden="true"></span>
+              </button>
+              <div id="terminal-tools" class="action-menu" popover="auto" role="group" aria-label="Terminal actions">
+                <button id="terminal-quick-read-button" class="hidden" type="button" title="Open the most recently updated Markdown document in Reader.">
                   <span class="button-icon" data-icon="book-open" aria-hidden="true"></span>
                   <span class="button-label">Read doc</span>
                 </button>
-                <button id="terminal-copy-context-button" class="secondary-button" type="button" title="Copy a resume-context prompt for this workstream.">
+                <button id="terminal-copy-context-button" type="button" title="Copy a resume-context prompt for this workstream.">
                   <span class="button-icon" data-icon="copy" aria-hidden="true"></span>
                   <span class="button-label">Copy context</span>
                 </button>
-                <button id="terminal-paste-context-button" class="secondary-button" type="button" title="Paste resume context directly into the active Claude or Codex terminal.">
+                <button id="terminal-paste-context-button" type="button" title="Review context before pasting into this terminal.">
                   <span class="button-icon" data-icon="clipboard-paste" aria-hidden="true"></span>
                   <span class="button-label">Paste context</span>
                 </button>
-                <button id="terminal-copy-log-button" class="secondary-button" type="button" title="Copy the active terminal log without ANSI color codes.">
+                <button id="terminal-copy-log-button" type="button" title="Copy the active terminal log without ANSI color codes.">
                   <span class="button-icon" data-icon="scroll-text" aria-hidden="true"></span>
-                  <span class="button-label">Log</span>
-                </button>
-                <button id="terminal-close-button" class="secondary-button" type="button" title="Close this gogoagent terminal tab after saving its log metadata.">
-                  <span class="button-icon" data-icon="x" aria-hidden="true"></span>
-                  <span class="button-label">Close</span>
+                  <span class="button-label">Copy log</span>
                 </button>
               </div>
+              <button id="terminal-close-button" class="secondary-button hidden" type="button" title="Close this terminal tab.">
+                <span class="button-icon" data-icon="x" aria-hidden="true"></span>
+                <span class="button-label">Close</span>
+              </button>
             </div>
           </section>
 
@@ -871,10 +872,27 @@
     </dialog>
 
     <div id="project-menu" popover="auto" class="terminal-context-menu" role="menu" aria-label="Workstream actions">
+      <button id="project-new-here" type="button" role="menuitem">New workstream here…</button>
+      <button id="project-branch" type="button" role="menuitem">Start with handoff…</button>
+      <button id="project-related" type="button" role="menuitem">Related workstreams</button>
       <button id="move-action" type="button" role="menuitem">Move to desktop…</button>
       <button id="move-local" type="button" role="menuitem">Open local copy</button>
       <button id="move-unlink" type="button" role="menuitem">Use local copy by default</button>
     </div>
+
+    <dialog id="finding-dialog" class="settings-dialog" aria-labelledby="finding-title">
+      <form>
+        <h2 id="finding-title">Review finding</h2>
+        <p id="finding-scope" class="meta"></p>
+        <label>Finding<textarea id="finding-text" maxlength="600" rows="5" required></textarea></label>
+        <label>Supporting evidence (optional)<input id="finding-evidence" maxlength="240" placeholder="Test, file, or other reference" /></label>
+        <p class="meta" id="finding-status" role="status"></p>
+        <div class="button-row">
+          <button type="button" class="secondary-button" id="finding-cancel">Cancel</button>
+          <button type="submit" id="finding-submit">Share with this directory</button>
+        </div>
+      </form>
+    </dialog>
 
     <dialog id="move-dialog" class="settings-dialog handoff-dialog" aria-labelledby="move-title">
       <div class="debug-dialog-header">
@@ -913,7 +931,7 @@
             <p>The working copy excludes common keys, .env files, dependencies, caches and external links. Check Git history and saved context for secrets before moving.</p>
           </details>
         </div>
-        <p class="meta">Use a trusted host. The move includes any listed Git data, saved notes, linked docs, recent transcripts and terminal logs. The local copy stays intact.</p>
+        <p class="meta">Use a trusted host. The move includes any listed Git data, saved notes, shared findings, linked docs, recent transcripts and terminal logs. The local copy stays intact.</p>
       </form>
       <progress id="move-progress" max="100" hidden></progress>
       <p id="move-status" role="status" aria-live="polite"></p>
@@ -939,7 +957,7 @@
       <section class="settings-section">
         <p class="label">What will be copied</p>
         <p id="handoff-workstream-summary" class="meta">—</p>
-        <p class="meta">Copies Overview working document, Goal/State/Next action, Scratchpad notes, Files to read, linked AGY docs, and readable previous transcripts &amp; terminal logs into <code>~/.gogoagent/handoffs/</code> on the remote host so a fresh AGY, Claude, or Codex session can inspect the prior context and continue.</p>
+        <p class="meta">Copies the Overview document, workstream state, scratchpad, reading list, linked AGY docs, transcripts and terminal logs to <code>~/.gogoagent/handoffs/</code>. Agents in the destination directory also receive this workstream’s shared findings. Resending preserves findings edited or retired there.</p>
       </section>
       <section class="settings-section">
         <form id="handoff-form" class="hosts-form">

@@ -89,7 +89,9 @@ export interface SupervisorHudMilestone {
   id: string
   title: string
   status: 'done' | 'in_progress' | 'upcoming'
+  summary?: string
   details?: string[]
+  recentActivity?: string[]
 }
 
 export interface SupervisorHudNarrative {
@@ -130,7 +132,7 @@ export interface SupervisorHudTouchedFile {
 
 export interface SupervisorHudCheckRun {
   command: string
-  status: 'passed' | 'failed' | 'running'
+  status: 'passed' | 'failed' | 'running' | 'unknown' | 'declined'
   exitCode?: number
   snippet?: string
   at: string
@@ -173,6 +175,7 @@ export interface WorkstreamSupervisorHudState {
   whereWeAre: {
     phase: SupervisorHudPhase
     phaseLabel: string
+    verification?: 'passed' | 'failed' | 'incomplete'
     currentPrompt?: string
     latestAction?: string
     steps: SupervisorHudStep[]
@@ -336,6 +339,31 @@ export interface RefineJobStatus {
   finishedAt?: string
 }
 
+export interface DirectoryFinding {
+  id: string
+  sourceWorkstreamId: string
+  sourceName: string
+  text: string
+  evidence: string
+  verifiedAt: string
+}
+
+export type DirectoryFindingChange = { directory: string } & (
+  | { action: 'share'; text: string; evidence: string }
+  | { action: 'update'; id: string; verifiedAt: string; text: string; evidence: string }
+  | { action: 'retire'; id: string; verifiedAt: string }
+)
+
+export interface DirectoryContext {
+  directory: string
+  host: string
+  runningAgents: number
+  findings: DirectoryFinding[]
+  prompt: string
+}
+
+export type TerminalContextStatus = 'waiting' | 'pasted' | 'skipped' | 'sent'
+
 export interface WorkstreamState {
   workstreamId: string
   goal?: string
@@ -449,6 +477,10 @@ export interface WorkstreamHandoffBundle {
   pinned?: boolean
   readingFiles?: string[]
   investigations?: Array<{ title: string; question: string; createdAt: string }>
+  // A revision identifies a complete snapshot, including an explicit empty
+  // list after retirement. Older handoffs have neither revisions nor IDs.
+  directoryFindingsRevision?: number
+  directoryFindings?: Array<{ id?: string; text: string; evidence: string; verifiedAt: string }>
   files: WorkstreamHandoffFile[]
 }
 
