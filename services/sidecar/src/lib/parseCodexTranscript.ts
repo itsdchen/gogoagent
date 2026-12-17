@@ -10,6 +10,7 @@ import type {
   SessionMessageRecord,
 } from '@gogoagent/shared'
 import { extractCandidates } from './extractCandidates.js'
+import { helperTimeBucket, type LegacyHelperTime } from './buildWorkstreams.js'
 import { inferSessionTitle } from './inferTitle.js'
 import type { ParseTranscriptDeps, TranscriptParseResult } from './parseTranscript.js'
 import { clampTitle, stableId } from './utils.js'
@@ -27,6 +28,7 @@ interface RawCodexMessage {
 }
 
 export interface ParseCodexOptions {
+  onLegacyHelper?: (time: LegacyHelperTime) => void
   includeAllMessages?: boolean
   maxFullScanBytes?: number
   aroundMessageId?: string
@@ -94,6 +96,31 @@ export function isInternalGogoagentTempCwd(cwd: string): boolean {
     || normalized.startsWith('/private/tmp/')
   if (!isTempDir) return false
   return INTERNAL_TEMP_RUN_DIR_RE.test(path.basename(normalized))
+}
+
+// Older versions ran Codex in the user's project before switching to
+// temporary directories and --ephemeral. Match the actual helper templates,
+// never generated titles, directory names or ordinary interactive sessions.
+const LEGACY_HELPER_PROMPTS = [
+  ['Write a concise living reference article highlighting what has been accomplished and what matters now for this coding workstream.', '\nSections: overview'],
+  ['You are labeling developer workstreams from local Claude Code / Codex history.', '\nInput workstreams:'],
+  ['Based on the first few prompts a user sent to Claude Code, describe what they were trying to accomplish.', '\nFirst user prompts:'],
+  ['You are refining candidate "lessons" extracted from a Claude Code session transcript.', '\nSession cwd:'],
+] as const
+
+function isLegacyHelperRun(metadata: Record<string, unknown> | undefined, ...buckets: RawCodexMessage[][]) {
+  if (metadata?.source !== 'exec') return false
+  let prompt = ''
+  for (const messages of buckets) {
+    for (const { role, text } of messages) {
+      if (role !== 'user' || !text || isSetupMessage(text) || text.startsWith('<recommended_plugins>')) continue
+      // A single request may be recorded as both a response item and an event.
+      // Preserve the conversation if it gained a different user turn later.
+      if (prompt && text !== prompt) return false
+      prompt = text
+    }
+  }
+  return LEGACY_HELPER_PROMPTS.some(([opening, section]) => prompt.startsWith(opening) && prompt.includes(section))
 }
 
 function clampCodexMessageText(text: string): string {
@@ -344,6 +371,8 @@ async function parseOversizedCodexTranscript(
     tailStream.destroy()
   }
 
+  // An unseen middle section can contain real follow-ups. Only classify
+  // historical helpers in the full parser below.
   const headSelected = selectCodexMessagesByRole(headEventMessages, headResponseMessages).slice(0, CODEX_HEAD_MESSAGES_KEEP)
   const tailSelected = selectCodexMessagesByRole(tailEventMessages, tailResponseMessages).slice(-tailLimit)
 
@@ -513,6 +542,7 @@ export async function parseCodexTranscript(
   const maxItems = options.includeAllMessages ? 200_000 : MAX_CODEX_ITEMS
   let truncatedByItemCap = false
   let skippedOversizedHeader = false
+  let skippedLongLine = false
 
   const stream = createReadStream(transcriptPath, { encoding: 'utf8' })
   const reader = createInterface({ input: stream, crlfDelay: Infinity })
@@ -522,6 +552,7 @@ export async function parseCodexTranscript(
       const maxAllowed = mayBeHeader ? MAX_CODEX_HEADER_LINE_CHARS : MAX_CODEX_LINE_CHARS
       if (rawLine.length > maxAllowed) {
         if (mayBeHeader) skippedOversizedHeader = true
+        skippedLongLine = true
         continue
       }
       let line: CodexLine
@@ -600,6 +631,10 @@ export async function parseCodexTranscript(
   if (!startedAt || !Number.isFinite(startedAtMs)) return null
 
   const updatedAt = lastTimestampMs > startedAtMs ? lastTimestamp : startedAt
+  if (!truncatedByItemCap && !skippedLongLine && isLegacyHelperRun(metadata, eventMessages, responseMessages)) {
+    options.onLegacyHelper?.({ bucket: helperTimeBucket({ cwd, gitBranch }), startedAt, updatedAt })
+    return null
+  }
   let firstUserText = ''
   const messageSource = selectCodexMessagesByRole(eventMessages, responseMessages)
   const allMessages: SessionMessageRecord[] = messageSource

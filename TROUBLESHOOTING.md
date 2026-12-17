@@ -92,7 +92,7 @@ user/home directory. Live PTYs belong to one sidecar; a window connected to a
 different port cannot see them.
 
 Durable names, archives, lessons, and terminal logs live under
-`~/.gogoagent` and should survive restarts. Use the app's **Debug** dialog to
+`~/.gogoagent` and should survive restarts. Open **Settings → Debug** to
 inspect discovery paths and recent scan errors. Do not delete
 `~/.gogoagent` or `~/.cache/gogoagent` while investigating missing data.
 

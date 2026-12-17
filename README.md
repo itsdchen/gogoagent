@@ -1,21 +1,72 @@
-# gogoagent
+# <img src="./services/mobile/public/icon.svg" width="34" height="34" align="absmiddle" alt=""> gogoagent
 
-**Keep track of multiple coding agents without losing context.**
+A local-first desktop app for managing multiple coding agents and workstreams.
 
-Let agents work in parallel. See who needs your attention, understand what
-happened while you were away, and pick up any task where you left off.
+[Quick start](#quick-start) · [Features](#what-it-does) · [Remote access](./docs/REMOTE.md) · [Development](./DEVELOPMENT.md)
 
-Works with **Claude Code**, **Codex**, and **Antigravity CLI**.
+![Six workstreams, a live Claude terminal, and a request to approve integration tests.](./docs/screenshots/overview.png)
 
-![Two green dots mark running agents. An amber dot marks Claude waiting for approval to run integration tests.](./docs/screenshots/overview.png)
+*All [screenshots](./docs/screenshots/README.md) use fictional workstreams and simulated agents.*
 
-*Claude needs approval to run tests while Codex and Antigravity keep working.
-[All screenshots use fictional workstreams and simulated agents.](./docs/screenshots/README.md)*
+## What it does
+
+Run Claude Code, Codex, and Antigravity CLI side by side. Each workstream keeps
+one task’s goal, conversations, terminals, and notes together across sessions.
+
+### Manage workstreams
+
+Workstreams with live terminals appear first. Pins lead each group.
+Green means running, amber means waiting for input, and gray means inactive.
+Click an amber dot to jump to the prompt.
+
+<details>
+<summary>Start another workstream in the same directory</summary>
+
+Click **+** in the workstream header to start a separate task. Both agents
+can edit the same files. To pass along context, right-click the original
+workstream and choose **Start with handoff**.
+
+<img src="./docs/screenshots/launcher.png" width="350" alt="New workstream with the directory, Codex, and an optional task selected.">
+
+</details>
+
+### Understand agent progress
+
+Use the split-panel icon at the right of the terminal toolbar to see the goal,
+completed steps, and why the agent needs approval.
+During long runs, you can review each command or diff without rereading the
+terminal log. Expand a step to ask Codex a question while the approval stays pending.
+
+<p align="center">
+  <a href="./docs/screenshots/workstreams.png"><img src="./docs/screenshots/workstreams.png" width="372" alt="Sidebar with one waiting workstream, two running, and three inactive."></a>
+  <a href="./docs/screenshots/hud.png"><img src="./docs/screenshots/hud.png" width="378" alt="The panel shows three passing tests, an Ask field, and the Docker command awaiting approval."></a>
+</p>
+
+### Resume your work
+
+Check the Overview tab for decisions and next steps. In Terminal, the buttons
+beside **+ Terminal** resume each agent’s latest saved conversation. Choose
+**Earlier** for older sessions. If a tab is open, use the **Resume** menu.
+
+![Resume Antigravity, Codex, or Claude beside the button for a new terminal.](./docs/screenshots/resume.png)
+
+<details>
+<summary>What stays running when you close the window</summary>
+
+Closing the window leaves terminals running. Reopen it with `./start.sh --frontend`.
+To stop one terminal, click the arrow on the active tab, choose **End terminal**, and confirm.
+Stopping the background service (the sidecar) ends its terminals. Ctrl+C in the
+launcher stops any sidecar it started.
+
+A terminal log alone can’t restore a conversation. To resume an Antigravity
+app session, first import it through the CLI’s `/resume` picker.
+
+</details>
 
 ## Quick start
 
 On Linux or macOS, install Git, Bash, Node.js 20+, and the agent CLIs you
-want to use. The launcher offers to install Corepack if it's missing.
+want to use. The launcher offers to install Corepack if needed.
 
 ```bash
 git clone https://github.com/itsdchen/gogoagent.git
@@ -23,54 +74,19 @@ cd gogoagent
 ./start.sh
 ```
 
-The first run downloads dependencies and discovers saved sessions. To start
-fresh, click **New workstream**, choose a directory and an agent, then click
-**Start**. If you enter a task, the launcher sends it immediately.
+The first run installs dependencies and discovers saved sessions. Select
+**New workstream**, choose a directory and an agent, then click **Start**.
+If you enter a task, gogoagent sends it immediately.
 
-![Starting a Codex workstream with the task “Flag missing columns before import.”](./docs/screenshots/launcher.png)
+For setup problems, run `./start.sh --check` or see [Troubleshooting](./TROUBLESHOOTING.md).
 
-## What it does
+## Guides and privacy
 
-Each workstream groups the conversations, terminals, and notes for one task.
+[Project moves](./docs/REMOTE.md#move-the-project) · [Phone access](./docs/PHONE_ACCESS.md) · [Workstreams](./docs/WORKSTREAM_UX.md)
 
-- **Find a waiting agent.** Click an amber dot to jump to a prompt. Green
-  means running and gray means inactive. Workstreams with a live terminal
-  appear above inactive ones. Pins lead each group.
-- **Catch up.** The **HUD** beside the terminal shows the goal, progress,
-  and pending approvals. Expand a step to inspect changes or **Ask** Codex
-  a question without interrupting the agent. **Overview** keeps decisions
-  and next steps, **Activity** shows the timeline, and **Reader** opens files.
-- **Split the work.** Click **+** in the header to [start another workstream
-  in the same directory](./docs/WORKSTREAM_UX.md). Both agents can edit the
-  same files. To pass along context, right-click the original workstream
-  and choose **Start with handoff**.
-
-## Resume a conversation
-
-Open **Terminal**. With no tabs open, each agent's latest saved conversation
-appears beside **+ Terminal**. Hover for its title and time. Choose **Earlier**
-for older sessions. With a tab open, use **Resume**.
-
-![Terminal toolbar with Resume Antigravity, Resume Codex, Resume Claude, and + Terminal on one row](./docs/screenshots/resume.png)
-
-A terminal log alone can't restore a conversation. For Antigravity app
-sessions, import them through the CLI's `/resume` picker first.
-
-**Closing the window keeps terminals running.** Reopen it with
-`./start.sh --frontend`. Stopping the background service (the sidecar)
-ends its terminals. Ctrl+C in the launcher stops any sidecar it started.
-
-## Other devices and privacy
-
-- [Connect over SSH](./docs/REMOTE.md) to work on one host from two machines.
-  [Moving a project](./docs/REMOTE.md#move-the-project) creates an independent copy.
-- [Connect a phone](./docs/PHONE_ACCESS.md) over trusted Wi-Fi or a private VPN.
-- [History and terminal logs](./DEVELOPMENT.md#local-storage-and-model-calls)
-  stay on the host by default. Treat `~/.gogoagent` as private. Agents and
-  features such as HUD summaries and **Ask** can send context to the
-  configured model provider.
-
-Run `./start.sh --check` for setup problems. See
-[Troubleshooting](./TROUBLESHOOTING.md) and [Development](./DEVELOPMENT.md).
+[History and terminal logs](./DEVELOPMENT.md#local-storage-and-model-calls)
+stay on the host by default. Treat `~/.gogoagent` as private. Agents,
+progress summaries, and questions to Codex can send context to the configured
+model provider.
 
 *Preview. No open-source license yet. Please ask before redistributing or using commercially.*

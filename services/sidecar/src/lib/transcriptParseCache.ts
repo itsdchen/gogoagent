@@ -3,6 +3,7 @@ import { mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { compactTranscriptParseResult, type TranscriptParseResult } from './parseTranscript.js'
+import type { LegacyHelperTime } from './buildWorkstreams.js'
 import { safeJsonParse } from './utils.js'
 
 const CACHE_VERSION = 5
@@ -16,12 +17,13 @@ interface CacheEntry {
   mtimeMs: number
   contextKey: string
   ignored?: boolean
+  legacyHelper?: LegacyHelperTime
   result?: TranscriptParseResult
 }
 
 export type CachedTranscriptLookup =
   | { status: 'hit'; result: TranscriptParseResult }
-  | { status: 'ignored' }
+  | { status: 'ignored'; legacyHelper?: LegacyHelperTime }
   | { status: 'miss' }
 
 interface CacheFile {
@@ -86,7 +88,7 @@ export async function lookupCachedTranscript(stamp: TranscriptFileStamp): Promis
   if (entry.size !== stamp.size || entry.mtimeMs !== stamp.mtimeMs || entry.contextKey !== stamp.contextKey) {
     return { status: 'miss' }
   }
-  if (entry.ignored) return { status: 'ignored' }
+  if (entry.ignored) return { status: 'ignored', legacyHelper: entry.legacyHelper }
   return entry.result ? { status: 'hit', result: entry.result } : { status: 'miss' }
 }
 
@@ -130,9 +132,9 @@ export async function putCachedTranscript(stamp: TranscriptFileStamp, result: Tr
   return compact
 }
 
-export async function putIgnoredTranscript(stamp: TranscriptFileStamp): Promise<void> {
+export async function putIgnoredTranscript(stamp: TranscriptFileStamp, legacyHelper?: LegacyHelperTime): Promise<void> {
   await ensureLoaded()
-  entries.set(stamp.path, { ...stamp, ignored: true })
+  entries.set(stamp.path, { ...stamp, ignored: true, legacyHelper })
   mutationVersion += 1
 }
 

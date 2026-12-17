@@ -122,7 +122,7 @@ terminal create, kill, close, or resize operations.
 ## Privacy-safe README screenshots
 
 Follow the [screenshot guide](./docs/screenshots/README.md) to capture and
-review the terminal, launcher and resume toolbar using fictional workstreams.
+review the desktop, sidebar, HUD, resume toolbar and launcher using fictional data.
 
 ## Sidecar endpoints
 

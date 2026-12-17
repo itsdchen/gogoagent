@@ -141,7 +141,6 @@ const appShell = document.querySelector('.app-shell') as HTMLElement
 const sidebarReturnButton = document.querySelector('#sidebar-return-button') as HTMLButtonElement
 const refreshButton = document.querySelector('#refresh-button') as HTMLButtonElement
 const labelWorkstreamsButton = document.querySelector('#label-workstreams-button') as HTMLButtonElement
-const workstreamsMenu = document.querySelector('#workstreams-menu') as HTMLElement
 const labelWorkstreamsRetryButton = document.querySelector('#label-workstreams-retry-button') as HTMLButtonElement
 const labelWorkstreamsStatus = document.querySelector('#label-workstreams-status') as HTMLElement
 const projectsList = document.querySelector('#projects-list') as HTMLDivElement
@@ -163,7 +162,7 @@ const sidebar = document.querySelector('#sidebar') as HTMLElement
 let branchParent: Project | undefined
 let previewRequest = 0
 let previewTimer = 0
-let related: { directory: string; query: string; scroll: number; sidebarScroll: number } | undefined
+let related: { directory: string; query: string; searchPages: number; scroll: number; sidebarScroll: number } | undefined
 const globalCwdSuggestions = document.querySelector('#global-cwd-suggestions') as HTMLDivElement
 const globalBrowseButton = document.querySelector('#global-browse-button') as HTMLButtonElement
 const globalUseCurrentButton = document.querySelector('#global-use-current-button') as HTMLButtonElement
@@ -194,7 +193,7 @@ const documentSaved = document.querySelector('#document-saved') as HTMLElement
 const documentForm = document.querySelector('#document-form') as HTMLFormElement
 const documentStatus = document.querySelector('#document-status') as HTMLParagraphElement
 const documentPendingBanner = document.querySelector('#document-pending-banner') as HTMLDivElement
-const documentAutoToggle = document.querySelector('#document-auto-toggle') as HTMLButtonElement
+const documentAutoDescription = document.querySelector('#document-auto-description') as HTMLElement
 const documentDraftButton = document.querySelector('#document-draft-button') as HTMLButtonElement
 const documentEditButton = document.querySelector('#document-edit-button') as HTMLButtonElement
 const documentSaveButton = document.querySelector('#document-save-button') as HTMLButtonElement
@@ -207,10 +206,10 @@ const overviewChatQuestion = document.querySelector('#overview-chat-question') a
 const overviewChatSend = document.querySelector('#overview-chat-send') as HTMLButtonElement
 const overviewChatStatus = document.querySelector('#overview-chat-status') as HTMLParagraphElement
 const investigationParent = document.querySelector('#investigation-parent') as HTMLDivElement
+const investigationPanel = document.querySelector('#investigation-panel') as HTMLDetailsElement
+const investigationCount = document.querySelector('#investigation-count') as HTMLSpanElement
 const investigationList = document.querySelector('#investigation-list') as HTMLDivElement
 const terminalHudToggle = document.querySelector('#terminal-hud-toggle') as HTMLButtonElement
-const terminalHudToggleDot = document.querySelector('#terminal-hud-toggle-dot') as HTMLSpanElement
-const terminalHudToggleLabel = document.querySelector('#terminal-hud-toggle-label') as HTMLSpanElement
 const terminalWorkspaceRow = document.querySelector('#terminal-workspace-row') as HTMLDivElement
 const terminalHudResizer = document.querySelector('#terminal-hud-resizer') as HTMLDivElement
 const terminalHudPane = document.querySelector('#terminal-hud-pane') as HTMLElement
@@ -310,16 +309,14 @@ const readingListToggle = document.querySelector('#reading-list-toggle') as HTML
 const readingListCount = document.querySelector('#reading-list-count') as HTMLSpanElement
 const readFileByPath = document.querySelector('#read-file-by-path') as HTMLButtonElement
 const readingList = document.querySelector('#reading-list') as HTMLDivElement
-const terminalActions = document.querySelector('#terminal-actions') as HTMLDivElement
 const terminalStatus = document.querySelector('#terminal-status') as HTMLElement
 const terminalTools = document.querySelector('#terminal-tools') as HTMLElement
-const terminalMore = document.querySelector('#terminal-more') as HTMLButtonElement
+const terminalToolsToggle = document.querySelector('#terminal-tools-toggle') as HTMLButtonElement
 const newShellButton = document.querySelector('#new-shell-button') as HTMLButtonElement
 const newClaudeButton = document.querySelector('#new-claude-button') as HTMLButtonElement
 const newCodexButton = document.querySelector('#new-codex-button') as HTMLButtonElement
 const newAgyButton = document.querySelector('#new-agy-button') as HTMLButtonElement
 const terminalQuickReadButton = document.querySelector('#terminal-quick-read-button') as HTMLButtonElement
-const terminalCopyContextButton = document.querySelector('#terminal-copy-context-button') as HTMLButtonElement
 const terminalPasteContextButton = document.querySelector('#terminal-paste-context-button') as HTMLButtonElement
 const terminalCopyLogButton = document.querySelector('#terminal-copy-log-button') as HTMLButtonElement
 const terminalCloseButton = document.querySelector('#terminal-close-button') as HTMLButtonElement
@@ -334,7 +331,6 @@ const timelineToggleAllButton = document.querySelector('#timeline-toggle-all-but
 const timelineOrderButton = document.querySelector('#timeline-order-button') as HTMLButtonElement
 const detailRefined = document.querySelector('#detail-refined') as HTMLDivElement
 const detailPaths = document.querySelector('#detail-paths') as HTMLDivElement
-const detailSessions = document.querySelector('#detail-sessions') as HTMLDivElement
 const refineButton = document.querySelector('#refine-button') as HTMLButtonElement
 const renameWorkstreamButton = document.querySelector('#rename-workstream-button') as HTMLButtonElement
 const transcriptButton = document.querySelector('#transcript-button') as HTMLButtonElement
@@ -455,6 +451,8 @@ let refinePollTimer: number | null = null
 let labelPollTimer: number | null = null
 let labelJobInFlight = false
 let showArchivedWorkstreams = false
+const WORKSTREAM_PAGE_SIZE = 20
+const sidebarPages = { active: 1, archived: 1, directory: 1, search: 1 }
 let activeTranscript: TranscriptView | null = null
 let transcriptRequestVersion = 0
 let projectsListVersion = 0
@@ -515,6 +513,7 @@ const AUTO_NAME_SEEN_STORAGE_KEY = 'gogoagent.autoNameCompletedWorkstreams.v5'
 const AUTO_NAMING_ENABLED_STORAGE_KEY = 'gogoagent.autoNamingEnabled.v1'
 const SESSION_ORDER_STORAGE_KEY = 'gogoagent.sessionOrder.v1'
 const COLLAPSED_TIMELINE_SESSIONS_STORAGE_KEY = 'gogoagent.collapsedTimelineSessions.v1'
+const EXPANDED_TIMELINE_SESSIONS_STORAGE_KEY = 'gogoagent.expandedTimelineSessions.v1'
 const PINNED_WORKSTREAMS_STORAGE_KEY = 'gogoagent.pinnedWorkstreams.v1'
 const TERMINAL_FOCUS_WORKSTREAMS_STORAGE_KEY = 'gogoagent.terminalFocusWorkstreams.v1'
 const LAST_WORKSTREAM_VIEWS_STORAGE_KEY = 'gogoagent.lastWorkstreamViews.v1'
@@ -599,7 +598,9 @@ const RESUME_TRANSCRIPT_CHAR_BUDGET = 18_000
 const BRIDGE_SESSION_LIMIT = 2
 const BRIDGE_CANDIDATE_LIMIT = 12
 let sessionOrder: SessionOrder = readSessionOrder()
-const collapsedTimelineSessions = readCollapsedTimelineSessions()
+const collapsedTimelineSessions = readStringSet(COLLAPSED_TIMELINE_SESSIONS_STORAGE_KEY)
+const expandedTimelineSessions = readStringSet(EXPANDED_TIMELINE_SESSIONS_STORAGE_KEY)
+let latestTimelineSessionId: string | undefined
 const expandedTimelineCards = new Set<string>()
 const pinnedWorkstreamIds = readStringSet(PINNED_WORKSTREAMS_STORAGE_KEY)
 const terminalFocusWorkstreamIds = readStringSet(TERMINAL_FOCUS_WORKSTREAMS_STORAGE_KEY)
@@ -1044,12 +1045,18 @@ function readSessionOrder(): SessionOrder {
   return value === 'newest-first' ? 'newest-first' : 'oldest-first'
 }
 
-function readCollapsedTimelineSessions() {
-  return readStringSet(COLLAPSED_TIMELINE_SESSIONS_STORAGE_KEY)
+function isTimelineCollapsed(id: string) {
+  return collapsedTimelineSessions.has(id) || (id !== latestTimelineSessionId && !expandedTimelineSessions.has(id))
 }
 
-function saveCollapsedTimelineSessions() {
-  saveStringSet(COLLAPSED_TIMELINE_SESSIONS_STORAGE_KEY, collapsedTimelineSessions)
+function setTimelineCollapsed(id: string, collapsed: boolean) {
+  if (collapsed) {
+    collapsedTimelineSessions.add(id)
+    expandedTimelineSessions.delete(id)
+  } else {
+    expandedTimelineSessions.add(id)
+    collapsedTimelineSessions.delete(id)
+  }
 }
 
 function sortSessionsForDisplay<T extends Pick<SessionRecord, 'startedAt'>>(sessions: T[]) {
@@ -1483,7 +1490,7 @@ async function submitReaderAction(queueOnly = false) {
     }
     readerActionDialog.close()
     if (queueOnly) {
-      fileReaderStatus.textContent = `Queued “${item.title}” in Overview → Linked investigations.`
+      fileReaderStatus.textContent = `Queued “${item.title}” in Overview → Follow-up investigations.`
       return
     }
     await startInvestigation(item.id, kind)
@@ -1793,7 +1800,7 @@ function appendReaderSelectionToNotes(context: ReaderPassageContext, noteText = 
 
 function renderReadingList() {
   const paths = selectedProjectId ? readingFilesByWorkstream[selectedProjectId] ?? [] : []
-  readingListCount.textContent = `(${paths.length})`
+  readingListCount.textContent = paths.length ? `(${paths.length})` : ''
   readerSavedCount.textContent = `(${paths.length})`
   readingListToggle.setAttribute('aria-expanded', readingListOpen && Boolean(selectedProjectId) ? 'true' : 'false')
   readingListCard.classList.toggle('hidden', !readingListOpen || !selectedProjectId)
@@ -1824,7 +1831,7 @@ function resetReaderViewState(workstreamId: string | null = null, lastReader?: {
   fileReaderTitle.textContent = 'Reader'
   fileReaderPath.value = lastReader?.path ?? ''
   fileReaderStatus.textContent = ''
-  fileReaderMeta.textContent = 'Read-only'
+  fileReaderMeta.textContent = ''
   fileReaderContent.innerHTML = readerEmptyHtml
   hideReaderSelectionBar()
   updateReaderKeepButton()
@@ -2614,9 +2621,7 @@ function renderWorkstreamChanges(detail: ProjectDetail) {
   const baselineMs = baseline ? Date.parse(baseline) : Number.NaN
   const afterVisit = (value?: string) => Boolean(value && Number.isFinite(baselineMs) && Date.parse(value) > baselineMs)
   workstreamChangesTitle.textContent = baseline ? 'Since your last visit' : 'Recent activity'
-  workstreamChangesMeta.textContent = baseline
-    ? `Last opened ${fmtRelative(baseline)} · ${changeSessionCount} session${changeSessionCount === 1 ? '' : 's'} with activity`
-    : 'No previous visit recorded · latest workstream activity'
+  workstreamChangesMeta.textContent = baseline ? `Last opened ${fmtRelative(baseline)}` : ''
 
   const items: WorkstreamChangeItem[] = []
   const waiting = currentWorkstreamTerminals().find(terminalNeedsInput)
@@ -2710,10 +2715,7 @@ function renderAutoDocumentControls() {
   const enabled = autoDocumentSettings ? autoDocumentSettings.enabled : true
   const minMinutes = autoDocumentSettings?.minActiveMinutes ?? 60
   const minKb = Math.max(1, Math.round((autoDocumentSettings?.minOutputBytes ?? 18_000) / 1000))
-  documentAutoToggle.disabled = autoDocumentToggleBusy
-  documentAutoToggle.setAttribute('aria-pressed', enabled ? 'true' : 'false')
-  documentAutoToggle.querySelector('.toggle-state')!.textContent = enabled ? 'On' : 'Off'
-  documentAutoToggle.title = `Applies to all workstreams. Drafts updates after ${minMinutes} min of active work and ~${minKb} KB of output. Changes to manually edited documents require review.`
+  documentAutoDescription.textContent = `Local Codex drafts updates after ${minMinutes} min of active work and about ${minKb} KB of new output. Changes to documents you’ve edited wait for your review.`
   automaticWorkingDocumentInput.checked = enabled
   automaticWorkingDocumentInput.disabled = autoDocumentToggleBusy
 }
@@ -2783,51 +2785,45 @@ function renderWorkstreamDocument() {
     return
   }
   if (documentEditing) return
-  const hasContent = documentSections.some(({ key }) => document.sections[key])
-  documentDraftButton.textContent = hasContent ? 'Update from activity' : 'Draft from recent activity'
-  if (!hasContent) {
-    documentArticle.classList.add('empty-article')
-    documentArticle.innerHTML = `<div class="workstream-document-start">
-      <h2>${detail.sessions.length ? 'Draft from recent activity or choose Edit to start writing.' : 'Choose Edit to start writing.'}</h2>
-    </div>`
+  const sections = documentSections.filter(({ key }) => document.sections[key].trim())
+  documentDraftButton.textContent = sections.length ? 'Update from activity' : 'Draft from recent activity'
+  if (!sections.length) {
+    documentArticle.replaceChildren()
     return
   }
-  documentArticle.classList.remove('empty-article')
   const sourceSessions = document.sourceSessionIds
     .map((id) => detail.sessions.find((session) => session.id === id))
   const stale = Boolean(document.evidenceThrough && detail.project.lastUpdatedAt > document.evidenceThrough)
   const savedLabel = document.updatedBy === 'auto' ? 'Auto-updated' : 'Saved'
   documentSaved.textContent = `${savedLabel} ${document.updatedAt ? fmtRelative(document.updatedAt) : 'recently'}${stale ? ' · New activity since draft' : ''}`
   documentArticle.innerHTML = `
-    <nav class="workstream-document-toc" aria-label="Article sections">
-      ${documentSections.map(({ key, label }) => `<a href="#document-section-${key}">${esc(label)}</a>`).join('')}
-      <a href="#document-section-sources">Sources</a>
-    </nav>
+    ${sections.length >= 3 ? `<nav class="workstream-document-toc" aria-label="Article sections">
+      ${sections.map(({ key, label }) => `<a href="#document-section-${key}">${esc(label)}</a>`).join('')}
+      ${sourceSessions.length ? '<a href="#document-section-sources">Sources</a>' : ''}
+    </nav>` : ''}
     <div class="workstream-document-content">
-      ${documentSections.map(({ key, label }) => `
+      ${sections.map(({ key, label }) => `
         <section id="document-section-${key}" class="workstream-document-section">
           <h2>${esc(label)}</h2>
-          <p class="${document.sections[key] ? '' : 'empty'}">${document.sections[key] ? renderDocumentText(document.sections[key], document.sourceSessionIds) : 'Not documented yet.'}</p>
-          ${key === 'openQuestions' && document.sections[key] ? '<button type="button" class="document-queue-button" data-queue-open-question>Queue a follow-up</button>' : ''}
-          ${key === 'findings' && document.sections[key] && !detail.project.archivedAt ? '<button type="button" class="document-queue-button" data-share-selection>Share a finding…</button>' : ''}
+          <p>${renderDocumentText(document.sections[key], document.sourceSessionIds)}</p>
+          ${key === 'openQuestions' ? '<button type="button" class="document-queue-button" data-queue-open-question>Queue a follow-up</button>' : ''}
+          ${key === 'findings' && !detail.project.archivedAt ? '<button type="button" class="document-queue-button" data-share-selection>Share a finding…</button>' : ''}
         </section>
       `).join('')}
-      <section id="document-section-sources" class="workstream-document-section">
+      ${sourceSessions.length ? `<section id="document-section-sources" class="workstream-document-section">
         <h2>Sources</h2>
-        <div class="workstream-document-sources">${sourceSessions.length
-          ? sourceSessions.map((session, index) => session
+        <div class="workstream-document-sources">${sourceSessions.map((session, index) => session
             ? `<button type="button" data-session-id="${esc(session.id)}">[${index + 1}] ${esc(session.title || session.id)}</button>`
-            : `<span class="meta">[${index + 1}] Source no longer in this workstream</span>`).join('')
-          : '<span class="meta">No source sessions linked. Manual notes can be added with Edit.</span>'}</div>
-      </section>
+            : `<span class="meta">[${index + 1}] Source no longer in this workstream</span>`).join('')}</div>
+      </section>` : ''}
     </div>
   `
 }
 
 function renderOverviewChat() {
   const turns = currentDetail ? overviewChatByWorkstream.get(currentDetail.project.id) ?? [] : []
-  overviewChatHistory.innerHTML = turns.length
-    ? turns.map((turn, index) => `<div class="overview-chat-turn ${turn.role}">
+  overviewChatHistory.innerHTML = turns
+    .map((turn, index) => `<div class="overview-chat-turn ${turn.role}">
         <p class="overview-chat-role">${turn.role === 'user' ? 'You' : 'Knowledge desk'}</p>
         <p>${turn.role === 'assistant' && turn.response
           ? renderDocumentText(turn.text, turn.response.sourceSessionIds) : esc(turn.text)}</p>
@@ -2838,10 +2834,10 @@ function renderOverviewChat() {
         ${turn.role === 'assistant' && !turn.response?.replacement ? `<button type="button" class="secondary-button" data-queue-turn="${index}">Queue this question</button>` : ''}
         ${turn.role === 'assistant' && !currentDetail?.project.archivedAt ? `<button type="button" class="secondary-button" data-share-turn="${index}">Share a finding…</button>` : ''}
       </div>`).join('')
-    : '<p class="meta">Ask what is known, where a finding came from, or what still needs investigation.</p>'
   overviewChatSend.disabled = overviewChatBusy || !currentDetail
   overviewChatSend.textContent = overviewChatBusy ? 'Thinking…' : overviewChatMode.value === 'rewrite' ? 'Propose edit' : 'Ask'
   const rewrite = overviewChatMode.value === 'rewrite'
+  overviewChatQuestion.placeholder = rewrite ? 'What should change?' : 'What’s still unresolved?'
   overviewChatSection.classList.toggle('hidden', !rewrite)
   overviewChatSectionLabel.classList.toggle('hidden', !rewrite)
   overviewChatHistory.scrollTop = overviewChatHistory.scrollHeight
@@ -2852,14 +2848,9 @@ function setKnowledgeOpen(open: boolean) {
   detailRoot.classList.toggle('knowledge-open', open)
   overviewChatToggle.setAttribute('aria-expanded', open ? 'true' : 'false')
   if (open) {
-    overviewChatCard.setAttribute('role', 'dialog')
-    overviewChatCard.setAttribute('aria-modal', 'true')
-  } else {
-    overviewChatCard.removeAttribute('role')
-    overviewChatCard.removeAttribute('aria-modal')
-  }
-  if (open) overviewChatQuestion.focus()
-  else if (
+    overviewChatHistory.scrollTop = overviewChatHistory.scrollHeight
+    overviewChatQuestion.focus()
+  } else if (
     document.activeElement === overviewChatBackdrop
     || (document.activeElement instanceof Node && overviewChatCard.contains(document.activeElement))
   ) {
@@ -2927,16 +2918,18 @@ function renderInvestigations() {
   investigationParent.classList.toggle('hidden', !investigationParentLink)
   investigationParent.innerHTML = investigationParentLink
     ? `Part of <button type="button" data-parent-id="${esc(investigationParentLink.parentWorkstreamId)}">${esc(investigationParentName || 'parent workstream')}</button>. Original question: ${esc(investigationParentLink.question)}
-       <div class="button-row"><button type="button" class="secondary-button" data-propose-parent>Propose parent article update</button></div>` : ''
-  investigationList.innerHTML = investigations.length
-    ? investigations.map((item) => `<div class="investigation-row" data-investigation-id="${esc(item.id)}">
-        <div><h4>${esc(item.title)}</h4><p>${esc(item.question)}</p></div>
+       <div class="button-row"><button type="button" class="secondary-button" data-propose-parent>Propose parent article update</button></div>
+       <p class="meta" role="status"></p>` : ''
+  investigationCount.textContent = investigations.length ? `(${investigations.length})` : ''
+  investigationList.innerHTML = investigations.map((item) => `<div class="investigation-row" data-investigation-id="${esc(item.id)}">
+        <div>${item.question.replace(/[.?!]+$/, '') === item.title
+          ? `<h4>${esc(item.question)}</h4>`
+          : `<h4>${esc(item.title)}</h4><p>${esc(item.question)}</p>`}</div>
         <div class="button-row">${item.childWorkstreamId
           ? `<button type="button" class="secondary-button" data-open-child="${esc(item.childWorkstreamId)}">Open workstream</button>`
           : `<select aria-label="Agent for ${esc(item.title)}"><option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">AGY</option></select><button type="button" class="secondary-button" data-start-id="${esc(item.id)}" ${investigationBusy ? 'disabled' : ''}>Start</button><button type="button" class="secondary-button" data-remove-id="${esc(item.id)}" ${investigationBusy ? 'disabled' : ''}>Remove</button>`}
         </div>
       </div>`).join('')
-    : '<p class="meta">No follow-up investigations queued.</p>'
   investigationAdd.disabled = investigationBusy || !currentDetail
 }
 
@@ -2946,8 +2939,9 @@ function prefillInvestigation(question: string) {
   investigationTitle.value = cleaned.split(/[\n.?!]/)[0].trim().slice(0, 80) || 'Follow-up investigation'
   investigationQuestion.value = cleaned
   setKnowledgeOpen(false)
-  document.querySelector('.investigation-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  investigationTitle.focus()
+  investigationPanel.open = true
+  investigationTitle.focus({ preventScroll: true })
+  investigationTitle.closest('.investigation-compose')?.scrollIntoView({ block: 'nearest' })
 }
 
 async function loadInvestigations(workstreamId: string, selectionVersion: number) {
@@ -2960,6 +2954,7 @@ async function loadInvestigations(workstreamId: string, selectionVersion: number
     renderInvestigations()
   } catch (error) {
     if (selectionVersion === projectSelectionVersion && currentDetail?.project.id === workstreamId) {
+      investigationCount.textContent = 'Unavailable'
       investigationStatus.textContent = `Could not load investigations: ${(error as Error).message}`
     }
   }
@@ -3067,14 +3062,19 @@ function applyHudWidthPreset(preset: HudWidthPreset, persist = true) {
   scheduleTerminalFit()
 }
 
-function applyHudPixelWidth(px: number, persist = false) {
-  const clamped = Math.max(300, Math.round(px))
-  terminalWorkspaceRow.style.setProperty('--hud-pane-width', `${clamped}px`)
-  if (persist) {
-    try { localStorage.setItem(HUD_WIDTH_STORAGE_KEY, `${clamped}px`) } catch { /* ignore */ }
-  }
+function applyHudPixelWidth(px: number) {
+  terminalWorkspaceRow.style.setProperty('--hud-pane-width', `${Math.max(300, Math.round(px))}px`)
   hudController?.setWidthPreset(null)
   scheduleTerminalFit()
+}
+
+function saveHudPixelWidth() {
+  // The CSS limits depend on the space left for the terminal.
+  const width = Math.round(terminalHudPane.getBoundingClientRect().width)
+  if (width >= 300) {
+    terminalWorkspaceRow.style.setProperty('--hud-pane-width', `${width}px`)
+    try { localStorage.setItem(HUD_WIDTH_STORAGE_KEY, `${width}px`) } catch { /* ignore */ }
+  }
 }
 
 function setHudOpen(open: boolean, persist = true) {
@@ -3087,7 +3087,7 @@ function setHudOpen(open: boolean, persist = true) {
   terminalHudPane.classList.toggle('hidden', !visible)
   terminalHudResizer.classList.toggle('hidden', !visible)
   terminalHudToggle.setAttribute('aria-expanded', visible ? 'true' : 'false')
-  terminalHudToggle.classList.toggle('active-toggle', visible)
+  updateHudToggleBadge(visible && selectedProjectId ? hudStateByWorkstream.get(selectedProjectId) ?? null : null)
   if (wasVisible !== visible) {
     scheduleTerminalFit()
     if (visible && selectedProjectId) {
@@ -3127,40 +3127,26 @@ function activeRunningVerifyView(): TerminalView | undefined {
 }
 
 function updateHudToggleBadge(hud: WorkstreamSupervisorHudState | null) {
-  if (!hud) {
-    const terms = selectedProjectId ? currentWorkstreamTerminals() : []
-    const anyNeedsInput = terms.some((v) => v.record.status === 'running' && v.record.needsInput)
-    const anyRunning = terms.some((v) => v.record.status === 'running')
-    if (anyNeedsInput) {
-      terminalHudToggleLabel.textContent = 'HUD · Approval'
-      terminalHudToggleDot.dataset.tone = 'warn'
-    } else {
-      terminalHudToggleLabel.textContent = 'HUD'
-      terminalHudToggleDot.dataset.tone = anyRunning ? 'active' : 'muted'
-    }
-    return
-  }
-  if (hud.whatsGoingOn.activeApproval) {
-    terminalHudToggleLabel.textContent = 'HUD · Approval'
-    terminalHudToggleDot.dataset.tone = hud.whatsGoingOn.activeApproval.riskLevel === 'high' ? 'alert' : 'warn'
-  } else if (hud.narrative?.updating || hud.whereWeAre.phase !== 'idle') {
-    terminalHudToggleLabel.textContent = 'HUD'
-    terminalHudToggleDot.dataset.tone = 'active'
-  } else {
-    terminalHudToggleLabel.textContent = 'HUD'
-    terminalHudToggleDot.dataset.tone = 'muted'
-  }
+  const open = !terminalHudPane.classList.contains('hidden')
+  const approval = hud?.whatsGoingOn.activeApproval
+  const highRisk = approval?.riskLevel === 'high'
+  const waiting = !open && selectedProjectId && currentWorkstreamTerminals().some(terminalNeedsInput)
+  terminalTabs.classList.toggle('hud-has-approval', open && Boolean(approval) && !highRisk)
+  terminalHudToggle.dataset.tone = highRisk ? 'alert' : waiting ? 'warn' : ''
+  const action = open ? 'Hide progress and approvals' : 'Show progress and approvals'
+  const status = highRisk ? 'High-risk approval pending' : waiting ? 'Approval needed' : ''
+  terminalHudToggle.title = status ? `${action} · ${status}` : action
+  terminalHudToggle.setAttribute('aria-label', terminalHudToggle.title)
 }
 
 function renderTerminalHudToggle() {
   setHudOpen(hudOpen, false)
-  updateHudToggleBadge(selectedProjectId ? hudStateByWorkstream.get(selectedProjectId) ?? null : null)
 }
 
 function describeCrossCheckError(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)
   if ((message.includes('/cross-check/') || message.includes('/hud')) && message.includes('404')) {
-    return 'Supervisor HUD route is missing from the running sidecar. Restart gogoagent so the sidecar loads the new routes.'
+    return 'The running sidecar does not support progress and approvals. Restart gogoagent to load the new routes.'
   }
   return message
 }
@@ -3457,9 +3443,7 @@ function setupSupervisorHud() {
   terminalHudResizer.addEventListener('pointermove', (event) => {
     if (!dragging) return
     const rowRect = terminalWorkspaceRow.getBoundingClientRect()
-    const maxHud = Math.max(320, Math.round(rowRect.width - 260))
-    const desired = Math.min(maxHud, Math.max(300, Math.round(rowRect.right - event.clientX)))
-    applyHudPixelWidth(desired, false)
+    applyHudPixelWidth(rowRect.right - event.clientX)
   })
   const stopDrag = (event: PointerEvent) => {
     if (!dragging) return
@@ -3469,10 +3453,7 @@ function setupSupervisorHud() {
     }
     terminalHudResizer.classList.remove('dragging')
     terminalHudDragShield.classList.add('hidden')
-    const paneWidth = Math.round(terminalHudPane.getBoundingClientRect().width)
-    if (paneWidth >= 300) {
-      try { localStorage.setItem(HUD_WIDTH_STORAGE_KEY, `${paneWidth}px`) } catch { /* ignore */ }
-    }
+    saveHudPixelWidth()
     scheduleTerminalFit()
   }
   terminalHudResizer.addEventListener('pointerup', stopDrag)
@@ -3482,11 +3463,10 @@ function setupSupervisorHud() {
   terminalHudResizer.addEventListener('keydown', (event) => {
     if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return
     event.preventDefault()
-    const rowRect = terminalWorkspaceRow.getBoundingClientRect()
     const cur = terminalHudPane.getBoundingClientRect().width || 372
     const delta = event.key === 'ArrowLeft' ? 28 : -28
-    const maxHud = Math.max(320, Math.round(rowRect.width - 260))
-    applyHudPixelWidth(Math.min(maxHud, Math.max(300, cur + delta)), true)
+    applyHudPixelWidth(cur + delta)
+    saveHudPixelWidth()
   })
 }
 
@@ -3526,7 +3506,8 @@ async function proposeParentArticleUpdate() {
   const childId = currentDetail.project.id
   const parentId = investigationParentLink.parentWorkstreamId
   const title = investigationParentLink.title
-  investigationStatus.textContent = 'Preparing parent article proposal…'
+  const status = investigationParent.querySelector<HTMLElement>('[role="status"]')!
+  status.textContent = 'Preparing parent article proposal…'
   try {
     const [childDocument, parentDocument] = await Promise.all([
       window.gogoagent.workstreams.getDocument(childId),
@@ -3534,7 +3515,7 @@ async function proposeParentArticleUpdate() {
     ])
     const finding = childDocument.sections.findings.trim() || childDocument.sections.currentStatus.trim()
     if (!finding) {
-      investigationStatus.textContent = 'Document the child investigation findings first, then propose an update.'
+      status.textContent = 'Document the child investigation findings first, then propose an update.'
       return
     }
     const sourceText = finding.replace(/\[\d+\]/g, '').trim()
@@ -3551,7 +3532,7 @@ async function proposeParentArticleUpdate() {
     setWorkstreamView('overview')
     documentForm.querySelector<HTMLTextAreaElement>('#document-section-input-findings')?.focus()
   } catch (error) {
-    if (currentDetail?.project.id === childId) investigationStatus.textContent = `Could not prepare update: ${(error as Error).message}`
+    if (currentDetail?.project.id === childId) status.textContent = `Could not prepare update: ${(error as Error).message}`
   }
 }
 
@@ -3701,7 +3682,8 @@ async function saveWorkstreamDocument() {
     currentWorkstreamDocument = saved
     pendingWorkstreamDocument = null
     documentEditing = false
-    documentStatus.textContent = 'Working document saved.'
+    // The heading shows the save time unless the document was cleared.
+    documentStatus.textContent = documentSections.some(({ key }) => saved.sections[key].trim()) ? '' : 'Working document saved.'
     if (currentDetail) renderWorkstreamChanges(currentDetail)
   } catch (error) {
     if (selectionVersion === projectSelectionVersion && currentDetail?.project.id === workstreamId) {
@@ -3786,7 +3768,7 @@ function renderWorkstreamState(detail: ProjectDetail) {
         <span class="workstream-state-value">${esc(value)}</span>
       </div>
     `).join('')
-    : '<p class="meta">No saved handoff yet. Add notes if the next agent needs context beyond the working document.</p>'
+    : ''
 }
 
 function setStateEditing(editing: boolean) {
@@ -3822,7 +3804,7 @@ async function saveWorkstreamState() {
   const projectId = currentDetail.project.id
   stateSaveButton.disabled = true
   stateCancelButton.disabled = true
-  workstreamStateStatus.textContent = 'Saving shared workstream state...'
+  workstreamStateStatus.textContent = 'Saving handoff…'
   try {
     const response = await window.gogoagent.workstreams.updateState(projectId, {
       goal: stateGoalInput.value,
@@ -3846,7 +3828,7 @@ async function saveWorkstreamState() {
       setCachedValue(projectDetailCache, projectId, currentDetail)
       setStateEditing(false)
       renderWorkstreamDigest(currentDetail)
-      workstreamStateStatus.textContent = `Saved${response.project.state?.updatedAt ? ` · ${fmtRelative(response.project.state.updatedAt)}` : ''}`
+      workstreamStateStatus.textContent = ''
     }
   } catch (error) {
     if (currentDetail?.project.id === projectId) {
@@ -4154,12 +4136,17 @@ function renderWorkstreamLaunchLabels(detail: ProjectDetail | null) {
       : 'Start Antigravity CLI from this workstream repo. App conversations can be imported from its /resume picker.'
 }
 
+function showLaunchFolderName() {
+  if (document.activeElement !== globalCwdInput) globalCwdInput.scrollLeft = globalCwdInput.scrollWidth
+}
+
 function refreshLaunchPreview(delay = 0) {
   const request = ++previewRequest
   window.clearTimeout(previewTimer)
-  launchLocation.textContent = launchWarning.textContent = ''
+  launchLocation.title = launchLocation.textContent = launchWarning.textContent = ''
   launchFindings.classList.add('hidden')
   if (globalLaunchPanel.classList.contains('hidden')) return
+  showLaunchFolderName()
   previewTimer = window.setTimeout(async () => {
     try {
       const context = await readDirectoryContext(globalCwdInput.value)
@@ -4168,7 +4155,11 @@ function refreshLaunchPreview(delay = 0) {
         launchWarning.textContent = 'This sidecar supports blank launches only. Update it for tasks, handoffs and shared findings.'
         return
       }
-      launchLocation.textContent = [window.gogoagent.system.remote ? 'Remote' : 'Local', context.host, context.directory].join(' · ')
+      const { remote, homeDirectory } = window.gogoagent.system
+      const entered = globalCwdInput.value.trim().replace(/^~(?=$|[\\/])/, () => homeDirectory)
+      const location = `${remote ? 'Remote' : 'Local'} · ${context.host}`
+      launchLocation.textContent = entered === context.directory ? location : `${location} · ${context.directory}`
+      launchLocation.title = context.directory
       const n = context.runningAgents
       if (n) launchWarning.textContent = `${n} agent${n === 1 ? ' is' : 's are'} running here. Edits affect the same files.`
       const count = context.findings.length
@@ -4403,7 +4394,7 @@ function focusTerminalWithoutPageScroll(view: TerminalView) {
 }
 
 function revealTerminalBottom(view: TerminalView) {
-  const scrollTarget = terminalActions.getClientRects().length ? terminalActions : view.element
+  const scrollTarget = terminalStatus.getClientRects().length ? terminalStatus : view.element
   const targetRect = scrollTarget.getBoundingClientRect()
   const contentRect = contentRoot.getBoundingClientRect()
   const overflow = targetRect.bottom - contentRect.bottom + TERMINAL_BOTTOM_GUTTER_PX
@@ -4460,8 +4451,7 @@ function preferredTerminalSize(view?: TerminalView) {
   const pane = view?.element
     ?? (activeTerminalId ? terminalViews.get(activeTerminalId)?.element : terminalHost.querySelector<HTMLElement>('.terminal-pane'))
   const paneStyle = pane ? getComputedStyle(pane) : null
-  const rootFontSize = parseFloat(getComputedStyle(document.documentElement).fontSize || '16')
-  const fallbackPanePadding = 0.55 * rootFontSize
+  const fallbackPanePadding = parseFloat(getComputedStyle(document.documentElement).fontSize || '16')
   const paddingX = paneStyle
     ? parseFloat(paneStyle.paddingLeft || '0') + parseFloat(paneStyle.paddingRight || '0')
     : fallbackPanePadding * 2
@@ -4708,8 +4698,8 @@ function ensureTerminalView(record: TerminalSessionRecord, options: { freshlyCre
     lineHeight: TERMINAL_LINE_HEIGHT,
     scrollback: 5000,
     theme: {
-      background: '#090d18',
-      foreground: '#dbe7fb',
+      background: getComputedStyle(terminalHost).backgroundColor,
+      foreground: '#dbe0ea',
       cursor: '#77a1ff',
       selectionBackground: '#2d406f',
       scrollbarSliderBackground: 'rgba(152,166,195,0.62)',
@@ -4807,7 +4797,7 @@ function renderTerminalTabs(options: { fit?: boolean } = {}) {
   terminalHost.classList.toggle('hidden', terminals.length === 0)
 
   if (!terminals.length) {
-    terminalTabs.innerHTML = ''
+    terminalTabs.replaceChildren()
     activeTerminalId = null
     syncActiveTerminalWebgl(undefined)
     renderTerminalStatus()
@@ -4828,28 +4818,38 @@ function renderTerminalTabs(options: { fit?: boolean } = {}) {
     activeTerminalId = (terminals.find(({ view }) => terminalNeedsInput(view)) ?? terminals[terminals.length - 1]).view.record.id
   }
 
-  terminalTabs.innerHTML = terminals
-    .map(({ view, title, status }) => {
-      const isSelected = view.record.id === activeTerminalId
-      const selected = isSelected ? ' selected' : ''
-      const icon = terminalNeedsInput(view)
-        ? '<span class="inline-icon terminal-waiting"><small>needs input</small></span>'
-        : iconMarkup(terminalKindIcon(view.record.kind), 'inline-icon')
-      const tooltip = [view.record.title, status].filter(Boolean).join(' · ')
-      return `
-        <button class="terminal-tab${selected}" type="button" role="tab" aria-selected="${isSelected ? 'true' : 'false'}" data-terminal-id="${esc(view.record.id)}" title="${esc(tooltip)}">
-          ${icon}<span class="terminal-tab-title">${esc(title)}</span>
-          ${view.record.status === 'exited' ? `<small>${esc(status)}</small>` : ''}
-        </button>
-      `
-    })
-    .join('')
-
-  terminalTabs.querySelectorAll<HTMLButtonElement>('.terminal-tab').forEach((button) => {
-    button.addEventListener('click', () => {
-      selectTerminal(button.dataset.terminalId ?? null)
-    })
+  // Keep the menu trigger and keyboard focus in place during live status updates.
+  const buttons = terminalTabs.querySelectorAll<HTMLButtonElement>('.terminal-tab')
+  const changed = terminalToolsToggle.dataset.forTerminal !== activeTerminalId
+  if (changed) terminalTools.hidePopover()
+  terminals.forEach(({ view, title, status }, index) => {
+    const id = view.record.id
+    const selected = id === activeTerminalId
+    let button = buttons[index]
+    if (!button) {
+      button = document.createElement('button')
+      button.type = 'button'
+      button.className = 'terminal-tab'
+      button.addEventListener('click', () => selectTerminal(button.dataset.terminalId ?? null))
+      terminalTabs.append(button)
+    }
+    button.dataset.terminalId = id
+    button.classList.toggle('selected', selected)
+    button.setAttribute('aria-pressed', String(selected))
+    button.title = [view.record.title, status].filter(Boolean).join(' · ')
+    const icon = terminalNeedsInput(view)
+      ? '<span class="inline-icon terminal-waiting"><small>needs input</small></span>'
+      : iconMarkup(terminalKindIcon(view.record.kind), 'inline-icon')
+    button.innerHTML = icon + `<span class="terminal-tab-title">${esc(title)}</span>`
+      + (view.record.status === 'exited' ? `<small>${esc(status)}</small>` : '')
+    if (selected) {
+      terminalToolsToggle.dataset.forTerminal = id
+      terminalToolsToggle.setAttribute('aria-label', `Actions for ${title}`)
+      if (button.nextElementSibling !== terminalToolsToggle) button.after(terminalToolsToggle)
+    }
   })
+  for (let i = terminals.length; i < buttons.length; i++) buttons[i].remove()
+  if (changed && terminals.length > 1) terminalToolsToggle.scrollIntoView({ block: 'nearest', inline: 'nearest' })
 
   for (const view of terminalViews.values()) {
     view.element.classList.toggle('hidden', view.record.id !== activeTerminalId)
@@ -4883,7 +4883,6 @@ function renderTerminalLogStatus(view: TerminalView) {
     (view.record.kind === 'claude' || view.record.kind === 'codex') &&
     !view.record.needsInput && view.record.bracketedPasteMode !== false
   terminalPasteContextButton.classList.toggle('hidden', !canPaste)
-  terminalMore.classList.toggle('hidden', !currentDetail && noLog)
 }
 
 let terminalLogFrame: number | undefined
@@ -4913,10 +4912,9 @@ function renderTerminalStatus() {
     clearTerminalEndArm()
   }
   terminalCloseButton.classList.toggle('hidden', !view)
-  terminalCopyContextButton.classList.toggle('hidden', !currentDetail)
   if (!view) {
     terminalTools.hidePopover()
-    terminalMore.classList.add('hidden')
+    delete terminalToolsToggle.dataset.forTerminal
     terminalStatus.textContent = ''
     terminalCloseButton.disabled = true
     terminalCloseButton.classList.remove('danger-button', 'confirming')
@@ -4932,7 +4930,7 @@ function renderTerminalStatus() {
   terminalCloseButton.classList.toggle('confirming', isArmed)
   terminalCloseButton.innerHTML = buttonContent(
     isRunning ? 'square' : 'x',
-    isArmed ? 'Confirm end?' : isRunning ? 'End' : 'Close',
+    isArmed ? 'Confirm end?' : isRunning ? 'End terminal' : 'Close tab',
   )
   terminalCloseButton.title = isRunning
     ? isArmed
@@ -5499,6 +5497,7 @@ async function closeActiveTerminal() {
     return
   }
   clearTerminalEndArm()
+  terminalTools.hidePopover()
   terminalCloseButton.disabled = true
   terminalStatus.textContent = view?.record.status === 'running'
     ? `Ending ${terminalLabel(view.record.kind)}...`
@@ -5677,16 +5676,17 @@ async function checkHealth() {
     if (recovered || appNoticeSource === 'health') {
       setAppNotice('')
     }
+    const activity = health.lastActivity
+    // Keep background results visible without echoing routine actions already shown in the view.
+    const routine = /^(Scanned\b|Started \w+ terminal in |Saved terminal interaction\b|Updated working document for )/i
+    footerActivity.textContent = activity && !routine.test(activity.label)
+      ? `${activity.label} · ${fmtRelative(activity.at)}`
+      : ''
     if (recovered) {
       if (typeof health.workstreamViewRevision === 'number') {
         lastWorkstreamViewRevision = health.workstreamViewRevision
       }
-      if (health.lastActivity) {
-        footerActivity.textContent = `${health.lastActivity.label} · ${fmtRelative(health.lastActivity.at)}`
-        lastActivityRenderedAt = health.lastActivity.at
-      } else {
-        footerActivity.textContent = ''
-      }
+      lastActivityRenderedAt = activity?.at ?? null
       void loadExistingTerminals()
       void loadAllProjects({ preserveActiveDetail: true })
       return true
@@ -5697,16 +5697,11 @@ async function checkHealth() {
       }
       lastWorkstreamViewRevision = health.workstreamViewRevision
     }
-    if (health.lastActivity) {
-      footerActivity.textContent = `${health.lastActivity.label} · ${fmtRelative(health.lastActivity.at)}`
-      if (lastActivityRenderedAt !== health.lastActivity.at) {
-        lastActivityRenderedAt = health.lastActivity.at
-        if (/title|Renamed|terminal|Updated|Imported|Auto-updated|Staged|Deep check|Cross-check/i.test(health.lastActivity.label)) {
-          void refreshProjectsIfChanged()
-        }
+    if (activity && lastActivityRenderedAt !== activity.at) {
+      lastActivityRenderedAt = activity.at
+      if (/title|Renamed|terminal|Updated|Imported|Auto-updated|Staged|Deep check|Cross-check/i.test(activity.label)) {
+        void refreshProjectsIfChanged()
       }
-    } else {
-      footerActivity.textContent = ''
     }
     return true
   } catch (error) {
@@ -5828,7 +5823,8 @@ function togglePinnedWorkstream(projectId: string) {
 function movePinnedWorkstream(projectId: string, direction: -1 | 1, focus: 'card' | 'button' | 'none' = 'button', candidates?: string[]) {
   const peers = projects.filter(project => pinnedWorkstreamIds.has(project.id)
     && liveSince.has(project.id) === liveSince.has(projectId))
-  const visiblePinned = peers.filter(project => !candidates || candidates.includes(project.id)).map(project => project.id)
+  const visiblePinned = peers.filter(project => candidates
+    ? candidates.includes(project.id) : projectRows.has(`card:${project.id}`)).map(project => project.id)
   const index = visiblePinned.indexOf(projectId)
   const neighborId = visiblePinned[index + direction]
   if (index < 0 || !neighborId) return
@@ -5862,8 +5858,12 @@ function showRelated(project: Project) {
     }
     related = { ...related, directory: project.repoRoot }
   } else {
-    related = { directory: project.repoRoot, query: projectsSearch.value, scroll: projectsList.scrollTop, sidebarScroll: sidebar.scrollTop }
+    related = {
+      directory: project.repoRoot, query: projectsSearch.value, searchPages: sidebarPages.search,
+      scroll: projectsList.scrollTop, sidebarScroll: sidebar.scrollTop,
+    }
   }
+  sidebarPages.directory = 1
   projectsSearch.value = ''
   const label = directoryFilter.querySelector('span')!
   label.textContent = pathBasename(project.repoRoot) + (window.gogoagent.system.remote ? ' · Remote' : ' · Local')
@@ -5876,10 +5876,11 @@ function showRelated(project: Project) {
 
 function clearRelated() {
   if (!related) return
-  const { query, scroll, sidebarScroll } = related
+  const { query, searchPages, scroll, sidebarScroll } = related
   related = undefined
   directoryFilter.classList.add('hidden')
   projectsSearch.value = query
+  sidebarPages.search = searchPages
   renderProjectsList()
   projectsList.scrollTop = scroll
   sidebar.scrollTop = sidebarScroll
@@ -5990,6 +5991,12 @@ function reviewSelectedFinding(element: Element | null, fallback: string) {
 
 let projectRows = new Map<string, { html: string; node: HTMLElement }>()
 
+function sidebarListScope() {
+  if (projectsSearch.value.trim()) return 'search'
+  if (related) return 'directory'
+  return showArchivedWorkstreams ? 'archived' : 'active'
+}
+
 function renderProjectsList() {
   renderArchivedToggle()
   const filtered = filterProjects()
@@ -5997,8 +6004,7 @@ function renderProjectsList() {
   workstreamsToggleCount.textContent = waitingCount ? String(waitingCount) : ''
   workstreamsToggleCount.title = 'Workstreams waiting for input'
   workstreamsToggleCount.classList.toggle('hidden', !waitingCount)
-  const modeLabel = showArchivedWorkstreams ? 'archived' : 'active'
-  footerStats.textContent = `${projects.length} ${modeLabel} workstreams · ${projects.reduce((acc, p) => acc + p.sessionCount, 0)} sessions`
+  footerStats.textContent = `${projects.length} ${showArchivedWorkstreams ? 'archived ' : ''}${projects.length === 1 ? 'workstream' : 'workstreams'}`
 
   if (!filtered.length) {
     projectRows.clear()
@@ -6006,7 +6012,15 @@ function renderProjectsList() {
     return
   }
 
-  const pinned = projects.filter(project => pinnedWorkstreamIds.has(project.id))
+  // Only page the rendered rows. Search, attention counts and the switcher use the full list.
+  const scope = sidebarListScope()
+  const selectedIndex = selectedProjectId ? filtered.findIndex(project => project.id === selectedProjectId) : -1
+  if (selectedIndex >= WORKSTREAM_PAGE_SIZE * sidebarPages[scope]) {
+    sidebarPages[scope] = Math.floor(selectedIndex / WORKSTREAM_PAGE_SIZE) + 1
+  }
+  const limit = WORKSTREAM_PAGE_SIZE * sidebarPages[scope]
+  const visible = filtered.slice(0, limit)
+  const pinned = visible.filter(project => pinnedWorkstreamIds.has(project.id))
   const livePins = pinned.filter(project => liveSince.has(project.id)).map(project => project.id)
   const inactivePins = pinned.filter(project => !liveSince.has(project.id)).map(project => project.id)
   const showOrderControls = !related && !projectsSearch.value.trim()
@@ -6024,7 +6038,7 @@ function renderProjectsList() {
   }
 
   let previousLive = false
-  for (const project of filtered) {
+  for (const project of visible) {
     const liveCount = liveTerminalIds(project).length
     const live = liveCount > 0
     if (previousLive && !live && !showArchivedWorkstreams) {
@@ -6074,6 +6088,11 @@ function renderProjectsList() {
     `)
   }
 
+  const more = Math.min(WORKSTREAM_PAGE_SIZE, filtered.length - visible.length)
+  if (more > 0) {
+    addRow('more', `<button type="button" class="project-show-more secondary-button" aria-label="Show ${more} more workstreams">Show ${more} more</button>`)
+  }
+
   const focused = document.activeElement
   const focusedCard = focused?.closest<HTMLElement>('.project-card')
   if (!projectRows.size) projectsList.replaceChildren()
@@ -6098,6 +6117,16 @@ function renderProjectsList() {
 
 projectsList.addEventListener('click', (event) => {
   if (!(event.target instanceof Element)) return
+  if (event.target.closest('.project-show-more')) {
+    const scope = sidebarListScope()
+    const firstNew = sidebarPages[scope] * WORKSTREAM_PAGE_SIZE
+    sidebarPages[scope] += 1
+    renderProjectsList()
+    const card = projectsList.querySelectorAll<HTMLElement>('.project-card')[firstNew]
+    card?.focus({ preventScroll: true })
+    card?.scrollIntoView({ block: 'nearest' })
+    return
+  }
   const id = event.target.closest<HTMLElement>('.project-card')?.dataset.projectId
   if (!id) return
   const button = event.target.closest('button')
@@ -6174,6 +6203,7 @@ function showEmptyDetail(message = 'Select a workstream.') {
   appShell.classList.remove('detail-selected', 'sidebar-open', 'terminal-focused')
   setKnowledgeOpen(false)
   detailActions.hidePopover()
+  terminalTools.hidePopover()
   terminalResumeMenu.hidePopover()
   selectedProjectId = null
   currentDetail = null
@@ -6238,6 +6268,10 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     overviewChatStatus.textContent = ''
     overviewChatHistory.innerHTML = '<p class="meta">Loading workstream knowledge…</p>'
     investigations = []
+    investigationPanel.open = false
+    investigationCount.textContent = ''
+    investigationTitle.value = ''
+    investigationQuestion.value = ''
     investigationParentLink = undefined
     investigationStatus.textContent = ''
     investigationList.innerHTML = '<p class="meta">Loading linked investigations…</p>'
@@ -6294,7 +6328,6 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     renderEmpty(detailTimeline, 'Loading timeline…')
     renderEmpty(detailRefined, 'Loading…')
     renderEmpty(detailPaths, 'Loading…')
-    renderEmpty(detailSessions, 'Loading…')
   }
 
   refineStatus.textContent = ''
@@ -6680,21 +6713,20 @@ function renderDetail(detail: ProjectDetail, previous?: ProjectDetail | null) {
     || detail.sessions.some((session, index) => {
       const old = previous.sessions[index]
       return session.id !== old.id || session.updatedAt !== old.updatedAt || session.title !== old.title
+        || session.metadataOnly !== old.metadataOnly || session.lessonCount !== old.lessonCount
     })
   if (sessionsChanged || previous?.project.name !== project.name || previous?.project.lastUpdatedAt !== project.lastUpdatedAt) {
     renderWorkstreamDocument()
   }
-  updateTimelineControls()
   if (sessionsChanged) renderTimeline(detail)
   renderRefinedLessons(detail.refinedLessons)
   renderTouchedPaths(detail.touchedPaths)
-  renderSessions(detail.sessions)
 }
 
 function updateTimelineControls() {
   const sessions = currentDetail?.sessions ?? []
-  const hasSessions = sessions.length > 0
-  renderTimelineOrderButton(hasSessions)
+  const hasSessions = sessions.some((session) => !session.metadataOnly)
+  renderTimelineOrderButton(sessions.length > 0)
   timelineToggleAllButton.disabled = !hasSessions
   if (!hasSessions) {
     timelineToggleAllButton.innerHTML = buttonContent('chevron-right', 'Collapse')
@@ -6702,7 +6734,7 @@ function updateTimelineControls() {
     return
   }
 
-  const allCollapsed = sessions.every((session) => collapsedTimelineSessions.has(session.id))
+  const allCollapsed = sessions.every((session) => session.metadataOnly || isTimelineCollapsed(session.id))
   timelineToggleAllButton.innerHTML = buttonContent(allCollapsed ? 'chevron-down' : 'chevron-right', allCollapsed ? 'Expand' : 'Collapse')
   timelineToggleAllButton.title = allCollapsed ? 'Expand timeline chats.' : 'Collapse timeline chats.'
 }
@@ -6777,10 +6809,25 @@ function timelineGroupTitle(group: TimelineMessageGroup) {
   return 'System'
 }
 
+const sessionDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' })
+const messageTime = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' })
+
+function displayDateRange(first: string, last: string, format = sessionDate) {
+  const start = Date.parse(first)
+  const end = Date.parse(last)
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return '—'
+  if (start === end) return format.format(start)
+  return format.formatRange(Math.min(start, end), Math.max(start, end))
+}
+
+function renderMessageTime(first: string, last = first) {
+  const exact = first === last ? first : `${first} – ${last}`
+  return `<time datetime="${esc(first)}" title="${esc(exact)}">${esc(displayDateRange(first, last, messageTime))}</time>`
+}
+
 function timelineGroupTimestamp(group: TimelineMessageGroup) {
   const timestamps = group.messages.map((message) => message.timestamp).sort()
-  if (timestamps.length <= 1 || timestamps[0] === timestamps[timestamps.length - 1]) return timestamps[0] ?? ''
-  return `${timestamps[0]} - ${timestamps[timestamps.length - 1]}`
+  return renderMessageTime(timestamps[0], timestamps[timestamps.length - 1])
 }
 
 function timelineGroupExcerpt(group: TimelineMessageGroup) {
@@ -6845,7 +6892,7 @@ function renderTimelineMessageGroup(
         <div class="timeline-card-header">
           <span class="role-chip role-${esc(role)}">${esc(title)}</span>
           <div class="timeline-card-header-actions">
-            <span class="meta">${esc(timelineGroupTimestamp(group))}</span>
+            <span class="meta">${timelineGroupTimestamp(group)}</span>
             ${expandable ? renderTimelineCardToggle(cardId, expanded) : ''}
           </div>
         </div>
@@ -6898,8 +6945,44 @@ function renderSessionResumeButton(session: SessionRecord) {
   return `<button class="small-button timeline-resume-button" type="button" data-session-id="${esc(session.id)}" data-agent-kind="${kind}" title="Resume this ${label} conversation.">${buttonContent(terminalKindIcon(kind), 'Resume ' + label)}</button>`
 }
 
+function renderTimelineHeader(session: SessionRecord, index: number, extra = '') {
+  const collapsed = isTimelineCollapsed(session.id)
+  const count = session.messageCount
+  const summary = session.metadataOnly
+    ? 'Message history stays in Antigravity'
+    : `${count} message${count === 1 ? '' : 's'} · ${session.toolCallCount} tools · ${fmtNumber(session.tokenCount)} tokens`
+  const lessons = session.lessonCount ?? 0
+  return `
+    <article class="timeline-event timeline-boundary">
+      <div class="timeline-dot"></div>
+      <div class="timeline-card">
+        <div class="timeline-card-header">
+          <div>
+            <p class="eyebrow">Session ${index + 1}</p>
+            <h3>${esc(session.title || session.id)}</h3>
+          </div>
+          <div class="button-row timeline-session-actions">
+            ${renderSessionResumeButton(session)}
+            ${session.metadataOnly ? '' : `
+              <button
+                class="small-button timeline-toggle-button"
+                type="button"
+                data-session-id="${esc(session.id)}"
+                aria-expanded="${!collapsed}"
+                title="${collapsed ? 'Show this chat in the timeline.' : 'Hide this chat in the timeline.'}"
+              >${buttonContent(collapsed ? 'chevron-right' : 'chevron-down', collapsed ? 'Show' : 'Hide')}</button>
+              <button class="small-button timeline-session-button" type="button" data-session-id="${esc(session.id)}" title="Open the full transcript for this session.">${buttonContent('book-open', 'Transcript')}</button>`}
+          </div>
+        </div>
+        <p class="meta">${esc(displayDateRange(session.startedAt, session.updatedAt))} · ${summary}${lessons ? ` · ${lessons} lesson${lessons === 1 ? '' : 's'}` : ''}</p>
+        ${session.cwd === currentDetail?.project.repoRoot ? '' : `<p class="meta mono" title="${esc(session.cwd)}">${esc(compactPath(session.cwd))}</p>`}
+        ${extra}
+      </div>
+    </article>
+  `
+}
+
 function renderTimelineSession(detail: SessionDetail, index: number) {
-  const collapsed = collapsedTimelineSessions.has(detail.session.id)
   const messages = orderedTimelineMessages(detail.messages)
   const messageGroups = groupTimelineMessages(messages)
   const visibleGroups = messageGroups.slice(0, 28)
@@ -6914,126 +6997,57 @@ function renderTimelineSession(detail: SessionDetail, index: number) {
   const overflow = messageGroups.slice(visibleGroups.length).reduce((sum, group) => sum + group.messages.length, 0)
 
   return `
-    <section class="timeline-session${collapsed ? ' collapsed' : ''}" data-session-id="${esc(detail.session.id)}">
-      <article class="timeline-event timeline-boundary">
-        <div class="timeline-dot"></div>
-        <div class="timeline-card">
-          <div class="timeline-card-header">
-            <div>
-              <p class="eyebrow">Session ${index + 1}</p>
-              <h3>${esc(detail.session.title || detail.session.id)}</h3>
-            </div>
-            <div class="button-row timeline-session-actions">
-              ${renderSessionResumeButton(detail.session)}
-              <button
-                class="small-button timeline-toggle-button"
-                type="button"
-                data-session-id="${esc(detail.session.id)}"
-                aria-expanded="${collapsed ? 'false' : 'true'}"
-                title="${collapsed ? 'Show this chat in the timeline.' : 'Hide this chat in the timeline.'}"
-              >${buttonContent(collapsed ? 'chevron-right' : 'chevron-down', collapsed ? 'Show' : 'Hide')}</button>
-              ${detail.session.metadataOnly ? '' : `<button class="small-button timeline-session-button" type="button" data-session-id="${esc(detail.session.id)}" title="Open the full transcript for this session.">${buttonContent('book-open', 'Transcript')}</button>`}
-            </div>
+    <section class="timeline-session" data-session-id="${esc(detail.session.id)}">
+      ${renderTimelineHeader(detail.session, index, renderCandidatePills(sessionCandidates) + renderSessionEvidence(detail.artifacts))}
+      ${visibleGroups.map((group) => renderTimelineMessageGroup(
+        detail.session.id,
+        group,
+        group.messages.flatMap((message) => candidatesByMessage.get(message.id) ?? []),
+      )).join('')}
+      ${overflow > 0 ? `
+        <article class="timeline-event timeline-overflow">
+          <div class="timeline-dot"></div>
+          <div class="timeline-card">
+            <p class="meta">${overflow} more message${overflow === 1 ? '' : 's'} in the transcript.</p>
           </div>
-          <p class="meta">${detail.session.metadataOnly ? `${esc(fmtDateRange(detail.session.startedAt, detail.session.updatedAt))} · CLI conversation metadata; message history stays in Antigravity` : `${esc(fmtDateRange(detail.session.startedAt, detail.session.updatedAt))} · ${detail.session.messageCount} msgs · ${detail.session.toolCallCount} tools · ${fmtNumber(detail.session.tokenCount)} tokens`}</p>
-          <p class="meta mono" title="${esc(detail.session.cwd)}">${esc(compactPath(detail.session.cwd))}</p>
-          ${renderCandidatePills(sessionCandidates)}
-          ${renderSessionEvidence(detail.artifacts)}
-        </div>
-      </article>
-      ${
-        collapsed
-          ? `
-            <article class="timeline-event timeline-collapsed">
-              <div class="timeline-dot"></div>
-              <div class="timeline-card">
-                <p class="meta">${detail.session.metadataOnly ? 'Conversation metadata only; message history stays in Antigravity.' : `${messages.length} message${messages.length === 1 ? '' : 's'} hidden.`}</p>
-              </div>
-            </article>
-          `
-          : `
-            ${visibleGroups
-              .map((group) => renderTimelineMessageGroup(
-                detail.session.id,
-                group,
-                group.messages.flatMap((message) => candidatesByMessage.get(message.id) ?? []),
-              ))
-              .join('')}
-            ${
-              overflow > 0
-                ? `
-                  <article class="timeline-event timeline-overflow">
-                    <div class="timeline-dot"></div>
-                    <div class="timeline-card">
-                      <p class="meta">${overflow} more message${overflow === 1 ? '' : 's'} in this session. Open the transcript for the full record.</p>
-                    </div>
-                  </article>
-                `
-                : ''
-            }
-          `
-      }
+        </article>` : ''}
     </section>
   `
 }
 
 function renderTimelineSessionPlaceholder(session: SessionRecord, index: number) {
-  const collapsed = collapsedTimelineSessions.has(session.id)
+  const collapsed = session.metadataOnly || isTimelineCollapsed(session.id)
   return `
-    <section class="timeline-session${collapsed ? ' collapsed' : ' timeline-loading'}" data-session-id="${esc(session.id)}">
-      <article class="timeline-event timeline-boundary">
-        <div class="timeline-dot"></div>
-        <div class="timeline-card">
-          <div class="timeline-card-header">
-            <div>
-              <p class="eyebrow">Session ${index + 1}</p>
-              <h3>${esc(session.title || session.id)}</h3>
-            </div>
-            <div class="button-row timeline-session-actions">
-              ${renderSessionResumeButton(session)}
-              <button
-                class="small-button timeline-toggle-button"
-                type="button"
-                data-session-id="${esc(session.id)}"
-                aria-expanded="${collapsed ? 'false' : 'true'}"
-                title="${collapsed ? 'Show this chat in the timeline.' : 'Hide this chat in the timeline.'}"
-              >${buttonContent(collapsed ? 'chevron-right' : 'chevron-down', collapsed ? 'Show' : 'Hide')}</button>
-              ${session.metadataOnly ? '' : `<button class="small-button timeline-session-button" type="button" data-session-id="${esc(session.id)}" title="Open the full transcript for this session.">${buttonContent('book-open', 'Transcript')}</button>`}
-            </div>
-          </div>
-          <p class="meta">${esc(fmtDateRange(session.startedAt, session.updatedAt))} · ${session.metadataOnly ? 'CLI conversation metadata; message history stays in Antigravity' : collapsed ? `${session.messageCount} messages hidden; expand to load.` : 'loading when visible...'}</p>
-          <p class="meta mono" title="${esc(session.cwd)}">${esc(compactPath(session.cwd))}</p>
-        </div>
-      </article>
+    <section class="timeline-session ${collapsed ? 'collapsed' : 'timeline-loading'}" data-session-id="${esc(session.id)}">
+      ${renderTimelineHeader(session, index)}
     </section>
   `
 }
 
 function renderTimelineSessionError(session: SessionRecord, index: number, error: unknown) {
+  const message = `<p class="meta">Timeline failed to load: ${esc((error as Error).message)}</p>`
   return `
-    <section class="timeline-session timeline-loading" data-session-id="${esc(session.id)}">
-      <article class="timeline-event timeline-boundary">
-        <div class="timeline-dot"></div>
-        <div class="timeline-card">
-          <div class="timeline-card-header">
-            <div>
-              <p class="eyebrow">Session ${index + 1}</p>
-              <h3>${esc(session.title || session.id)}</h3>
-            </div>
-            <div class="button-row timeline-session-actions">${renderSessionResumeButton(session)}</div>
-          </div>
-          <p class="meta">Timeline failed to load: ${esc((error as Error).message)}</p>
-          <p class="meta mono" title="${esc(session.cwd)}">${esc(compactPath(session.cwd))}</p>
-        </div>
-      </article>
+    <section class="timeline-session" data-session-id="${esc(session.id)}">
+      ${renderTimelineHeader(session, index, message)}
     </section>
   `
 }
 
 function replaceTimelineSession(sessionId: string, html: string) {
-  const existing = detailTimeline.querySelector<HTMLElement>(`.timeline-session[data-session-id="${CSS.escape(sessionId)}"]`)
-  if (existing) existing.outerHTML = html
+  const selector = `.timeline-session[data-session-id="${CSS.escape(sessionId)}"]`
+  const existing = detailTimeline.querySelector<HTMLElement>(selector)
+  if (!existing) return
+  const focused = existing.querySelector('button:focus')
+  timelineObserver?.unobserve(existing)
+  existing.outerHTML = html
+  const replacement = detailTimeline.querySelector<HTMLElement>(selector)
+  if (focused) {
+    const action = focused.classList.contains('timeline-toggle-button') ? '.timeline-toggle-button'
+      : focused.classList.contains('timeline-resume-button') ? '.timeline-resume-button' : '.timeline-session-button'
+    replacement?.querySelector<HTMLButtonElement>(action)?.focus({ preventScroll: true })
+  }
   if (currentWorkstreamView === 'activity') finishViewScroll()
+  return replacement
 }
 
 function setTimelineCardExpanded(card: HTMLElement, expanded: boolean) {
@@ -7081,19 +7095,17 @@ function timelineTaskKey(task: TimelineLoadTask) {
 }
 
 async function loadTimelineTask(task: TimelineLoadTask) {
-  if (
-    timelineRenderVersion !== task.renderVersion ||
-    currentDetail?.project.id !== task.projectId ||
-    collapsedTimelineSessions.has(task.session.id)
-  ) return
+  const isCurrent = () => timelineRenderVersion === task.renderVersion &&
+    currentDetail?.project.id === task.projectId && !isTimelineCollapsed(task.session.id)
+  if (!isCurrent()) return
 
   try {
     const sessionDetail = await getSessionDetail(task.session.id)
-    if (timelineRenderVersion !== task.renderVersion || currentDetail?.project.id !== task.projectId) return
+    if (!isCurrent()) return
     replaceTimelineSession(task.session.id, renderTimelineSession(sessionDetail, task.index))
     if (currentDetail) renderWorkstreamDigest(currentDetail)
   } catch (error) {
-    if (timelineRenderVersion !== task.renderVersion || currentDetail?.project.id !== task.projectId) return
+    if (!isCurrent()) return
     replaceTimelineSession(task.session.id, renderTimelineSessionError(task.session, task.index, error))
     if (currentDetail) renderWorkstreamDigest(currentDetail)
   }
@@ -7128,6 +7140,12 @@ function renderTimeline(detail: ProjectDetail) {
   const renderVersion = ++timelineRenderVersion
   const projectId = detail.project.id
   const sessions = sortSessionsForDisplay(detail.sessions)
+  // The default follows recent activity, independent of the chosen display order.
+  latestTimelineSessionId = detail.sessions.reduce<SessionRecord | undefined>((latest, session) => {
+    if (session.metadataOnly) return latest
+    return !latest || session.updatedAt > latest.updatedAt ? session : latest
+  }, undefined)?.id
+  updateTimelineControls()
   timelineObserver?.disconnect()
   timelineObserver = null
   timelineLoadQueue = []
@@ -7172,7 +7190,7 @@ function renderTimeline(detail: ProjectDetail) {
 
 function renderRefinedLessons(lessons: RefinedLesson[]) {
   if (!lessons.length) {
-    renderEmpty(detailRefined, 'No refined lessons yet. Click "Extract lessons" to run an LLM pass.')
+    renderEmpty(detailRefined, 'No refined lessons yet.')
     return
   }
   detailRefined.innerHTML = lessons
@@ -7224,70 +7242,33 @@ function renderTouchedPaths(paths: WorkLocationRecord[]) {
   ].join('')
 }
 
-function renderSessions(sessions: SessionRecord[]) {
-  if (!sessions.length) {
-    renderEmpty(detailSessions, 'No sessions.')
-    return
-  }
-  detailSessions.innerHTML = sessions
-    .slice()
-    .sort((a, b) => (
-      sessionOrder === 'oldest-first'
-        ? a.startedAt.localeCompare(b.startedAt)
-        : b.startedAt.localeCompare(a.startedAt)
-    ))
-    .map((s) => {
-      const lessonBadge = (s.lessonCount ?? 0) > 0 ? ` · ${s.lessonCount} lesson${s.lessonCount === 1 ? '' : 's'}` : ''
-      return `
-        <div class="compact-item">
-          <div class="item-heading-row">
-            <h3>${esc(s.title || s.id)}</h3>
-            <button class="small-button session-transcript-button" type="button" data-session-id="${esc(s.id)}" title="Open the full transcript for this session.">${buttonContent('book-open', 'Transcript')}</button>
-          </div>
-          <p class="meta">${esc(fmtRelative(s.updatedAt))} · ${s.messageCount} msgs · ${s.toolCallCount} tools · ${fmtNumber(s.tokenCount)} tokens${lessonBadge}</p>
-          <p class="meta mono" title="${esc(s.transcriptPath)}">${esc(compactPath(s.transcriptPath))}</p>
-        </div>
-      `
-    })
-    .join('')
-
-  detailSessions.querySelectorAll<HTMLButtonElement>('.session-transcript-button').forEach((button) => {
-    button.addEventListener('click', () => {
-      const sessionId = button.dataset.sessionId
-      if (!sessionId) return
-      void openSessionTranscript(sessionId)
-    })
-  })
-}
-
-function rerenderTimelineAndSessions() {
-  if (!currentDetail) return
-  void renderTimeline(currentDetail)
-  renderSessions(currentDetail.sessions)
+function saveTimelineChoices() {
+  saveStringSet(COLLAPSED_TIMELINE_SESSIONS_STORAGE_KEY, collapsedTimelineSessions)
+  saveStringSet(EXPANDED_TIMELINE_SESSIONS_STORAGE_KEY, expandedTimelineSessions)
 }
 
 function toggleTimelineSession(sessionId: string) {
-  if (collapsedTimelineSessions.has(sessionId)) {
-    collapsedTimelineSessions.delete(sessionId)
-  } else {
-    collapsedTimelineSessions.add(sessionId)
-  }
-  saveCollapsedTimelineSessions()
-  rerenderTimelineAndSessions()
+  if (!currentDetail) return
+  const session = currentDetail.sessions.find((item) => item.id === sessionId)
+  if (!session || session.metadataOnly) return
+  const collapsed = !isTimelineCollapsed(sessionId)
+  setTimelineCollapsed(sessionId, collapsed)
+  saveTimelineChoices()
+  // Keep the other conversations mounted so expanding an older one doesn't jump the scroll position.
+  const index = Array.from(detailTimeline.children).findIndex((row) => row.getAttribute('data-session-id') === sessionId)
+  if (!timelineObserver || index < 0) return renderTimeline(currentDetail)
+  const row = replaceTimelineSession(sessionId, renderTimelineSessionPlaceholder(session, index))
+  if (row && !collapsed) timelineObserver.observe(row)
   updateTimelineControls()
 }
 
 function toggleAllTimelineSessions() {
   if (!currentDetail) return
-  const allCollapsed = currentDetail.sessions.every((session) => collapsedTimelineSessions.has(session.id))
-  if (allCollapsed) {
-    for (const session of currentDetail.sessions) collapsedTimelineSessions.delete(session.id)
-  } else {
-    for (const session of currentDetail.sessions) collapsedTimelineSessions.add(session.id)
-  }
-  saveCollapsedTimelineSessions()
-  rerenderTimelineAndSessions()
-  updateTimelineControls()
+  const sessions = currentDetail.sessions.filter((session) => !session.metadataOnly)
+  const collapse = sessions.some((session) => !isTimelineCollapsed(session.id))
+  for (const session of sessions) setTimelineCollapsed(session.id, collapse)
+  saveTimelineChoices()
+  renderTimeline(currentDetail)
 }
 
 function renderSettingsControls() {
@@ -7306,7 +7287,7 @@ function setSessionOrder(order: SessionOrder) {
   sessionOrder = order
   localStorage.setItem(SESSION_ORDER_STORAGE_KEY, order)
   renderSettingsControls()
-  rerenderTimelineAndSessions()
+  if (currentDetail) renderTimeline(currentDetail)
 }
 
 function setContextSharing(patch: Partial<ContextSharingSettings>) {
@@ -7746,7 +7727,7 @@ function renderTranscriptDialog() {
         <article class="transcript-message${activeTranscript?.focusMessageId === message.id ? ' focused-match' : ''}" data-message-id="${esc(message.id)}">
           <div class="transcript-message-meta">
             <span class="role-chip role-${esc(message.role)}">${esc(message.role)}</span>
-            <span>${esc(message.timestamp)}</span>
+            ${renderMessageTime(message.timestamp)}
           </div>
           <pre>${highlight(message.text, query)}</pre>
         </article>
@@ -7767,7 +7748,7 @@ function renderTranscriptDialog() {
           <header class="transcript-session-header">
             <div>
               <h3>${esc(section.session.title || section.session.id)}</h3>
-              <p class="meta">${esc(fmtDateRange(section.session.startedAt, section.session.updatedAt))} · ${section.session.messageCount} msgs · ${section.session.toolCallCount} tools · ${fmtNumber(section.session.tokenCount)} tokens${section.session.partialHistory ? ' · partial history' : ''}</p>
+              <p class="meta">${esc(displayDateRange(section.session.startedAt, section.session.updatedAt))} · ${section.session.messageCount} msgs · ${section.session.toolCallCount} tools · ${fmtNumber(section.session.tokenCount)} tokens${section.session.partialHistory ? ' · partial history' : ''}</p>
             </div>
             <span class="badge subtle">${esc(section.session.gitBranch ?? 'no branch')}</span>
           </header>
@@ -7805,7 +7786,7 @@ function renderTranscriptDialog() {
                   <article class="transcript-message transcript-search-hit" data-search-hit-id="${esc(hit.messageId)}">
                     <div class="transcript-message-meta">
                       <span class="role-chip role-${esc(hit.role)}">${esc(hit.role)}</span>
-                      <span>${esc(hit.timestamp)}</span>
+                      ${renderMessageTime(hit.timestamp)}
                       ${hit.inGap ? '<span class="badge subtle">Hidden history</span>' : ''}
                       <button
                         type="button"
@@ -8048,7 +8029,7 @@ async function openWorkstreamTranscript() {
   activeTranscript = {
     title: currentDetail.project.name,
     subtitle: 'Workstream transcript',
-    meta: `${currentDetail.project.repoRoot} · ${sessions.length} session${sessions.length === 1 ? '' : 's'} · ${fmtDateRange(currentDetail.project.firstStartedAt, currentDetail.project.lastUpdatedAt)}`,
+    meta: `${currentDetail.project.repoRoot} · ${sessions.length} session${sessions.length === 1 ? '' : 's'} · ${displayDateRange(currentDetail.project.firstStartedAt, currentDetail.project.lastUpdatedAt)}`,
     sections: [],
     pendingSessions: sessions,
     scope: { workstreamId: currentDetail.project.id },
@@ -8495,10 +8476,8 @@ async function loadAllProjects(options: { preserveActiveDetail?: boolean } = {})
               renderWorkstreamDigest(freshDetail)
               renderRefinedLessons(freshDetail.refinedLessons)
               renderTouchedPaths(freshDetail.touchedPaths)
-              renderSessions(freshDetail.sessions)
               if (previousSessionKey !== nextSessionKey) {
-                updateTimelineControls()
-                void renderTimeline(freshDetail)
+                renderTimeline(freshDetail)
                 void loadWorkstreamChanges(freshDetail, targetSelectionVersion)
               }
             }).catch(() => undefined)
@@ -8534,7 +8513,11 @@ refreshButton.addEventListener('click', () => {
   void loadExistingTerminals()
   void loadAllProjects()
 })
-projectsSearch.addEventListener('input', renderProjectsList)
+projectsSearch.addEventListener('input', () => {
+  sidebarPages.search = 1
+  renderProjectsList()
+  projectsList.scrollTop = 0
+})
 detailNewHere.addEventListener('click', () => {
   const project = currentDetail?.project
   if (!project || project.archivedAt || projectMoves.label(project.id)) return
@@ -8589,7 +8572,10 @@ globalCwdInput.addEventListener('focus', () => {
   if (readRecentDirectories().length > 0) showRecentDirectorySuggestions()
   else scheduleDirectorySuggestions()
 })
-globalCwdInput.addEventListener('blur', () => window.setTimeout(clearDirectorySuggestions, 120))
+globalCwdInput.addEventListener('blur', () => {
+  requestAnimationFrame(showLaunchFolderName)
+  window.setTimeout(clearDirectorySuggestions, 120)
+})
 if (window.gogoagent.system.remote) {
   globalBrowseButton.title = 'Type a remote directory; suggestions come from the remote machine.'
   globalBrowseButton.setAttribute('aria-label', globalBrowseButton.title)
@@ -8604,12 +8590,8 @@ for (const input of globalLaunchKindInputs) {
 }
 globalTask.addEventListener('input', updateGlobalLaunchControls)
 newWorkstreamButton.addEventListener('click', () => void startGlobalWorkstream())
-labelWorkstreamsButton.addEventListener('click', () => {
-  workstreamsMenu.hidePopover()
-  void labelWorkstreamNames()
-})
+labelWorkstreamsButton.addEventListener('click', () => void labelWorkstreamNames())
 labelWorkstreamsRetryButton.addEventListener('click', () => {
-  workstreamsMenu.hidePopover()
   const projectIds = [...failedLabelProjectIds]
   failedLabelProjectIds = []
   renderLabelControls()
@@ -8637,6 +8619,12 @@ for (const container of [terminalConversations, terminalResumeMenu]) {
 terminalLaunchControls.addEventListener('click', event => {
   if (event.target instanceof Element && event.target.closest('button')) terminalLaunchControls.hidePopover()
 }, { capture: true })
+terminalTools.addEventListener('beforetoggle', event => {
+  if (event.newState === 'closed' && terminalEndArmedId) {
+    clearTerminalEndArm()
+    renderTerminalStatus()
+  }
+})
 terminalTools.addEventListener('click', event => {
   const button = event.target instanceof Element && event.target.closest('button')
   if (button === terminalQuickReadButton || button === terminalPasteContextButton) terminalTools.hidePopover()
@@ -8646,10 +8634,6 @@ newClaudeButton.addEventListener('click', () => void activateOrCreateAgentTermin
 newCodexButton.addEventListener('click', () => void activateOrCreateAgentTerminal('codex'))
 newAgyButton.addEventListener('click', () => void activateOrCreateAgentTerminal('agy'))
 documentDraftButton.addEventListener('click', () => void draftWorkstreamDocument())
-documentAutoToggle.addEventListener('click', () => {
-  const currentlyEnabled = autoDocumentSettings ? autoDocumentSettings.enabled : true
-  void setAutoDocumentEnabledSetting(!currentlyEnabled)
-})
 documentPendingBanner.addEventListener('click', (event) => {
   const target = event.target
   if (!(target instanceof Element)) return
@@ -8694,9 +8678,6 @@ sidebarReturnButton.addEventListener('click', () => setWorkstreamListOpen(false)
 overviewChatToggle.addEventListener('click', () => setKnowledgeOpen(!detailRoot.classList.contains('knowledge-open')))
 overviewChatClose.addEventListener('click', () => setKnowledgeOpen(false))
 overviewChatBackdrop.addEventListener('click', () => setKnowledgeOpen(false))
-window.matchMedia('(max-width: 1499px)').addEventListener('change', (event) => {
-  if (!event.matches) setKnowledgeOpen(false)
-})
 window.matchMedia('(max-width: 1119px)').addEventListener('change', (event) => {
   if (!event.matches) {
     appShell.classList.remove('sidebar-open')
@@ -8704,8 +8685,9 @@ window.matchMedia('(max-width: 1119px)').addEventListener('change', (event) => {
   }
 })
 document.addEventListener('keydown', (event) => {
-  if (event.key === 'Escape' && detailRoot.classList.contains('knowledge-open')) setKnowledgeOpen(false)
-  if (event.key === 'Tab' && detailRoot.classList.contains('knowledge-open')) {
+  if (!detailRoot.classList.contains('knowledge-open') || document.querySelector('dialog:modal')) return
+  if (event.key === 'Escape') setKnowledgeOpen(false)
+  if (event.key === 'Tab') {
     const focusables = [...overviewChatCard.querySelectorAll<HTMLElement>('button:not([disabled]), select:not([disabled]), textarea:not([disabled]), input:not([disabled])')]
       .filter((element) => element.getClientRects().length > 0)
     const first = focusables[0]
@@ -9132,7 +9114,6 @@ workstreamDigest.addEventListener('keydown', (event) => {
   if (row.dataset.terminalId) void jumpToNeedsInputTerminal(currentDetail.project.id, row.dataset.terminalId)
   else if (row.dataset.sessionId) void openSessionTranscript(row.dataset.sessionId)
 })
-terminalCopyContextButton.addEventListener('click', () => void copyResumeContext(terminalCopyContextButton))
 headerCopyContextButton.addEventListener('click', () => void copyResumeContext(headerCopyContextButton))
 headerSendRemoteButton.addEventListener('click', () => void openHandoffDialog())
 terminalPasteContextButton.addEventListener('click', () => void pasteResumeContextIntoActiveTerminal())

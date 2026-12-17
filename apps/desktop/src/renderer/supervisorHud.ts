@@ -50,25 +50,25 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   :root,
   html[data-theme="dark"] {
     color-scheme: dark;
-    --bg: #10131a;
+    --bg: #181b20;
     --surface: rgba(255, 255, 255, 0.028);
     --surface-hover: rgba(255, 255, 255, 0.055);
     --surface-active: rgba(255, 255, 255, 0.085);
-    --code-bg: #0b0e14;
-    --border: rgba(227, 233, 244, 0.085);
+    --code-bg: #101216;
+    --border: #30343b;
     --border-strong: rgba(227, 233, 244, 0.16);
-    --rail: rgba(227, 233, 244, 0.12);
-    --fg: #edf1f7;
-    --fg-muted: #98a3b6;
-    --fg-dim: #6f7c91;
+    --rail: #373c44;
+    --fg: #eef1f6;
+    --fg-muted: #b3bdca;
+    --fg-dim: #a2adbc;
     --accent: #6ea8ff;
     --accent-bg: rgba(110, 168, 255, 0.11);
     --accent-border: rgba(110, 168, 255, 0.28);
-    --green: #46c97d;
+    --green: #6bbc9c;
     --green-bg: rgba(70, 201, 125, 0.08);
-    --amber: #eab85c;
-    --amber-bg: rgba(234, 184, 92, 0.085);
-    --amber-border: rgba(234, 184, 92, 0.26);
+    --amber: #f1bf75;
+    --amber-bg: #28241e;
+    --amber-border: #534330;
     --red: #f47c7c;
     --red-bg: rgba(244, 124, 124, 0.09);
     --red-border: rgba(244, 124, 124, 0.28);
@@ -76,9 +76,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     --diff-add-fg: #8ce5b0;
     --diff-del-bg: rgba(244, 124, 124, 0.13);
     --diff-del-fg: #ffb0b0;
-    --btn-primary-bg: #eef2f8;
-    --btn-primary-fg: #0a0b0f;
-    --btn-primary-hover: #ffffff;
+    --choice-bg: rgba(255,255,255,0.075);
     --scroll-thumb: rgba(152, 166, 195, 0.24);
     --scroll-thumb-hover: rgba(152, 166, 195, 0.42);
   }
@@ -95,7 +93,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     --rail: #dde5f0;
     --fg: #1d2939;
     --fg-muted: #55657b;
-    --fg-dim: #7a899e;
+    --fg-dim: #5b6b80;
     --accent: #2c5ba0;
     --accent-bg: #eef4fd;
     --accent-border: #bfd3f0;
@@ -111,9 +109,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     --diff-add-fg: #146335;
     --diff-del-bg: #fdeced;
     --diff-del-fg: #a1202f;
-    --btn-primary-bg: #284c85;
-    --btn-primary-fg: #ffffff;
-    --btn-primary-hover: #1f3c6c;
+    --choice-bg: #ffffff;
     --scroll-thumb: rgba(100, 116, 139, 0.22);
     --scroll-thumb-hover: rgba(100, 116, 139, 0.4);
   }
@@ -128,7 +124,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     height: 100%;
     background: var(--bg);
     color: var(--fg);
-    font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-family: "Noto Sans", Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     font-size: 13px;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
@@ -186,63 +182,52 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   button:active:not(:disabled) { transform: translateY(0.5px); }
   button:disabled { opacity: 0.48; cursor: default; transform: none; }
 
-  .btn-primary {
-    background: var(--btn-primary-bg);
-    border-color: var(--btn-primary-bg);
-    color: var(--btn-primary-fg);
-    font-weight: 600;
-  }
-  .btn-primary:hover:not(:disabled) {
-    background: var(--btn-primary-hover);
-    border-color: var(--btn-primary-hover);
-  }
-
   .ic { width: 14px; height: 14px; flex-shrink: 0; display: inline-block; vertical-align: middle; }
   .ic-sm { width: 12px; height: 12px; flex-shrink: 0; display: inline-block; }
 
   /* Minimal Top Header */
   .hud-topbar {
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     justify-content: space-between;
     gap: 8px;
-    padding: 9px 14px 4px 14px;
+    padding: 14px 12px 15px 16px;
+    border-bottom: 1px solid var(--border);
     background: var(--bg);
     flex-shrink: 0;
     min-width: 0;
   }
+  .hud-topbar:has(.goal-text[hidden]) { padding-block: 6px; }
 
   .hud-title-group {
-    display: flex;
-    align-items: center;
-    gap: 7px;
+    display: grid;
+    align-self: center;
+    gap: 6px;
     min-width: 0;
   }
 
-  .phase-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    background: var(--fg-dim);
-    box-shadow: 0 0 0 3px rgba(111, 124, 145, 0.14);
+  .goal-text {
+    min-width: 0;
+    max-height: 36vh;
+    overflow: auto;
+    margin: 0;
+    font-size: 17px;
+    font-weight: 600;
+    letter-spacing: -0.018em;
+    line-height: 1.38;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
   }
-  .phase-dot[data-phase="incomplete"],
-  .phase-dot[data-phase="failed"],
-  .phase-dot[data-phase="waiting_approval"] { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-bg); }
-  .phase-dot[data-phase="verifying"],
-  .phase-dot[data-phase="editing"],
-  .phase-dot[data-phase="exploring"] { background: var(--accent); box-shadow: 0 0 0 3px var(--accent-bg); }
-  .phase-dot[data-phase="claimed_done"] { background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); }
 
   .hud-phase {
-    font-size: 11.5px;
+    font-size: 12px;
     font-weight: 600;
-    letter-spacing: 0.01em;
-    color: var(--fg-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    color: var(--amber);
+  }
+
+  @media (max-height: 360px) {
+    .hud-topbar { padding-block: 8px; }
+    .goal-text { font-size: 14px; }
   }
 
   .hud-controls {
@@ -309,40 +294,6 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     flex-shrink: 0;
   }
 
-  /* Pinned Goal Header */
-  #hud-pinned {
-    flex-shrink: 0;
-    min-width: 0;
-    max-width: 100%;
-    overflow: hidden;
-  }
-
-  .goal-header {
-    padding: 4px 14px 13px 14px;
-    border-bottom: 1px solid var(--border);
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .goal-label {
-    font-size: 10.5px;
-    font-weight: 600;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--fg-dim);
-    margin: 0 0 3px 0;
-  }
-
-  .goal-text {
-    font-size: 13.5px;
-    font-weight: 600;
-    letter-spacing: -0.015em;
-    line-height: 1.4;
-    color: var(--fg);
-    margin: 0;
-    word-break: break-word;
-  }
-
   /* Scrollable Steps Canvas */
   .hud-scroll {
     flex: 1;
@@ -354,7 +305,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   }
 
   .hud-pane {
-    padding: 14px 14px 20px 14px;
+    padding: 14px 15px 16px;
     min-width: 0;
     max-width: 100%;
   }
@@ -393,7 +344,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     position: relative;
     display: flex;
     gap: 10px;
-    padding-bottom: 11px;
+    padding-bottom: 10px;
     min-width: 0;
     max-width: 100%;
   }
@@ -447,7 +398,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     border: 0;
     background: transparent;
     text-align: left;
-    font-size: 12.5px;
+    font-size: 13.25px;
     line-height: 1.42;
     font-weight: 400;
     color: var(--fg-muted);
@@ -471,7 +422,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   .step-title-btn svg { color: var(--fg-dim); }
   .step-summary, .step-evidence, .step-chat {
     color: var(--fg-muted);
-    font-size: 12px;
+    font-size: 13px;
     overflow-wrap: anywhere;
     margin: 4px 0 0;
   }
@@ -516,10 +467,10 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
 
   /* Approval Card Attached Directly Under "Now" */
   .approval-card {
-    margin-top: 9px;
-    padding: 11px 12px;
+    margin-top: 12px;
+    padding: 12px 13px;
     border: 1px solid var(--amber-border);
-    border-radius: 6px;
+    border-radius: 9px;
     background: var(--amber-bg);
     min-width: 0;
     max-width: 100%;
@@ -553,7 +504,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   .approval-card[data-risk="high"] .approval-kicker { color: var(--red); }
 
   .approval-headline {
-    font-size: 13px;
+    font-size: 14.5px;
     font-weight: 600;
     line-height: 1.38;
     color: var(--fg);
@@ -563,8 +514,8 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
   }
 
   .approval-why {
-    margin: 0 0 6px 0;
-    font-size: 11.5px;
+    margin: 0 0 9px 0;
+    font-size: 12.5px;
     line-height: 1.42;
     color: var(--fg-muted);
     word-break: break-word;
@@ -623,11 +574,12 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     border: 0;
     padding: 2px 4px;
     margin: 2px 0 0 -4px;
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 500;
-    color: var(--fg-dim);
+    color: var(--amber);
     border-radius: 4px;
   }
+  .approval-card[data-risk="high"] .approval-raw-toggle { color: var(--red); }
   .approval-raw-toggle:hover:not(:disabled) {
     background: var(--surface-hover);
     color: var(--fg-muted);
@@ -660,6 +612,19 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 9px;
+  }
+  .approval-choice-btn {
+    flex: 1 1 6rem;
+    min-width: 0;
+    padding: 7px 8px;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+    font-weight: 600;
+    background: var(--choice-bg);
+  }
+  .approval-choice-btn:hover:not(:disabled) {
+    border-color: var(--fg-muted);
+    background: var(--surface-active);
   }
 
   .custom-reply-row {
@@ -698,23 +663,26 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
 <body>
   <header class="hud-topbar">
     <div class="hud-title-group">
-      <span id="top-dot" class="phase-dot"></span>
-      <span id="top-phase" class="hud-phase">Idle</span>
+      <h1 id="top-goal" class="goal-text" hidden></h1>
+      <span id="top-phase" class="hud-phase" role="status" hidden></span>
     </div>
     <div class="hud-controls">
-      <button type="button" class="icon-close-btn" popovertarget="hud-widths" aria-label="Panel width" title="Panel width">•••</button>
+      <button type="button" class="icon-close-btn" popovertarget="hud-widths" aria-label="Panel width" title="Panel width">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2 5v14M22 5v14M5 12h14M9 8l-4 4 4 4M15 8l4 4-4 4"/>
+        </svg>
+      </button>
       <div id="hud-widths" popover="auto" class="preset-group" role="group" aria-label="Panel width">
         <button type="button" data-preset="compact">Compact · 1/3</button>
         <button type="button" data-preset="split">Half · 1/2</button>
         <button type="button" data-preset="wide">Wide · 2/3</button>
       </div>
-      <button type="button" id="close-hud-btn" class="icon-close-btn" title="Hide Supervisor panel" aria-label="Hide Supervisor panel">
+      <button type="button" id="close-hud-btn" class="icon-close-btn" title="Hide progress and approvals" aria-label="Hide progress and approvals">
         <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
   </header>
   <div id="busy-bar" class="hud-busy-bar" hidden></div>
-  <div id="hud-pinned"></div>
   <main id="hud-root" class="hud-scroll">
     <div class="hud-pane"><p class="empty-note">Waiting for session…</p></div>
   </main>
@@ -722,9 +690,8 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
 <script>
 (() => {
   const NONCE = ${JSON.stringify(nonce)};
-  const pinnedEl = document.getElementById('hud-pinned');
   const root = document.getElementById('hud-root');
-  const topDot = document.getElementById('top-dot');
+  const topGoal = document.getElementById('top-goal');
   const topPhase = document.getElementById('top-phase');
   const busyBar = document.getElementById('busy-bar');
 
@@ -767,15 +734,6 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       .replace(/>/g, '&gt;')
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#39;');
-  }
-
-  function shortPhaseLabel(phase) {
-    if (phase === 'waiting_approval') return 'Needs approval';
-    if (phase === 'failed') return 'Checks failed';
-    if (phase === 'incomplete') return 'Verification incomplete';
-    if (['verifying', 'editing', 'exploring'].includes(phase)) return 'Working';
-    if (phase === 'claimed_done') return 'Reported done';
-    return 'Idle';
   }
 
   function formatDiffHtml(raw) {
@@ -901,11 +859,10 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     if (ui.approvalError) out.push('<p class="approval-failure" role="alert">' + esc(ui.approvalError) + '</p>');
     if (hasChoices) {
       out.push('<div class="choice-row">');
-      approval.choices.forEach((choice, idx) => {
-        const primary = idx === 0 && approval.riskLevel !== 'high' ? ' btn-primary' : '';
+      approval.choices.forEach((choice) => {
         const btnText = sendingApproval ? 'Sending…' : (choice.shortLabel || choice.label);
         out.push(
-          '<button type="button" class="approval-choice-btn' + primary + '"' +
+          '<button type="button" class="approval-choice-btn"' +
           (sendingApproval ? ' disabled' : '') +
           ' title="' + esc(choice.label) + '"' +
           ' data-term="' + esc(approval.terminalId) + '"' +
@@ -926,6 +883,30 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
     return out.join('');
   }
 
+  // Keep the waiting status pinned when the user scrolls away from the request.
+  let offscreenApprovalId = null;
+  const approvalObserver = typeof IntersectionObserver === 'undefined' ? null : new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.target.isConnected) continue;
+      offscreenApprovalId = entry.isIntersecting ? null : entry.target.dataset.promptId;
+      updateHeader();
+    }
+  }, { root, rootMargin: '-20px 0px' });
+
+  function headerNotice(hud) {
+    if (!hud) return '';
+    const { phase, verification } = hud.whereWeAre;
+    if (phase === 'waiting_approval') {
+      const approval = hud.whatsGoingOn.activeApproval;
+      if (!approval || !approvalObserver || approval.riskLevel === 'high' || approval.promptId === offscreenApprovalId) {
+        return 'Needs approval';
+      }
+    }
+    if (phase === 'claimed_done' && verification === 'failed') return 'Checks failed';
+    if (phase === 'claimed_done' && verification === 'incomplete') return 'Verification incomplete';
+    return '';
+  }
+
   function updateHeader() {
     document.querySelectorAll('[data-preset]').forEach((btn) => {
       const selected = btn.getAttribute('data-preset') === ui.widthPreset;
@@ -939,27 +920,25 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       busyBar.hidden = true;
       busyBar.textContent = '';
     }
-    const hud = ui.pendingHud || ui.hud;
-    if (!hud) {
-      topDot.removeAttribute('data-phase');
-      topPhase.textContent = 'Idle';
-      return;
-    }
-    const { phase, verification } = hud.whereWeAre;
-    const displayed = phase === 'claimed_done' && (verification === 'failed' || verification === 'incomplete') ? verification : phase;
-    const label = shortPhaseLabel(displayed);
-    if (topPhase.textContent !== label) {
-      topDot.setAttribute('data-phase', displayed);
-      topPhase.textContent = label;
-    }
+    const notice = headerNotice(ui.pendingHud || ui.hud);
+    topPhase.hidden = !notice;
+    if (topPhase.textContent !== notice) topPhase.textContent = notice;
   }
 
   function render() {
-    updateHeader();
+    approvalObserver?.disconnect();
     const hud = ui.hud;
+    const activeApproval = hud?.whatsGoingOn.activeApproval;
+    if (!activeApproval || activeApproval.promptId !== offscreenApprovalId) {
+      offscreenApprovalId = null;
+    }
+    updateHeader();
+    const goal = hud?.narrative?.goal;
+    const title = goal && goal !== hud.workstreamName ? goal : '';
+    topGoal.hidden = !title;
+    if (topGoal.textContent !== title) topGoal.textContent = title;
     ui.lastRenderedSignature = hudSignature(hud);
     if (!hud) {
-      pinnedEl.innerHTML = '';
       root.innerHTML = '<div class="hud-pane"><p class="empty-note">Waiting for session…</p></div>';
       return;
     }
@@ -984,12 +963,6 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
         ui.expandedSteps.delete(id);
       }
     }
-    const goalText = narrative && narrative.goal;
-    pinnedEl.innerHTML = goalText && goalText !== hud.workstreamName ? '<section class="goal-header">' +
-      '<p class="goal-label">Goal</p>' +
-      '<p class="goal-text">' + esc(goalText) + '</p>' +
-      '</section>' : '';
-
     // Track approval prompt transitions
     const approval = hud.whatsGoingOn.activeApproval;
     let scrollToNewApproval = false;
@@ -1117,6 +1090,11 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
 
     parts.push('</div>');
     root.innerHTML = parts.join('');
+    const card = approval && document.getElementById('active-approval-card');
+    if (card && approvalObserver) {
+      card.dataset.promptId = approval.promptId;
+      approvalObserver.observe(card);
+    }
 
     if (editing) {
       const input = Array.from(root.querySelectorAll('[data-question]'))
@@ -1124,11 +1102,8 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       input?.focus({ preventScroll: true });
       input?.setSelectionRange(...caret);
     }
-    if (scrollToNewApproval) {
-      const card = document.getElementById('active-approval-card');
-      if (card && typeof card.scrollIntoView === 'function') {
-        card.scrollIntoView({ block: 'nearest' });
-      }
+    if (scrollToNewApproval && card) {
+      card.scrollIntoView?.({ block: 'nearest' });
     } else {
       root.scrollTop = prevScroll;
     }
@@ -1359,6 +1334,7 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       const nextApproval = msg.state?.whatsGoingOn.activeApproval;
       const approvalChanged = prevApproval?.promptId !== nextApproval?.promptId || prevApproval?.terminalId !== nextApproval?.terminalId;
       if (approvalChanged || prevId !== nextId) {
+        offscreenApprovalId = null;
         ui.pendingApprovalPromptId = null;
         ui.lastSeenApprovalPromptId = null;
         ui.customApprovalReply = '';

@@ -7,7 +7,7 @@ import type {
   WorkLocationRecord,
 } from '@gogoagent/shared'
 import type { TranscriptParseResult } from './parseTranscript.js'
-import { buildWorkstreams } from './buildWorkstreams.js'
+import { buildWorkstreams, type LegacyHelperTime } from './buildWorkstreams.js'
 import { getAllRefined } from './refineCache.js'
 import { slugName, stableId } from './utils.js'
 import { applyCachedWorkstreamLabels } from './workstreamLabels.js'
@@ -113,7 +113,7 @@ function locationImportance(location: WorkLocationRecord) {
   )
 }
 
-export async function buildSnapshotModel(sessionResults: TranscriptParseResult[]): Promise<SidecarSnapshot> {
+export async function buildSnapshotModel(sessionResults: TranscriptParseResult[], legacyHelpers: LegacyHelperTime[] = []): Promise<SidecarSnapshot> {
   // Keep the public snapshot detached from cached parse results. Title/status
   // overlays are applied to the snapshot later and must not mutate a reusable
   // transcript or terminal-log cache entry.
@@ -353,7 +353,7 @@ export async function buildSnapshotModel(sessionResults: TranscriptParseResult[]
     if (!lesson.keep) continue
     keptBySession.set(lesson.sessionId, (keptBySession.get(lesson.sessionId) ?? 0) + 1)
   }
-  const workstreams = buildWorkstreams(sessions, workLocations, keptBySession)
+  const workstreams = buildWorkstreams(sessions, workLocations, keptBySession, undefined, legacyHelpers)
   await applyCachedWorkstreamLabels(workstreams, sessionResults, workLocations)
 
   return { projects, sessions, artifacts, workLocations, clusters, workstreams }

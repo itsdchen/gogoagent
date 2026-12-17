@@ -7,6 +7,7 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { stableId } from '../services/sidecar/dist/services/sidecar/src/lib/utils.js'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sessionId = '11111111-2222-4333-8444-555555555555'
@@ -85,6 +86,25 @@ try {
   }))
   await writeFile(path.join(codexHome, 'sessions', '2026', '10', '19', `rollout-${newerSessionId}.jsonl`),
     `${newerLines.map((line) => JSON.stringify(line)).join('\n')}\n`)
+
+  // Old helpers ran in real repositories and could start a workstream before its first real session.
+  const helperStart = '2026-10-19T11:00:00.000Z'
+  const labelPrompt = 'You are labeling developer workstreams from local Claude Code / Codex history.\nInput workstreams:\n[]'
+  async function addRun(id, source, branch, ...turns) {
+    const meta = { ...lines[0].payload, id, source, git: { branch }, timestamp: helperStart }
+    const events = [
+      { timestamp: helperStart, type: 'session_meta', payload: meta },
+      { ...lines[1], timestamp: helperStart },
+      ...turns.map(message => ({ timestamp: helperStart, type: 'event_msg', payload: { type: 'user_message', message } })),
+    ]
+    await writeFile(path.join(codexHome, 'sessions', `rollout-${id}.jsonl`), events.map(event => JSON.stringify(event)).join('\n') + '\n')
+  }
+  await addRun('legacy-label', 'exec', 'feature/native-resume', labelPrompt)
+  await addRun('legacy-title', 'exec', 'only-helpers', 'Based on the first few prompts a user sent to Claude Code, describe what they were trying to accomplish.\nFirst user prompts:\nExample')
+  await addRun('interactive', 'cli', 'real', labelPrompt)
+  await addRun('user-exec', 'exec', 'real', 'Check the build')
+  await addRun('follow-up', 'exec', 'real', labelPrompt, 'Now help me with the build')
+  await addRun('quoted', 'exec', 'real', 'Review this template:\n' + labelPrompt)
   const fakeCodex = path.join(binDir, 'codex')
   await writeFile(fakeCodex, '#!/bin/sh\nprintf "%s\\n" "$@" > "$GOGOAGENT_TEST_CODEX_ARGS"\nsleep 5\n')
   await chmod(fakeCodex, 0o755)
@@ -122,6 +142,16 @@ try {
   assert.equal(session.toolCallCount, 1)
   const workstream = snapshot.workstreams.find((entry) => entry.sessionIds.includes(sessionId))
   assert(workstream, 'saved Codex session should have a workstream')
+  assert.equal(workstream.id, stableId('workstream', `${session.projectId}::feature/native-resume:${helperStart}`))
+  assert.equal(workstream.firstStartedAt, session.startedAt)
+  assert.equal(workstream.sessionCount, 2)
+  assert(!snapshot.workstreams.some(entry => entry.branch === 'only-helpers'))
+  assert.deepEqual(new Set(snapshot.sessions.map(entry => entry.id)),
+    new Set([sessionId, newerSessionId, 'interactive', 'user-exec', 'follow-up', 'quoted']))
+  await request('/debug/rescan', { method: 'POST' })
+  const rescanned = await request('/snapshot')
+  assert.equal(rescanned.workstreams.find(entry => entry.id === workstream.id)?.sessionCount, 2,
+    'a cached helper must preserve the original ID without returning as a session')
   assert(workstream.sessionIds.includes(newerSessionId), 'sessions from the same work should group together')
 
   const continuationRoute = `/workstreams/${encodeURIComponent(workstream.id)}/continuation`

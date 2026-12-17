@@ -10,11 +10,11 @@ Every agent that edits this repository must update this section when it starts
 work, and leave it accurate when it hands off. Keep it short and never include
 tokens, private transcript contents, personal paths, or customer data.
 
-- Agent: Antigravity CLI (Terminal saved-conversations polish + HUD/findings review fixes)
-- Task: Fixed four issues in Terminal saved-conversations (`renderer.ts`): (1) removed `fmtRelative` from `resumeListKey` and updated `<time>` labels in place (plus preserved `<details>` open state on same-workstream updates) so background 60s refreshes don't collapse `Earlier conversations` or drop focus, (2) guarded `reviewContinuation` before mutating dialog fields and serialized `.resume-conversation` clicks so rapid/concurrent clicks can't clobber an open continuation modal, (3) matched fresh running terminals 1-to-1 to their earliest unowned session with normalized `cwd` so exited sibling conversations remain resumable, and (4) cleared the inactive inline/menu container when switching between empty and active Terminal views. Also retains earlier HUD/findings review fixes and same-directory UX hardening.
-- Started: 2026-12-16
-- Status / next step: Complete — run `./start.sh --frontend` (or restart sidecar + `./start.sh` if sidecar wasn't restarted after the latest build).
-- Last verification: `corepack pnpm@10.6.0 typecheck`, `test:cross-check`, and `git diff --check` passed.
+- Agent: Antigravity CLI (Overview/sidebar/HUD/legacy-helper review fixes)
+- Task: Reviewed the latest Overview/sidebar/HUD/legacy-helper changes and fixed three edge cases: (1) auto-expanded `sidebarPages[scope]` in `renderProjectsList` when `selectedProjectId` sits past the current page so Quick Switcher / Follow-up investigation jumps reveal the selected card, (2) made `legacyStartTimes` in `buildWorkstreams.ts` track `Math.max(previousEnd, itemEnd)` with `Number.isFinite` guards so overlapping short legacy helpers can't move `previousEnd` backwards, and (3) cleared `offscreenApprovalId` in `supervisorHud.ts` on workstream/approval transitions so stale offscreen state never flashes `Needs approval` (with regression test in `cross-check-smoke.mjs`).
+- Started: 2026-12-17
+- Status / next step: Complete — restart sidecar + Electron (`./start.sh`) when ready.
+- Last verification: `corepack pnpm@10.6.0 typecheck`, `test:codex-sessions`, `test:cross-check`, and `git diff --check` passed.
 
 - Agent: Antigravity CLI (REVIEW-2026-12-16 round-3 retest fixes)
 - Task: Resolved all 6 second-retest findings in `docs/REVIEW-2026-12-16.md`: (7a) hashed Git references (`readGitRefsDigest` via `git for-each-ref` + `HEAD`) into move fingerprints and verified final branch/tag/HEAD parity before desktop publish so deleting a branch after an interrupted shared-clone move forces a fresh transfer and never restores deleted branches, (7b) computed shared-Git space estimates from ONLY the selected checkout's reachable/indexed objects (`estimatePortableGitPackBytes` via `git cat-file --batch-check=%(objectsize:disk)`) for both preview and desktop free-space checks, (1) removed free-form PTY text UUID matching from `resolveLatestBuilderJsonl` so quoting another session's ID in terminal text never switches HUD ownership (requiring indexed ownership, explicit `resumeSessionId`, or unambiguous single builder), (5a) marked >32 MiB Claude transcripts as `partialHistory`/`oversized` (`transcript-context-v3`) and added byte-0 streaming `extractClaudeMessagesAroundTarget` so **Open at message** opens early passages anywhere in >32 MiB files both before and after +1,600 messages, (5b) removed duplicate `runTranscriptFullSearch` call from `loadAllTranscriptSessionsForSearch` and deduplicated by `(scopeKey, query)`, and (3) extended Codex `session_meta` header line support to `MAX_CODEX_HEADER_LINE_CHARS` (4 MiB, `codex-v5` cache stamp) with explicit warning when exceeded.
@@ -28,11 +28,11 @@ tokens, private transcript contents, personal paths, or customer data.
 - Status / next step: Complete — stop any running sidecar and run `./start.sh` so both the updated sidecar and Electron desktop load cleanly.
 - Last verification: `corepack pnpm@10.6.0 typecheck`, `test:review-2026-12-16` (all 7 items + all 6 retest regression cases), `test:cross-check`, `test:codex-sessions`, `test:project-move`, and `git diff --check` passed.
 
-- Agent: Codex (README and screenshots)
-- Task: Highlight parallel agents and pending approvals in the README and main screenshot.
+- Agent: Codex (desktop visuals)
+- Task: Put recent activity first in Overview, simplify the working document, unify Ask and condense secondary sections.
 - Started: 2026-12-16
-- Status / next step: Complete. The demo checks for two running agents and one waiting for approval.
-- Last verification: Full build, typecheck, demo capture, visual privacy review, PNG metadata, local links and `git diff --check` passed.
+- Status / next step: Complete. Reopen Electron with `./start.sh --frontend` while the sidecar runs.
+- Last verification: Desktop build, typecheck, working document and cross-check smoke tests, isolated Electron Overview checks in both themes across three widths, and `git diff --check` passed.
 
 - Agent: Antigravity CLI (sidecar OOM fix, 2-tier lightweight index, O(N²) & runaway Codex temp-workstream fixes)
 - Task: Eliminated sidecar V8 heap OOM (~4 GB), refactored transcript/terminal caching into a 2-tier model (lightweight global v5 index + 32-session on-demand hydration LRU with in-flight deduplication), removed HUD `referenceCorpus` RAM retention, fixed the permanent `session.id !== sessionKey` cache-miss loop and 3s `checkHealth` `"Scanned ..."` loop, eliminated workstream-switching latency (in-place `/view` update, 30s warm detail cache, file-stamp caching for `history.jsonl` and AGY metadata, fast-skip of Claude `progress`/`file-history-snapshot` lines, parallelized HUD bridge scan, HTTP keep-alive in preload), fixed two O(N²) bottlenecks in `buildSnapshotModel` cluster linking and `workstreamLabels` lookup, added `--ephemeral` to `defaultCodexRunner` (`refineLessons.ts`), and filtered/cached internal `/tmp/gogoagent-*` Codex helper rollouts (`codex-v2` ignored entries) to stop self-multiplying fake workstreams.

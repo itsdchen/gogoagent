@@ -11,14 +11,45 @@ const SMALL_TITLE_WORDS = new Set(['a', 'an', 'and', 'at', 'for', 'in', 'of', 'o
 const ACRONYM_TITLE_WORDS = new Set(['api', 'cli', 'css', 'hl', 'html', 'ipc', 'json', 'llm', 'qfx', 'ui', 'url'])
 const GENERIC_BRANCHES = new Set(['head', 'main', 'master', 'develop', 'development', 'dev'])
 
-function branchKey(session: SessionRecord) {
+function branchKey(session: Pick<SessionRecord, 'gitBranch'>) {
   const b = session.gitBranch
   if (!b || b === 'HEAD') return '__no_branch__'
   return b
 }
 
-function discoveredKey(session: SessionRecord) {
-  return `${session.projectId}::${branchKey(session)}:${session.startedAt}`
+function discoveredKey(session: SessionRecord, startedAt = session.startedAt) {
+  return `${session.projectId}::${branchKey(session)}:${startedAt}`
+}
+
+export interface LegacyHelperTime {
+  bucket: string
+  startedAt: string
+  updatedAt: string
+}
+
+export function helperTimeBucket(session: Pick<SessionRecord, 'cwd' | 'gitBranch'>) {
+  return stableId('folder', JSON.stringify([path.resolve(session.cwd), branchKey(session)]))
+}
+
+// A helper used to be the first session of some real workstreams. Reconstruct
+// only their original ID timestamps. Helpers must not join separate runs,
+// affect activity times or create workstreams of their own.
+function legacyStartTimes(sessions: SessionRecord[], helpers: LegacyHelperTime[], gapMs: number) {
+  const starts = new Map<string, string>()
+  const timeline = [...sessions, ...helpers].sort((a, b) => a.startedAt.localeCompare(b.startedAt))
+  let previousEnd = -Infinity
+  let start: string | undefined
+  for (const item of timeline) {
+    const itemStart = Date.parse(item.startedAt)
+    if (Number.isFinite(itemStart) && itemStart - previousEnd > gapMs) start = item.startedAt
+    const itemEnd = Date.parse(item.updatedAt)
+    if (Number.isFinite(itemEnd) && itemEnd > previousEnd) previousEnd = itemEnd
+    if ('id' in item && start) {
+      starts.set(item.id, start)
+      start = undefined
+    }
+  }
+  return starts
 }
 
 function titleCase(value: string) {
@@ -206,10 +237,17 @@ export function buildWorkstreams(
   workLocations: WorkLocationRecord[],
   refinedKeptCountBySession: Map<string, number>,
   gapMs = DEFAULT_GAP_MS,
+  legacyHelpers: LegacyHelperTime[] = [],
 ): Project[] {
   const statsIndex = buildWorkstreamStatsIndex(workLocations, refinedKeptCountBySession)
   const hardAttachedSessions = sessions.filter((session) => session.workstreamId)
   const bucketableSessions = sessions.filter((session) => !session.workstreamId)
+  const helpersByBucket = new Map<string, LegacyHelperTime[]>()
+  for (const helper of legacyHelpers) {
+    const group = helpersByBucket.get(helper.bucket) ?? []
+    group.push(helper)
+    helpersByBucket.set(helper.bucket, group)
+  }
 
   // Discovered sessions in sibling folders may share a Git root and branch.
   // Keep the original ID formula for runs that stay in the same folder.
@@ -234,6 +272,8 @@ export function buildWorkstreams(
   for (const key of [...buckets.keys()].sort()) {
     const bucketSessions = buckets.get(key)!
     bucketSessions.sort((a, b) => a.startedAt.localeCompare(b.startedAt))
+    const helpers = helpersByBucket.size ? helpersByBucket.get(helperTimeBucket(bucketSessions[0])) : undefined
+    const starts = helpers && legacyStartTimes(bucketSessions, helpers, gapMs)
 
     let run: SessionRecord[] = []
     const flush = () => {
@@ -241,7 +281,7 @@ export function buildWorkstreams(
       const first = run[0]
       const repoRoot = path.resolve(first.cwd)
       const branch = first.gitBranch && first.gitBranch !== 'HEAD' ? first.gitBranch : undefined
-      const legacyKey = discoveredKey(first)
+      const legacyKey = discoveredKey(first, starts?.get(first.id))
       let id = stableId('workstream', legacyKey)
       if (directoryById.has(id) && directoryById.get(id) !== repoRoot) {
         id = stableId('workstream', `${legacyKey}:${repoRoot}`)

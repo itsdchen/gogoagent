@@ -13,10 +13,11 @@ preview="$(mktemp -d)"
 corepack pnpm screenshots:demo "$preview"
 ```
 
-Inspect all three images for personal paths, hostnames, real projects, messages
-or credentials. Never use screenshots from a personal session. Once reviewed,
-copy only the terminal view, launcher and resume toolbar.
+Inspect all five images for personal paths, hostnames, real projects, messages
+or credentials. Never use screenshots from a personal session. Check that
+the sidebar shows the running, waiting and inactive states and that the HUD
+shows the expanded step and full command. Copy only the reviewed files.
 
 ```bash
-cp "$preview"/{overview,launcher,resume}.png docs/screenshots/
+cp "$preview"/{overview,workstreams,hud,resume,launcher}.png docs/screenshots/
 ```

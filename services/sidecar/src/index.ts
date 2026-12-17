@@ -7,6 +7,7 @@ import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypt
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { buildSnapshotModel } from './lib/buildSnapshotModel.js'
+import type { LegacyHelperTime } from './lib/buildWorkstreams.js'
 import { canonicalDirectory, changeDirectoryFinding, directoryFindings, directoryPrompt, FindingError } from './lib/directoryFindings.js'
 import {
   loadHistoryIndex,
@@ -297,7 +298,8 @@ async function loadTranscripts(): Promise<{ results: TranscriptParseResult[]; fi
   return { results, files: transcriptFiles }
 }
 
-async function loadCodexTranscripts(): Promise<{ results: TranscriptParseResult[]; files: string[] }> {
+async function loadCodexTranscripts() {
+  const legacyHelpers: LegacyHelperTime[] = []
   const files = await runStep(
     'walkCodexTranscripts',
     () => walkFiles(codexSessionsDir, (entryPath) => entryPath.endsWith('.jsonl')),
@@ -311,7 +313,7 @@ async function loadCodexTranscripts(): Promise<{ results: TranscriptParseResult[
     for (let start = 0; start < files.length; start += 16) {
       parsed.push(...await Promise.all(files.slice(start, start + 16).map(async (filePath) => {
         try {
-          const stamp = await stampTranscript(filePath, 'codex-v5')
+          const stamp = await stampTranscript(filePath, 'codex-v6')
           const cached = await lookupCachedTranscript(stamp)
           if (cached.status === 'hit') {
             cacheHits += 1
@@ -319,12 +321,17 @@ async function loadCodexTranscripts(): Promise<{ results: TranscriptParseResult[
           }
           if (cached.status === 'ignored') {
             cacheHits += 1
+            if (cached.legacyHelper) legacyHelpers.push(cached.legacyHelper)
             return null
           }
           cacheMisses += 1
-          const result = await parseCodexTranscript(filePath, parseTranscriptDeps)
+          let legacyHelper: LegacyHelperTime | undefined
+          const result = await parseCodexTranscript(filePath, parseTranscriptDeps, {
+            onLegacyHelper: time => { legacyHelper = time },
+          })
           if (result) return await putCachedTranscript(stamp, result)
-          await putIgnoredTranscript(stamp)
+          if (legacyHelper) legacyHelpers.push(legacyHelper)
+          await putIgnoredTranscript(stamp, legacyHelper)
           return null
         } catch (error) {
           recordError('parseCodexTranscript', error instanceof Error ? error.message : String(error), filePath)
@@ -334,7 +341,7 @@ async function loadCodexTranscripts(): Promise<{ results: TranscriptParseResult[
     }
     return parsed.filter((result): result is TranscriptParseResult => result !== null)
   }, (value) => ({ count: value.length, detail: `${cacheHits} cached, ${cacheMisses} parsed` }))
-  return { results, files }
+  return { results, files, legacyHelpers }
 }
 
 async function loadTerminalLogs(): Promise<TranscriptParseResult[]> {
@@ -528,7 +535,7 @@ function attachTerminalWorkstreamsToNativeTranscripts(
   return [...attachedNativeSessions, ...keptTerminalSessions]
 }
 
-async function loadIndexedSessions(): Promise<TranscriptParseResult[]> {
+async function loadIndexedSessions() {
   const [claude, codex, agy, terminalSessions] = await Promise.all([
     loadTranscripts(),
     loadCodexTranscripts(),
@@ -542,7 +549,8 @@ async function loadIndexedSessions(): Promise<TranscriptParseResult[]> {
   } catch (error) {
     recordError('transcriptCache', error instanceof Error ? error.message : String(error))
   }
-  return attachTerminalWorkstreamsToNativeTranscripts([...claude.results, ...codex.results, ...agy], terminalSessions)
+  const sessionResults = attachTerminalWorkstreamsToNativeTranscripts([...claude.results, ...codex.results, ...agy], terminalSessions)
+  return { sessionResults, legacyHelpers: codex.legacyHelpers }
 }
 
 interface SnapshotGeneration {
@@ -728,10 +736,10 @@ async function buildSnapshotGeneration(force = false, allowStale = false, maxAge
       { name: 'stateDir', path: stateDir },
     ])
     try {
-      const sessionResults = await loadIndexedSessions()
+      const { sessionResults, legacyHelpers } = await loadIndexedSessions()
       const snapshot = await runStep(
         'buildSnapshotModel',
-        async () => buildSnapshotModel(sessionResults),
+        async () => buildSnapshotModel(sessionResults, legacyHelpers),
         (value) => ({ count: value.sessions.length }),
       )
       await applyTerminalWorkstreams(snapshot)

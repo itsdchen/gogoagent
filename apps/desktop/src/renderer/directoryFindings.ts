@@ -33,7 +33,7 @@ export function setupDirectoryFindings(ui: {
   let saving = false
 
   function render(findings: DirectoryFinding[], readOnly: boolean) {
-    count.textContent = '· ' + findings.length
+    count.textContent = findings.length ? `(${findings.length})` : ''
     list.replaceChildren()
     if (!findings.length) list.textContent = 'No findings shared yet. New and resumed agents can use what you share here.'
     for (const finding of findings) {

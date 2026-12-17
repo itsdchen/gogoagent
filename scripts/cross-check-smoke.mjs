@@ -777,28 +777,44 @@ try {
       addEventListener: (name, handler) => { handlers[name] = handler },
       querySelectorAll: () => [], setAttribute() {}, removeAttribute() {},
     }
+    const topGoal = {}
     const topPhase = {}
+    const approvalCard = { isConnected: true, dataset: {} }
+    let setApprovalVisible
+    class ApprovalObserver {
+      constructor(callback) { this.callback = callback }
+      observe(target) {
+        setApprovalVisible = isIntersecting => this.callback([{ target, isIntersecting }])
+      }
+      disconnect() { setApprovalVisible = undefined }
+    }
+    const elements = { 'hud-root': root, 'top-goal': topGoal, 'top-phase': topPhase, 'active-approval-card': approvalCard }
     const doc = {
-      getElementById: id => id === 'hud-root' ? root : id === 'top-phase' ? topPhase : { ...root },
+      getElementById: id => elements[id] ?? { ...root },
       querySelector: () => ({ ...root }), querySelectorAll: () => [], addEventListener() {},
     }
-    const startFrame = new Function('window', 'document', scriptMatch[1])
-    startFrame({ parent, addEventListener: root.addEventListener }, doc)
+    const startFrame = new Function('window', 'document', 'IntersectionObserver', scriptMatch[1])
+    startFrame({ parent, addEventListener: root.addEventListener }, doc, ApprovalObserver)
     const notify = data => handlers.message({ source: parent, data: { nonce: 'test-nonce-1234', ...data } })
     const approval = { terminalId: 't1', promptId: 'p1', headline: 'Run tests?', choices: [] }
     const update = activeApproval => notify({ type: 'hud:state', state: {
       workstreamId: 'ws', whereWeAre: { phase: activeApproval ? 'waiting_approval' : 'editing', steps: [] },
-      narrative: { steps: [{ id: 'a', title: 'Check Reader', status: 'in_progress' }] },
+      narrative: { goal: 'Fix Reader', steps: [{ id: 'a', title: 'Check Reader', status: 'in_progress' }] },
       whatsGoingOn: { activeApproval },
     } })
-    for (const [verification, label] of [['failed', 'Checks failed'], ['incomplete', 'Verification incomplete']]) {
+    for (const [verification, label] of [['failed', 'Checks failed'], ['incomplete', 'Verification incomplete'], ['passed', ''], [undefined, '']]) {
       notify({ type: 'hud:state', state: {
         workstreamId: 'ws', whereWeAre: { phase: 'claimed_done', verification, steps: [] },
         narrative: { steps: [] }, whatsGoingOn: {},
       } })
       assert.equal(topPhase.textContent, label)
+      assert.equal(topPhase.hidden, !label)
+      assert.equal(topGoal.hidden, true)
     }
     update(null)
+    assert.equal(topGoal.textContent, 'Fix Reader', 'the goal itself is the heading')
+    assert.equal(topGoal.hidden, false)
+    assert.equal(topPhase.hidden, true, 'routine work needs no status label')
     doc.activeElement = { name: 'question', tagName: 'INPUT', type: 'text', closest: () => ({ dataset: { question: 'a' } }) }
     update(approval)
     assert.match(root.innerHTML, /active-approval-card/, 'Ask focus must not hide a new approval')
@@ -816,8 +832,25 @@ try {
     assert.match(root.innerHTML, /Send failed/)
     assert.match(root.innerHTML, /value="Wait for me"/)
     assert.doesNotMatch(root.innerHTML, /Sending…|disabled/)
-    update({ ...approval, promptId: 'p2' })
+    const choicePrompt = { ...approval, promptId: 'p2', choices: [
+      { label: 'Approve', value: '1' }, { label: 'Reject', value: '2' },
+    ] }
+    update(choicePrompt)
     assert.doesNotMatch(root.innerHTML, /Wait for me|Send failed/)
+    assert.equal(root.innerHTML.match(/class="approval-choice-btn"/g)?.length, 2, 'choices have equal emphasis')
+    setApprovalVisible(true)
+    assert.equal(topPhase.hidden, true, 'avoid repeating a visible approval')
+    setApprovalVisible(false)
+    assert.equal(topPhase.hidden, false, 'restore the waiting status when scrolled away')
+    assert.equal(topPhase.textContent, 'Needs approval')
+    update({ ...choicePrompt, riskLevel: 'high' })
+    setApprovalVisible(true)
+    assert.equal(topPhase.hidden, false, 'keep high-risk warnings pinned')
+    assert.match(root.innerHTML, /data-risk="high"/)
+    setApprovalVisible(false)
+    update(null)
+    update(choicePrompt)
+    assert.equal(topPhase.hidden, true, 'cleared/re-shown approval must not inherit stale offscreen state')
   }
 
   // The question uses the host snapshot, never the terminal or a frame-supplied description.

@@ -101,7 +101,7 @@ const repoRoot = path.resolve(__dirname, '../../../..')
 const screenshotDirectory = process.env.GOGOAGENT_CAPTURE_SCREENSHOTS_DIR?.trim()
 
 if (screenshotDirectory) {
-  app.commandLine.appendSwitch('force-device-scale-factor', '1')
+  app.commandLine.appendSwitch('force-device-scale-factor', '2')
 } else if (
   process.platform === 'linux'
   && process.env.WAYLAND_DISPLAY
@@ -462,10 +462,10 @@ function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-async function waitForRenderer(window: BrowserWindow, expression: string, timeoutMs = 20_000) {
+async function waitForRenderer(window: BrowserWindow, expression: string, frame = window.webContents.mainFrame) {
   const startedAt = Date.now()
-  while (Date.now() - startedAt < timeoutMs) {
-    const ready = await window.webContents.executeJavaScript(`Boolean(${expression})`)
+  while (Date.now() - startedAt < 20_000) {
+    const ready = await frame.executeJavaScript(`Boolean(${expression})`)
     if (ready) return
     await delay(100)
   }
@@ -494,9 +494,40 @@ async function captureDemoScreenshots(window: BrowserWindow) {
   `)
   await window.webContents.executeJavaScript(`document.querySelector('.project-input-indicator').click()`)
   await waitForRenderer(window, `document.querySelector('#project-detail[data-view="terminal"] #terminal-host:not(.hidden) .xterm')`)
-  await waitForRenderer(window, `document.querySelector('#terminal-hud-toggle-label')?.textContent.includes('Approval')`)
-  await delay(2000)
+  await waitForRenderer(window, `document.querySelector('#terminal-tabs.hud-has-approval')`)
+  const hudUrl = await window.webContents.executeJavaScript(`document.querySelector('#terminal-hud-frame').src`)
+  const hud = window.webContents.mainFrame.frames.find(frame => frame.url === hudUrl)
+  if (!hud || !hud.url.startsWith('gogoagent-sandbox://frame/')) throw new Error('Demo HUD unavailable')
+  await waitForRenderer(window, `
+    document.querySelector('#active-approval-card') &&
+    document.querySelectorAll('[data-status="done"] [data-toggle-step]').length === 2
+  `, hud)
+  await delay(450)
   await capture('overview.png')
+
+  const sidebar = await window.webContents.executeJavaScript(`({
+    x: 0, y: 0, width: Math.round(document.querySelector('#sidebar').getBoundingClientRect().width),
+    height: Math.ceil(Array.from(document.querySelectorAll('.project-card')).at(-1).getBoundingClientRect().bottom + 14)
+  })`)
+  await capture('workstreams.png', sidebar)
+
+  // Show one completed step alongside the pending approval without responding.
+  window.setContentSize(1200, 940)
+  await hud.executeJavaScript(`
+    Array.from(document.querySelectorAll('[data-status="done"] [data-toggle-step]')).at(-1).click()
+    document.querySelector('[data-toggle-approval-preview][aria-expanded="false"]')?.click()
+    document.activeElement.blur()
+  `)
+  await waitForRenderer(window, `
+    document.querySelector('[data-question]') && document.querySelector('#active-approval-card .code-preview') &&
+    document.querySelector('#hud-root').scrollHeight <= document.querySelector('#hud-root').clientHeight
+  `, hud)
+  await delay(250)
+  const hudPane = await window.webContents.executeJavaScript(`(() => {
+    const { x, y, width, height } = document.querySelector('#terminal-hud-pane').getBoundingClientRect()
+    return { x: Math.floor(x - 8), y: Math.floor(y - 8), width: Math.ceil(width + 16), height: Math.ceil(height + 16) }
+  })()`)
+  await capture('hud.png', hudPane)
 
   await window.webContents.executeJavaScript(`
     Array.from(document.querySelectorAll('.project-card')).find(card => card.textContent.includes('inventory-web')).click()
@@ -510,6 +541,7 @@ async function captureDemoScreenshots(window: BrowserWindow) {
   })()`)
   await capture('resume.png', toolbar)
 
+  window.setContentSize(1520, 940)
   await window.webContents.executeJavaScript(`
     document.querySelector('#global-launch-toggle[aria-expanded="false"]')?.click();
     document.querySelector('#global-launch-codex').click();
@@ -521,7 +553,7 @@ async function captureDemoScreenshots(window: BrowserWindow) {
     task.dispatchEvent(new Event('input', { bubbles: true }));
     task.focus();
   `)
-  await waitForRenderer(window, `document.querySelector('#launch-location').textContent.startsWith('Local · demo · ')`)
+  await waitForRenderer(window, `document.querySelector('#launch-location').textContent === 'Local · demo'`)
   await delay(300)
   const launcher = await window.webContents.executeJavaScript(`({
     x: 0, y: 0, width: Math.round(document.querySelector('#sidebar').getBoundingClientRect().width),
@@ -552,8 +584,8 @@ function createWindow() {
     ? `persist:gogoagent-remote-${createHash('sha256').update(remoteTarget).digest('hex').slice(0, 16)}`
     : undefined
   const window = new BrowserWindow({
-    width: screenshotDirectory ? 1440 : 1200,
-    height: screenshotDirectory ? 960 : 800,
+    width: 1200,
+    height: 800,
     minWidth: 960,
     minHeight: 640,
     backgroundColor: '#0b1020',

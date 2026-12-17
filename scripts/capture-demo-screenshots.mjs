@@ -14,7 +14,7 @@ const outputDirectory = path.resolve(process.argv[2] ?? path.join(repoRoot, 'doc
 // The launcher displays the absolute path. A custom TMPDIR can include a username.
 const demoHome = await mkdtemp('/tmp/demo-')
 const authTokenPath = path.join(demoHome, 'sidecar.token')
-const testCommand = 'docker compose run --rm api pnpm test:integration auth'
+const testCommand = 'docker compose run api pnpm test:auth'
 const sidecarEntry = path.join(repoRoot, 'services', 'sidecar', 'dist', 'services', 'sidecar', 'src', 'index.js')
 const electronCli = path.join(desktopDir, 'node_modules', 'electron', 'cli.js')
 let sidecar
@@ -175,7 +175,7 @@ async function seedDemoHome() {
     {
       sessionId: 'demo-refresh-token-1',
       repoName: 'ledger-api',
-      branch: 'fix/refresh-token-race',
+      branch: 'fix/refresh',
       minutesAgo: 96,
       prompt: 'Users occasionally get signed out when two browser tabs refresh an expired access token at the same time. Trace the refresh-token path and add a regression test.',
       response: 'Both requests can validate the same refresh token before either one revokes it. I am tracing the transaction boundary around rotation and reuse detection.',
@@ -187,12 +187,12 @@ async function seedDemoHome() {
     {
       sessionId: 'demo-refresh-token-2',
       repoName: 'ledger-api',
-      branch: 'fix/refresh-token-race',
+      branch: 'fix/refresh',
       minutesAgo: 18,
       prompt: 'Review the refresh-token race fix and run the auth integration suite.',
       response: 'The lock scope and rollback behavior look correct. The remaining coverage uses PostgreSQL and Redis, so it needs the Docker-backed integration environment.',
       followup: 'Run only the auth suite first. If that passes, we can run everything.',
-      done: 'This checks that both tabs stay signed in with a real database.',
+      done: 'Check both tabs against a real database.',
       command: testCommand,
       readPath: 'docker-compose.yml',
       writePath: 'src/auth/refresh-token.service.ts',
@@ -212,7 +212,7 @@ async function seedDemoHome() {
     {
       sessionId: 'demo-feed-query',
       repoName: 'community-api',
-      branch: 'perf/home-feed-query',
+      branch: 'perf/feed',
       minutesAgo: 430,
       prompt: 'The home feed endpoint regressed from about 120 ms to more than a second for accounts following a few hundred people. Profile it without changing feed order.',
       response: 'The query plan repeatedly scans reactions after sorting candidate posts. I am testing a grouped join and a covering index against the production-shaped fixture.',
@@ -224,7 +224,7 @@ async function seedDemoHome() {
     {
       sessionId: 'demo-checkout-flake',
       repoName: 'storefront',
-      branch: 'test/checkout-flake',
+      branch: 'test/cart',
       minutesAgo: 1100,
       prompt: 'The checkout Playwright spec fails intermittently after applying a discount code. Make it reliable without adding arbitrary sleeps.',
       response: 'The assertion races the debounced cart recalculation and sometimes reads the total before the pricing response is applied.',
@@ -232,6 +232,30 @@ async function seedDemoHome() {
       done: 'The test now waits for the pricing response and rendered cart version. Fifty headed retries passed.',
       readPath: 'tests/e2e/checkout.spec.ts',
       writePath: 'src/checkout/usePricing.ts',
+    },
+    {
+      sessionId: 'demo-keyboard',
+      repoName: 'ui-kit',
+      branch: 'fix/focus',
+      minutesAgo: 210,
+      prompt: 'Restore keyboard focus after closing the date picker.',
+      response: 'Focus is lost when the calendar closes.',
+      followup: 'Check Escape as well as selection.',
+      done: 'Both paths now return focus to the input.',
+      readPath: 'src/DatePicker.tsx',
+      writePath: 'test/DatePicker.test.tsx',
+    },
+    {
+      sessionId: 'demo-api-docs',
+      repoName: 'docs',
+      branch: 'api/search',
+      minutesAgo: 910,
+      prompt: 'Document cursor pagination in search results.',
+      response: 'The search endpoint returns a cursor for the next page.',
+      followup: 'Show the final page as well.',
+      done: 'Added examples for both responses.',
+      readPath: 'api/search.md',
+      writePath: 'api/pagination.md',
     },
   ].map((fixture) => ({ ...fixture, repoRoot: path.join(codeRoot, fixture.repoName) }))
 
@@ -312,6 +336,8 @@ async function seedDemoHome() {
     sessions: {},
     projects: {
       [workstreamIds.get('community-api')]: 'Home Feed Query Latency',
+      [workstreamIds.get('ui-kit')]: 'Date Picker Keyboard Focus',
+      [workstreamIds.get('docs')]: 'Search API Examples',
     },
   }, null, 2))
 
@@ -329,11 +355,14 @@ case "$PWD" in
   */storefront) echo 'Running checkout tests...'; exec sleep 90 ;;
 esac
 printf '\\033[2J\\033[H\\033[1;36mClaude Code\\033[0m\\r\\n\\r\\n'
-printf 'Two tabs can refresh the same session at once. The second request\\r\\n'
-printf 'used to sign the user out. Both tabs now stay signed in.\\r\\n\\r\\n'
-printf '\\033[32m✓\\033[0m Concurrent refresh test passed\\r\\n'
-printf '\\033[32m✓\\033[0m Expired sessions still require sign-in\\r\\n\\r\\n'
-printf 'The integration tests need PostgreSQL and Redis.\\r\\n\\r\\n'
+printf 'Fixed the sign-out when two tabs refresh\\r\\n'
+printf 'the same session at once.\\r\\n\\r\\n'
+printf '\\033[1mSession tests\\033[0m\\r\\n'
+printf '\\033[32m✓\\033[0m Both tabs stay signed in\\r\\n'
+printf '\\033[32m✓\\033[0m Each token rotates only once\\r\\n'
+printf '\\033[32m✓\\033[0m Expired sessions require sign-in\\r\\n\\r\\n'
+printf 'The integration tests need PostgreSQL and\\r\\n'
+printf 'Redis. Docker can start both locally.\\r\\n\\r\\n'
 printf 'Run this command?\\r\\n'
 printf '  ${testCommand}\\r\\n\\r\\n'
 printf '  1. Yes, run it\\r\\n'
@@ -355,9 +384,11 @@ const result = schema.properties.steps ? {
   goalChanged: false,
   steps: [
     { title: 'Reproduced the sign-out in two tabs', status: 'done' },
-    { title: 'Fixed the race and added a regression test', status: 'done' },
+    { title: 'Fixed the race and added a regression test', status: 'done',
+      summary: 'Tabs now share a single refresh. The second request waits for the first to finish.',
+      details: ['3 session tests passed.'] },
     { title: 'Verify the fix with the database', status: 'in_progress',
-      summary: 'The unit tests pass. The integration suite still needs a local database and cache.' },
+      summary: 'Unit tests passed. Integration tests need PostgreSQL and Redis.' },
   ],
 } : {
   headline: 'Run the sign-in tests in Docker?',
@@ -483,9 +514,9 @@ try {
   })
   await waitForExit(electron)
 
-  await access(path.join(outputDirectory, 'overview.png'))
-  await access(path.join(outputDirectory, 'launcher.png'))
-  await access(path.join(outputDirectory, 'resume.png'))
+  for (const name of ['overview', 'workstreams', 'hud', 'resume', 'launcher']) {
+    await access(path.join(outputDirectory, `${name}.png`))
+  }
   if (process.env.GOGOAGENT_CAPTURE_PHONE === '1') {
     await access(path.join(outputDirectory, 'phone.png'))
   }

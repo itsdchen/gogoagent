@@ -108,23 +108,7 @@
               <span class="button-icon" data-icon="archive" aria-hidden="true"></span>
               <span class="button-label">Archived</span>
             </button>
-            <button id="workstreams-more" class="icon-button link-button" type="button" popovertarget="workstreams-menu" title="Workstream list options" aria-label="Workstream list options">
-              <span class="button-icon" data-icon="more" aria-hidden="true"></span>
-            </button>
-            <div id="workstreams-menu" class="action-menu" popover="auto" role="group" aria-label="All workstreams">
-              <button id="label-workstreams-button" type="button" title="Use the local Codex CLI to improve workstream names that are missing or out of date.">
-                <span class="button-icon" data-icon="lightbulb" aria-hidden="true"></span>
-                <span class="button-label">Improve names</span>
-              </button>
-              <button id="label-workstreams-retry-button" class="hidden" type="button">Retry failed names</button>
-              <button id="document-auto-toggle" type="button" aria-pressed="true">
-                <span class="button-icon" data-icon="refresh-cw" aria-hidden="true"></span>
-                <span class="button-label">Auto-update documents</span>
-                <span class="toggle-state" aria-hidden="true"></span>
-              </button>
-            </div>
           </div>
-          <p class="meta" id="label-workstreams-status"></p>
           <input id="projects-search" type="search" placeholder="Search workstreams…" />
           <div id="directory-filter" class="hidden">
             <div class="mini-section-header">
@@ -209,22 +193,33 @@
             <button type="button" class="workstream-view-tab" data-view="activity" aria-pressed="false">Activity</button>
             <div class="workstream-view-tab-actions">
               <button id="reader-notes-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="reader-notes-panel" title="Toggle workstream scratchpad notes (Ctrl/Cmd+Shift+N).">Notes</button>
-              <button id="overview-chat-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="overview-chat-card">Ask this workstream</button>
+              <button id="overview-chat-toggle" class="secondary-button" type="button" aria-expanded="false" aria-controls="overview-chat-card" title="Ask this workstream" aria-label="Ask this workstream">Ask</button>
             </div>
           </nav>
 
+          <section class="detail-card workstream-changes-card project-only overview-view" aria-labelledby="workstream-changes-title">
+            <div class="section-heading-row">
+              <div>
+                <p class="label" id="workstream-changes-title">Since your last visit</p>
+                <p id="workstream-changes-meta" class="meta">Checking recorded activity…</p>
+              </div>
+              <button id="workstream-changes-activity" class="secondary-button" type="button">View activity</button>
+            </div>
+            <div id="workstream-changes-list" class="workstream-changes-list"></div>
+            <p id="workstream-changes-note" class="meta"></p>
+          </section>
+
           <div id="investigation-parent" class="project-only overview-view hidden"></div>
 
-          <div class="overview-knowledge-grid project-only overview-view">
-          <section class="detail-card workstream-document-card">
+          <section class="detail-card workstream-document-card project-only overview-view">
             <div class="section-heading-row">
               <div>
                 <div class="document-heading">
                   <p class="label">Working document</p>
-                  <span class="meta" id="document-saved"></span>
+                  <span class="meta" id="document-saved" role="status"></span>
                 </div>
                 <div class="document-file-actions">
-                  <button id="reading-list-toggle" class="document-file-link" type="button" aria-expanded="false" aria-controls="reading-list-card">Files to read <span id="reading-list-count">(0)</span></button>
+                  <button id="reading-list-toggle" class="document-file-link" type="button" aria-expanded="false" aria-controls="reading-list-card">Files to read <span id="reading-list-count"></span></button>
                   <button id="read-file-by-path" class="document-file-link" type="button">Open file by path</button>
                 </div>
               </div>
@@ -244,19 +239,17 @@
             <form id="document-form" class="workstream-document-form hidden"></form>
           </section>
 
-          <aside id="overview-chat-card" class="detail-card overview-chat-card" aria-labelledby="overview-chat-title">
+          <aside id="overview-chat-card" class="detail-card overview-chat-card project-only overview-view" role="dialog" aria-modal="true" aria-labelledby="overview-chat-title">
             <div class="section-heading-row">
               <div>
-                <p class="eyebrow">Questions and edits</p>
                 <h3 id="overview-chat-title">Ask this workstream</h3>
-                <p class="meta">Answers use the working document and recorded sessions. This chat does not control terminals.</p>
+                <p class="meta">Uses the document and recorded sessions. Nothing is sent to terminals.</p>
               </div>
-              <button id="overview-chat-close" class="secondary-button" type="button" aria-label="Close knowledge desk">Close</button>
+              <button id="overview-chat-close" class="secondary-button" type="button" aria-label="Close Ask">Close</button>
             </div>
             <div id="overview-chat-history" class="overview-chat-history" aria-live="polite"></div>
             <div class="overview-chat-compose">
-              <label for="overview-chat-mode">I want to</label>
-              <select id="overview-chat-mode">
+              <select id="overview-chat-mode" aria-label="Question or edit">
                 <option value="answer">Ask a question</option>
                 <option value="rewrite">Propose an article edit</option>
               </select>
@@ -269,85 +262,72 @@
                 <option value="openQuestions">Open questions</option>
                 <option value="nextSteps">Next steps</option>
               </select>
-              <textarea id="overview-chat-question" rows="3" maxlength="2000" placeholder="What have we learned, and what is still uncertain?"></textarea>
+              <textarea id="overview-chat-question" rows="3" maxlength="2000" aria-label="Question or suggested edit" placeholder="What’s still unresolved?"></textarea>
               <button id="overview-chat-send" type="button">Ask</button>
               <p id="overview-chat-status" class="meta" role="status" aria-live="polite"></p>
             </div>
           </aside>
-          <button id="overview-chat-backdrop" class="overview-chat-backdrop" type="button" tabindex="-1" aria-label="Close knowledge desk"></button>
+          <button id="overview-chat-backdrop" class="overview-chat-backdrop" type="button" tabindex="-1" aria-label="Close Ask"></button>
+
+          <div class="overview-tools project-only overview-view">
+            <details id="directory-findings">
+              <summary>Shared findings <span class="meta"></span></summary>
+              <div class="overview-tool-body">
+                <p class="meta" id="findings-location"></p>
+                <div id="findings-list"></div>
+                <button type="button" class="secondary-button" id="share-finding">Share a finding…</button>
+              </div>
+            </details>
+
+            <details id="investigation-panel">
+              <summary>Follow-up investigations <span class="meta" id="investigation-count"></span></summary>
+              <div class="overview-tool-body">
+                <div id="investigation-list" class="investigation-list"></div>
+                <div class="investigation-compose">
+                  <label for="investigation-new-title">New investigation</label>
+                  <input id="investigation-new-title" maxlength="120" placeholder="Short title" />
+                  <textarea id="investigation-new-question" aria-label="Investigation question" rows="2" maxlength="2000" placeholder="What should this investigation answer?"></textarea>
+                  <button id="investigation-add" class="secondary-button" type="button">Add to queue</button>
+                  <p id="investigation-status" class="meta" role="status" aria-live="polite"></p>
+                </div>
+              </div>
+            </details>
+
+            <details id="workstream-handoff">
+              <summary>Agent handoff</summary>
+              <section class="overview-tool-body workstream-state-card">
+                <div class="section-heading-row">
+                  <div>
+                    <p class="meta">Goal, status, next action, and checks shared with the next agent.</p>
+                  </div>
+                  <div class="button-row">
+                    <button id="state-edit-button" class="secondary-button" type="button">
+                      <span class="button-icon" data-icon="pencil" aria-hidden="true"></span>
+                      <span class="button-label">Edit handoff</span>
+                    </button>
+                    <button id="state-save-button" class="hidden" type="button">
+                      <span class="button-icon" data-icon="check" aria-hidden="true"></span>
+                      <span class="button-label">Save</span>
+                    </button>
+                    <button id="state-cancel-button" class="secondary-button hidden" type="button">
+                      <span class="button-icon" data-icon="x" aria-hidden="true"></span>
+                      <span class="button-label">Cancel</span>
+                    </button>
+                  </div>
+                </div>
+                <p id="workstream-state-freshness" class="workstream-state-freshness"></p>
+                <div id="workstream-state-summary" class="workstream-state-summary"></div>
+                <form id="workstream-state-form" class="workstream-state-form hidden">
+                  <label>Goal<textarea id="state-goal-input" rows="2" maxlength="1200"></textarea></label>
+                  <label>Current state<textarea id="state-current-input" rows="2" maxlength="1200"></textarea></label>
+                  <label>Blocker or question<textarea id="state-blocker-input" rows="2" maxlength="1200"></textarea></label>
+                  <label>Next action<textarea id="state-next-input" rows="2" maxlength="1200"></textarea></label>
+                  <label>Last verification<textarea id="state-verification-input" rows="2" maxlength="1200"></textarea></label>
+                </form>
+                <p id="workstream-state-status" class="meta block"></p>
+              </section>
+            </details>
           </div>
-
-          <details id="directory-findings" class="detail-card project-only overview-view">
-            <summary>Shared findings <span class="meta"></span></summary>
-            <p class="meta" id="findings-location"></p>
-            <div id="findings-list"></div>
-            <button type="button" class="secondary-button" id="share-finding">Share a finding…</button>
-          </details>
-
-          <section class="detail-card workstream-changes-card project-only overview-view" aria-labelledby="workstream-changes-title">
-            <div class="section-heading-row">
-              <div>
-                <p class="label" id="workstream-changes-title">Since your last visit</p>
-                <p id="workstream-changes-meta" class="meta">Checking recorded activity…</p>
-              </div>
-              <button id="workstream-changes-activity" class="secondary-button" type="button">View activity</button>
-            </div>
-            <div id="workstream-changes-list" class="workstream-changes-list"></div>
-            <p id="workstream-changes-note" class="meta"></p>
-          </section>
-
-          <details id="workstream-handoff" class="workstream-handoff project-only overview-view">
-            <summary><span>Agent handoff</span><span class="meta">Saved notes for continuing an agent</span></summary>
-          <section class="detail-card workstream-state-card">
-            <div class="section-heading-row">
-              <div>
-                <p class="meta">Goal, status, next action, and checks shared with the next agent.</p>
-              </div>
-              <div class="button-row">
-                <button id="state-edit-button" class="secondary-button" type="button">
-                  <span class="button-icon" data-icon="pencil" aria-hidden="true"></span>
-                  <span class="button-label">Edit handoff</span>
-                </button>
-                <button id="state-save-button" class="hidden" type="button">
-                  <span class="button-icon" data-icon="check" aria-hidden="true"></span>
-                  <span class="button-label">Save</span>
-                </button>
-                <button id="state-cancel-button" class="secondary-button hidden" type="button">
-                  <span class="button-icon" data-icon="x" aria-hidden="true"></span>
-                  <span class="button-label">Cancel</span>
-                </button>
-              </div>
-            </div>
-            <p id="workstream-state-freshness" class="workstream-state-freshness"></p>
-            <div id="workstream-state-summary" class="workstream-state-summary"></div>
-            <form id="workstream-state-form" class="workstream-state-form hidden">
-              <label>Goal<textarea id="state-goal-input" rows="2" maxlength="1200"></textarea></label>
-              <label>Current state<textarea id="state-current-input" rows="2" maxlength="1200"></textarea></label>
-              <label>Blocker or question<textarea id="state-blocker-input" rows="2" maxlength="1200"></textarea></label>
-              <label>Next action<textarea id="state-next-input" rows="2" maxlength="1200"></textarea></label>
-              <label>Last verification<textarea id="state-verification-input" rows="2" maxlength="1200"></textarea></label>
-            </form>
-            <p id="workstream-state-status" class="meta block"></p>
-          </section>
-          </details>
-
-          <section class="detail-card investigation-card project-only overview-view" aria-labelledby="investigation-title">
-            <div class="section-heading-row">
-              <div>
-                <p class="eyebrow">Related work</p>
-                <h3 id="investigation-title">Follow-up investigations</h3>
-                <p class="meta">Keep open questions linked to this article. Start one when it is ready for its own workstream.</p>
-              </div>
-            </div>
-            <div id="investigation-list" class="investigation-list"></div>
-            <div class="investigation-compose">
-              <label for="investigation-new-title">New investigation</label>
-              <input id="investigation-new-title" maxlength="120" placeholder="Short title" />
-              <textarea id="investigation-new-question" rows="2" maxlength="2000" placeholder="What should this investigation answer?"></textarea>
-              <button id="investigation-add" class="secondary-button" type="button">Add to queue</button>
-              <p id="investigation-status" class="meta" role="status" aria-live="polite"></p>
-            </div>
-          </section>
 
           <section class="detail-card workstream-digest-card project-only activity-view">
             <div class="section-heading-row">
@@ -361,7 +341,11 @@
 
           <section id="terminal-card" class="detail-card terminal-card terminal-view">
             <div class="terminal-toolbar">
-              <div id="terminal-tabs" class="terminal-tabs" role="tablist" aria-label="Open terminals"></div>
+              <div id="terminal-tabs" class="terminal-tabs" role="group" aria-label="Open terminals">
+                <button id="terminal-tools-toggle" type="button" popovertarget="terminal-tools" title="Terminal actions" aria-label="Terminal actions">
+                  <span class="button-icon" data-icon="chevron-down" aria-hidden="true"></span>
+                </button>
+              </div>
               <div id="terminal-conversations" role="group" aria-label="Recent conversations"></div>
               <button id="terminal-resume" class="secondary-button hidden" type="button" popovertarget="terminal-resume-menu" title="Resume a saved conversation in this workstream">
                 <span class="button-label">Resume</span><span class="button-icon" data-icon="chevron-down" aria-hidden="true"></span>
@@ -388,9 +372,12 @@
                   <span class="button-label">Shell</span>
                 </button>
               </div>
-              <button id="terminal-hud-toggle" class="secondary-button project-only" type="button" aria-expanded="true" aria-controls="terminal-hud-pane" title="Toggle Supervisor HUD beside the terminal.">
-                <span id="terminal-hud-toggle-dot" class="hud-toggle-dot" aria-hidden="true"></span>
-                <span id="terminal-hud-toggle-label" class="button-label">HUD</span>
+              <button id="terminal-hud-toggle" class="secondary-button project-only" type="button" aria-expanded="true" aria-controls="terminal-hud-pane" aria-label="Hide progress and approvals" title="Hide progress and approvals">
+                <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                  <rect x="1.75" y="3.25" width="16.5" height="13.5" rx="2" />
+                  <path d="M12 3.5v13" />
+                  <path class="panel-fill" d="M12 3.5h4q2 0 2 2v9q0 2-2 2h-4Z" fill="currentColor" stroke="none" />
+                </svg>
               </button>
             </div>
             <div id="terminal-workspace-row" class="terminal-workspace-row">
@@ -400,41 +387,33 @@
                 </div>
                 <div id="terminal-host" class="terminal-host"></div>
               </div>
-              <div id="terminal-hud-resizer" class="terminal-hud-resizer project-only" role="separator" aria-orientation="vertical" aria-label="Resize Supervisor HUD" tabindex="0" title="Drag to resize Supervisor HUD (double-click to reset)"></div>
-              <aside id="terminal-hud-pane" class="terminal-hud-pane project-only" aria-label="Supervisor HUD">
+              <div id="terminal-hud-resizer" class="terminal-hud-resizer project-only" role="separator" aria-orientation="vertical" aria-label="Resize progress and approvals" tabindex="0" title="Drag to resize the panel or double-click to reset"></div>
+              <aside id="terminal-hud-pane" class="terminal-hud-pane project-only" aria-label="Progress and approvals">
                 <div id="terminal-hud-drag-shield" class="terminal-hud-drag-shield hidden" aria-hidden="true"></div>
                 <iframe
                   id="terminal-hud-frame"
                   class="terminal-hud-frame"
-                  title="Supervisor HUD"
+                  title="Progress and approvals"
                   sandbox="allow-scripts"
                   referrerpolicy="no-referrer"
                 ></iframe>
               </aside>
             </div>
-            <div id="terminal-actions" class="terminal-actions">
-              <span id="terminal-status" class="meta" role="status"></span>
-              <button id="terminal-more" class="icon-button secondary-button hidden" type="button" popovertarget="terminal-tools" title="Terminal actions" aria-label="Terminal actions">
-                <span class="button-icon" data-icon="more" aria-hidden="true"></span>
+            <span id="terminal-status" class="meta" role="status"></span>
+            <div id="terminal-tools" class="action-menu" popover="auto" role="group" aria-label="Terminal actions">
+              <button id="terminal-quick-read-button" class="hidden" type="button" title="Open the most recently updated document in Reader.">
+                <span class="button-icon" data-icon="book-open" aria-hidden="true"></span>
+                <span class="button-label">Read doc</span>
               </button>
-              <div id="terminal-tools" class="action-menu" popover="auto" role="group" aria-label="Terminal actions">
-                <button id="terminal-quick-read-button" class="hidden" type="button" title="Open the most recently updated Markdown document in Reader.">
-                  <span class="button-icon" data-icon="book-open" aria-hidden="true"></span>
-                  <span class="button-label">Read doc</span>
-                </button>
-                <button id="terminal-copy-context-button" type="button" title="Copy a resume-context prompt for this workstream.">
-                  <span class="button-icon" data-icon="copy" aria-hidden="true"></span>
-                  <span class="button-label">Copy context</span>
-                </button>
-                <button id="terminal-paste-context-button" type="button" title="Review context before pasting into this terminal.">
-                  <span class="button-icon" data-icon="clipboard-paste" aria-hidden="true"></span>
-                  <span class="button-label">Paste context</span>
-                </button>
-                <button id="terminal-copy-log-button" type="button" title="Copy the active terminal log without ANSI color codes.">
-                  <span class="button-icon" data-icon="scroll-text" aria-hidden="true"></span>
-                  <span class="button-label">Copy log</span>
-                </button>
-              </div>
+              <button id="terminal-paste-context-button" type="button" title="Review context before pasting into this terminal.">
+                <span class="button-icon" data-icon="clipboard-paste" aria-hidden="true"></span>
+                <span class="button-label">Paste context</span>
+              </button>
+              <button id="terminal-copy-log-button" type="button" title="Copy the active terminal log without ANSI color codes.">
+                <span class="button-icon" data-icon="scroll-text" aria-hidden="true"></span>
+                <span class="button-label">Copy log</span>
+              </button>
+              <hr />
               <button id="terminal-close-button" class="secondary-button hidden" type="button" title="Close this terminal tab.">
                 <span class="button-icon" data-icon="x" aria-hidden="true"></span>
                 <span class="button-label">Close</span>
@@ -445,7 +424,7 @@
           <section id="file-reader-view" class="file-reader-view project-only reader-view" aria-labelledby="file-reader-title">
             <div class="file-reader-header">
               <div>
-                <p class="eyebrow">Read-only workspace file</p>
+                <p class="eyebrow">Read-only</p>
                 <h2 id="file-reader-title">Reader</h2>
               </div>
               <button id="file-reader-path-toggle" class="secondary-button hidden" type="button" aria-expanded="true" aria-controls="file-reader-form">Open another file</button>
@@ -470,7 +449,7 @@
             </details>
             <p id="file-reader-status" class="meta" role="status" aria-live="polite"></p>
             <div class="file-reader-toolbar">
-              <span id="file-reader-meta" class="meta">Read-only</span>
+              <span id="file-reader-meta" class="meta"></span>
               <div class="button-row">
                 <button id="file-reader-html-mode" class="secondary-button hidden" type="button">View source</button>
                 <button id="file-reader-html-scripts" class="secondary-button hidden" type="button" aria-pressed="false" title="Toggle JavaScript inside the isolated HTML preview (runs in an opaque sandbox with network, storage, and local file access blocked).">Scripts: Off</button>
@@ -479,7 +458,7 @@
               </div>
             </div>
             <div id="file-reader-content" class="file-reader-content" tabindex="0" role="region" aria-label="File contents">
-              <p class="reader-empty">Choose a recent doc above, open a file by path, or Ctrl/Cmd+Click a file path in a workstream terminal.</p>
+              <p class="reader-empty">Open a file or Ctrl/Cmd+click a path in Terminal.</p>
             </div>
           </section>
 
@@ -529,11 +508,6 @@
             <p class="label">Key work areas</p>
             <div id="detail-paths" class="list compact-list"></div>
           </section>
-
-          <section class="detail-card project-only activity-view">
-            <p class="label">Claude sessions</p>
-            <div id="detail-sessions" class="list compact-list"></div>
-          </section>
         </article>
       </main>
     </div>
@@ -550,13 +524,9 @@
         <span class="button-icon" data-icon="smartphone" aria-hidden="true"></span>
         <span class="button-label">Connect phone</span>
       </button>
-      <button id="settings-toggle" class="link-button" type="button" title="Open display settings.">
+      <button id="settings-toggle" class="link-button" type="button" title="Open settings">
         <span class="button-icon" data-icon="settings" aria-hidden="true"></span>
         <span class="button-label">Settings</span>
-      </button>
-      <button id="debug-toggle" class="link-button" type="button" title="Open sidecar scan paths, counts, timings, and recent errors.">
-        <span class="button-icon" data-icon="bug" aria-hidden="true"></span>
-        <span class="button-label">Debug</span>
       </button>
     </footer>
 
@@ -764,7 +734,12 @@
           <input id="automatic-workstream-naming" type="checkbox" />
           <span><strong>Automatically improve new names</strong></span>
         </label>
-        <p class="meta">Runs the local Codex CLI after new workstreams are discovered. Off by default. Manual names are never overwritten.</p>
+        <p class="meta">Local Codex updates names from session history. Names you set yourself stay unchanged.</p>
+        <div class="button-row">
+          <button id="label-workstreams-button" class="secondary-button" type="button" title="Improve missing or outdated names in the current sidebar list">Improve names</button>
+          <button id="label-workstreams-retry-button" class="secondary-button hidden" type="button">Retry failed names</button>
+        </div>
+        <p class="meta" id="label-workstreams-status" role="status"></p>
       </section>
       <section class="settings-section">
         <p class="label">Working documents</p>
@@ -772,7 +747,7 @@
           <input id="automatic-working-document" type="checkbox" checked />
           <span><strong>Automatically update working documents</strong></span>
         </label>
-        <p class="meta">After ~60 minutes of active work and ~6 screens of new output on a workstream, runs the local Codex CLI to summarize highlights. Auto-saves untouched docs and stages a review banner if you have edited the article manually.</p>
+        <p class="meta" id="document-auto-description"></p>
       </section>
       <section class="settings-section">
         <p class="label">Memory sharing</p>
@@ -793,6 +768,12 @@
           </span>
         </label>
         <p class="meta">Shares stable memory-level guidance. Workstream resume context stays separate.</p>
+      </section>
+      <section class="settings-section">
+        <button id="debug-toggle" class="secondary-button" type="button" title="Open sidecar scan paths, counts, timings, and recent errors.">
+          <span class="button-icon" data-icon="bug" aria-hidden="true"></span>
+          <span class="button-label">Debug</span>
+        </button>
       </section>
     </dialog>
 
@@ -1050,14 +1031,11 @@
 
     <aside id="reader-notes-panel" class="reader-notes-panel hidden" aria-label="Workstream scratchpad notes">
       <div class="reader-notes-header">
-        <div>
-          <p class="eyebrow">Workstream scratchpad · Ctrl/Cmd+Shift+N</p>
-          <h3>Notes</h3>
-        </div>
+        <h3>Notes</h3>
         <button id="reader-notes-close" class="secondary-button small-button" type="button" aria-label="Hide scratchpad notes" title="Hide scratchpad (Esc or Ctrl/Cmd+Shift+N)">Hide</button>
       </div>
-      <p id="reader-notes-meta" class="meta">Saved per workstream across all views. Clip passages from Reader or Terminal, then send open items together — or highlight a subset.</p>
-      <textarea id="reader-notes-input" class="reader-notes-input" placeholder="Jot follow-ups, questions, or clip snippets while reading or watching a terminal…" spellcheck="true"></textarea>
+      <p id="reader-notes-meta" class="meta">Saved with this workstream.</p>
+      <textarea id="reader-notes-input" class="reader-notes-input" aria-label="Workstream notes" placeholder="Jot a note or clip a passage…" spellcheck="true"></textarea>
       <div class="reader-notes-footer">
         <span id="reader-notes-status" class="meta" role="status" aria-live="polite"></span>
         <div class="button-row">
