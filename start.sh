@@ -292,7 +292,7 @@ if [[ "$mode" == "check" ]]; then
 fi
 
 if [[ "$mode" == "full" ]]; then
-  exec corepack pnpm --filter @gogoagent/desktop dev "$@"
+  exec node apps/desktop/scripts/dev.mjs "$@"
 fi
 
 if ! node -e "fetch(process.argv[1]).then(async (r) => { const health = await r.json(); process.exit(r.ok && health.service === 'gogoagent-sidecar' ? 0 : 1) }).catch(() => process.exit(1))" "${SIDECAR_URL}/health"; then
@@ -301,6 +301,6 @@ if ! node -e "fetch(process.argv[1]).then(async (r) => { const health = await r.
   exit 1
 fi
 
-corepack pnpm build:ui
+node scripts/ensure-ui-build.mjs
 cd "$ROOT_DIR/apps/desktop"
 exec node node_modules/electron/cli.js . "$@"

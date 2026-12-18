@@ -80,11 +80,15 @@ const state = {
   selectedTerminalId: null,
   projectDetail: null,
   terminalLog: '',
+  terminalLogOffset: null,
+  terminalLogId: null,
+  terminalAnsiCarry: '',
   decision: null,
   paired: false,
   dashboardBusy: false,
   dashboardQueued: false,
   dashboardVersion: 0,
+  dashboardEtag: null,
   projectLoadState: 'idle',
   logRequests: new Set(),
   logRefreshQueued: new Map(),
@@ -108,6 +112,8 @@ const state = {
 }
 
 const MEMORY_KEY = 'gogoagent.mobile.workspace'
+const MAX_TERMINAL_LOG_CHARS = 262_144
+const INCOMPLETE_ANSI_SUFFIX = /\u001b(?:\[[0-?]*[ -/]*|\](?:[^\u0007\u001b]|\u001b(?!\\))*|P(?:[^\u001b]|\u001b(?!\\))*)?$/
 const sheets = [elements.contextDialog, elements.agentsDialog, elements.displayDialog, elements.continuationDialog]
 
 function terminalMemory(id) {
@@ -188,6 +194,10 @@ function showList() {
   state.selectedProjectId = null
   state.selectedTerminalId = null
   state.projectDetail = null
+  state.terminalLog = ''
+  state.terminalLogOffset = null
+  state.terminalLogId = null
+  state.terminalAnsiCarry = ''
   state.decision = null
   state.logLoaded = false
   state.lastSelection = null
@@ -253,6 +263,7 @@ function setTerminalFontSize(size) {
 }
 
 async function api(path, options = {}) {
+  const { allowNotModified = false, includeMeta = false, ...fetchOptions } = options
   const controller = new AbortController()
   const timeout = window.setTimeout(() => controller.abort(), 10_000)
   let response
@@ -260,10 +271,10 @@ async function api(path, options = {}) {
     response = await fetch(path, {
       credentials: 'same-origin',
       signal: controller.signal,
-      ...options,
+      ...fetchOptions,
       headers: {
-        ...(options.body === undefined ? {} : { 'content-type': 'application/json' }),
-        ...(options.headers || {}),
+        ...(fetchOptions.body === undefined ? {} : { 'content-type': 'application/json' }),
+        ...(fetchOptions.headers || {}),
       },
     })
   } catch (error) {
@@ -271,6 +282,9 @@ async function api(path, options = {}) {
     throw error
   } finally {
     window.clearTimeout(timeout)
+  }
+  if (allowNotModified && response.status === 304) {
+    return { notModified: true, etag: response.headers.get('etag') }
   }
   const payload = await response.json().catch(() => ({}))
   if (response.status === 401 && path !== '/api/pair') {
@@ -281,6 +295,9 @@ async function api(path, options = {}) {
     const error = new Error(message)
     error.status = response.status
     throw error
+  }
+  if (includeMeta) {
+    return { notModified: false, data: payload, etag: response.headers.get('etag') }
   }
   return payload
 }
@@ -294,9 +311,14 @@ function showPairing(options = {}) {
   rememberTerminal()
   state.navigationVersion++
   state.paired = false
+  state.dashboardEtag = null
   state.selectedProjectId = null
   state.selectedTerminalId = null
   state.projectDetail = null
+  state.terminalLog = ''
+  state.terminalLogOffset = null
+  state.terminalLogId = null
+  state.terminalAnsiCarry = ''
   state.decision = null
   state.logLoaded = false
   state.projectLoadState = 'idle'
@@ -556,6 +578,28 @@ function currentTerminal() {
   return state.terminals.find((terminal) => terminal.id === state.selectedTerminalId)
 }
 
+function splitIncompleteTerminalEscape(raw, flush = false) {
+  if (flush || !raw) return { complete: raw || '', carry: '' }
+  const windowStart = Math.max(0, raw.length - 512)
+  const suffix = raw.slice(windowStart)
+  const match = suffix.match(INCOMPLETE_ANSI_SUFFIX)
+  if (!match || match.index === undefined) return { complete: raw, carry: '' }
+  const splitAt = windowStart + match.index
+  return {
+    complete: raw.slice(0, splitAt),
+    carry: raw.slice(splitAt),
+  }
+}
+
+function appendBoundedTerminalLog(existing, addition) {
+  if (!addition) return existing
+  const combined = existing + addition
+  if (combined.length <= MAX_TERMINAL_LOG_CHARS) return combined
+  const trimmed = combined.slice(combined.length - MAX_TERMINAL_LOG_CHARS)
+  const firstNewline = trimmed.indexOf('\n')
+  return firstNewline > 0 && firstNewline < 256 ? trimmed.slice(firstNewline + 1) : trimmed
+}
+
 function stripTerminalCodes(value) {
   return value
     .replace(/\u001b\](?:[^\u0007\u001b]|\u001b(?!\\))*(?:\u0007|\u001b\\)/g, '')
@@ -746,8 +790,24 @@ async function refreshDashboard(showActivity = false) {
     setConnection('Refreshing')
   }
   try {
-    const dashboard = await api('/api/dashboard')
+    const response = await api('/api/dashboard', {
+      allowNotModified: true,
+      includeMeta: true,
+      headers: state.dashboardEtag ? { 'if-none-match': state.dashboardEtag } : undefined,
+    })
     if (version !== state.dashboardVersion || !state.paired) return
+    if (response.notModified) {
+      if (response.etag) state.dashboardEtag = response.etag
+      if (state.transientFeedback?.source === 'dashboard') {
+        state.transientFeedback = null
+        if (state.selectedTerminalId) renderTerminalPanel()
+      }
+      setConnection('Connected', 'online')
+      if (state.selectedTerminalId) await refreshTerminalLog()
+      return
+    }
+    state.dashboardEtag = response.etag || null
+    const dashboard = response.data || {}
     state.projects = Array.isArray(dashboard.projects) ? dashboard.projects : []
     state.attention = Array.isArray(dashboard.attention) ? dashboard.attention : []
     state.terminals = Array.isArray(dashboard.terminals) ? dashboard.terminals : []
@@ -800,6 +860,9 @@ async function selectProject(projectId, terminalId, navigate = true) {
   state.projectLoadState = 'loading'
   state.logLoaded = false
   state.terminalLog = ''
+  state.terminalLogOffset = null
+  state.terminalLogId = null
+  state.terminalAnsiCarry = ''
   state.decision = null
   elements.listView.hidden = true
   elements.detailView.hidden = false
@@ -857,6 +920,9 @@ async function selectTerminal(terminalId) {
   rememberTerminal()
   state.selectedTerminalId = terminalId
   state.terminalLog = ''
+  state.terminalLogOffset = null
+  state.terminalLogId = null
+  state.terminalAnsiCarry = ''
   state.decision = null
   state.logLoaded = false
   elements.feedbackText.value = terminalMemory(terminalId).draft
@@ -954,7 +1020,13 @@ async function refreshTerminalLog(scrollToBottom = false) {
   }
   state.logRequests.add(requestKey)
   try {
-    const log = await api(`/api/terminals/${encodeURIComponent(terminalId)}/log`)
+    const logParams = new URLSearchParams()
+    if (state.logLoaded && state.terminalLogOffset !== null && state.terminalLogId) {
+      logParams.set('offset', String(state.terminalLogOffset))
+      logParams.set('logId', state.terminalLogId)
+    }
+    const logQuery = logParams.toString()
+    const log = await api(`/api/terminals/${encodeURIComponent(terminalId)}/log${logQuery ? `?${logQuery}` : ''}`)
     const terminal = state.terminals.find((entry) => entry.id === terminalId)
     let decision = state.decision
     if (terminal && terminal.kind !== 'shell') {
@@ -970,7 +1042,32 @@ async function refreshTerminalLog(scrollToBottom = false) {
     const memory = terminalMemory(terminalId)
     const followOutput = scrollToBottom || (state.logLoaded ? terminalIsAtBottom() : memory.follow)
     const previousScrollTop = state.logLoaded ? elements.terminalOutput.scrollTop : memory.scrollTop
-    const nextLog = stripTerminalCodes(typeof log.data === 'string' ? log.data : '')
+    const rawChunk = typeof log.data === 'string' ? log.data : ''
+    const flushCarry = terminal?.status !== 'running'
+    const isIncremental = Boolean(
+      log.incremental
+      && !log.reset
+      && state.logLoaded
+      && (!log.logId || !state.terminalLogId || log.logId === state.terminalLogId),
+    )
+    let nextLog = state.terminalLog
+    if (isIncremental) {
+      if (rawChunk || (flushCarry && state.terminalAnsiCarry)) {
+        const { complete, carry } = splitIncompleteTerminalEscape(state.terminalAnsiCarry + rawChunk, flushCarry)
+        state.terminalAnsiCarry = carry
+        nextLog = appendBoundedTerminalLog(state.terminalLog, stripTerminalCodes(complete))
+      }
+    } else {
+      const { complete, carry } = splitIncompleteTerminalEscape(rawChunk, flushCarry)
+      state.terminalAnsiCarry = carry
+      nextLog = stripTerminalCodes(complete)
+    }
+    state.terminalLogOffset = typeof log.nextOffset === 'number'
+      ? log.nextOffset
+      : typeof log.bytes === 'number'
+        ? log.bytes
+        : null
+    state.terminalLogId = typeof log.logId === 'string' ? log.logId : null
     const currentDelivery = state.deliveries.get(terminalId)
     if (state.logLoaded && nextLog !== state.terminalLog) {
       if (currentDelivery && !currentDelivery.pending && !currentDelivery.error) {
@@ -1345,7 +1442,7 @@ window.addEventListener('online', () => {
   if (state.paired) {
     setConnection('Reconnecting…')
     void refreshDashboard(true)
-    if (state.selectedTerminalId) void refreshTerminalLog(state.selectedTerminalId)
+    if (state.selectedTerminalId) void refreshTerminalLog(false)
   }
 })
 

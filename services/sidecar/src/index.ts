@@ -26,7 +26,7 @@ import {
 } from './lib/parseTranscript.js'
 import { parseCodexTranscript, searchCodexTranscriptFile } from './lib/parseCodexTranscript.js'
 import { loadAgyConversationSessions, loadAgyWorkspaceResume } from './lib/agyConversations.js'
-import { extractTerminalMarkdownPaths, listWorkstreamReadableFiles, readWorkstreamTextFile } from './lib/workstreamFiles.js'
+import { extractTerminalMarkdownPaths, listWorkstreamReadableFilesWithMeta, readWorkstreamTextFile } from './lib/workstreamFiles.js'
 import { decisionPromptFromLog, decisionQuestion } from './lib/decisionPrompt.js'
 import { getAllAutoTitles } from './lib/autoTitleStore.js'
 import { getAllRefined, getRefinedForSession } from './lib/refineCache.js'
@@ -1750,8 +1750,14 @@ const server = http.createServer(async (req, res) => {
       if (action === 'log' && req.method === 'GET') {
         const maxBytesParam = url.searchParams.get('maxBytes')
         const maxBytes = maxBytesParam ? Number(maxBytesParam) : undefined
+        const offsetParam = url.searchParams.get('offset')
+        const offset = offsetParam !== null && offsetParam !== '' ? Number(offsetParam) : undefined
+        const logIdParam = url.searchParams.get('logId')?.trim() || undefined
+        const options = offset !== undefined || logIdParam !== undefined
+          ? { offset: Number.isFinite(offset) ? offset : -1, logId: logIdParam }
+          : undefined
         res.writeHead(200, { 'content-type': 'application/json' })
-        res.end(JSON.stringify(readTerminalLog(id, Number.isFinite(maxBytes) ? maxBytes : undefined)))
+        res.end(JSON.stringify(readTerminalLog(id, Number.isFinite(maxBytes) ? maxBytes : undefined, options)))
         return
       }
 
@@ -2137,14 +2143,14 @@ const server = http.createServer(async (req, res) => {
           // Ignore unreadable terminal logs.
         }
       }
-      const files = await listWorkstreamReadableFiles({
+      const { files, partial } = await listWorkstreamReadableFilesWithMeta({
         workstreamRoot: project.repoRoot,
         agyBrainRoots: allExtraRoots,
         transcriptFiles,
         terminalMentions,
       })
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ files }))
+      res.end(JSON.stringify(partial ? { files, partial: true } : { files }))
     } catch (error) {
       if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
@@ -2764,7 +2770,7 @@ const server = http.createServer(async (req, res) => {
       await applyWorkstreamViews(snapshotCache.snapshot.workstreams)
     }
     res.writeHead(200, { 'content-type': 'application/json' })
-    res.end(JSON.stringify({ view }))
+    res.end(JSON.stringify({ view, revision: getWorkstreamViewRevision() }))
     return
   }
 

@@ -1,13 +1,14 @@
-import { execFile } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { constants as fsConstants } from 'node:fs'
 import { open, readdir, realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { promisify } from 'node:util'
 import type { WorkstreamReadableFile, WorkstreamReadableFileSource, WorkstreamTextFile } from '@gogoagent/shared'
 
-const execFileAsync = promisify(execFile)
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
+const MAX_GIT_DOC_CANDIDATES = 80
+const MAX_GIT_OTHER_CANDIDATES = 80
+const DEFAULT_GIT_STATUS_TIMEOUT_MS = 2500
 const MARKDOWN_EXT = /\.(?:md|markdown|mdown)$/i
 const HTML_EXT = /\.(?:html?)$/i
 const BINARY_EXT = /\.(?:png|jpe?g|gif|webp|ico|bmp|svgz|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|wasm|node|so|dylib|dll|exe|bin|dmg|pkg|deb|rpm|ttf|otf|woff2?|eot|mp3|mp4|mov|avi|mkv|wav|flac|ogg|pyc|pyo|class|o|a|sqlite|db)$/i
@@ -165,38 +166,114 @@ export function extractTerminalMarkdownPaths(rawLog: string): string[] {
   return found
 }
 
-async function listGitWorkingTreeCandidates(workstreamRoot: string): Promise<Array<{ rawPath: string; source: WorkstreamReadableFileSource }>> {
-  try {
-    const { stdout } = await execFileAsync(
+async function listGitWorkingTreeCandidates(
+  workstreamRoot: string,
+  timeoutMs = DEFAULT_GIT_STATUS_TIMEOUT_MS,
+): Promise<{ candidates: Array<{ rawPath: string; source: WorkstreamReadableFileSource }>; partial: boolean }> {
+  return new Promise((resolve) => {
+    let settled = false
+    let partial = false
+    let skipNextToken = false
+    let remainder: Buffer = Buffer.alloc(0)
+    const docCandidates: Array<{ rawPath: string; source: WorkstreamReadableFileSource }> = []
+    const otherCandidates: Array<{ rawPath: string; source: WorkstreamReadableFileSource }> = []
+    const seen = new Set<string>()
+    let killTimer: ReturnType<typeof setTimeout> | null = null
+
+    const child = spawn(
       'git',
       ['-C', workstreamRoot, 'status', '--porcelain=v1', '-z', '-uall'],
-      { timeout: 2500, maxBuffer: 512 * 1024 },
+      { stdio: ['ignore', 'pipe', 'ignore'] },
     )
-    if (!stdout) return []
-    const entries = stdout.split('\0')
-    const results: Array<{ rawPath: string; source: WorkstreamReadableFileSource }> = []
-    for (let index = 0; index < entries.length; index += 1) {
-      const entry = entries[index]
-      if (!entry || entry.length < 4) continue
-      const xy = entry.slice(0, 2)
-      let filePath = entry.slice(3)
-      if (xy.includes('R') || xy.includes('C')) {
-        // With -z, renames emit the new path first followed by the original path.
-        index += 1
+
+    const consumeToken = (entry: string) => {
+      if (skipNextToken) {
+        skipNextToken = false
+        return
       }
-      if (xy[0] === 'D' || xy[1] === 'D') continue
-      if (!filePath || filePath.endsWith('/')) continue
-      results.push({
-        rawPath: path.resolve(workstreamRoot, filePath),
-        source: xy === '??' ? 'git_untracked' : 'git_modified',
+      if (!entry || entry.length < 4) return
+      const xy = entry.slice(0, 2)
+      const filePath = entry.slice(3)
+      if (xy.includes('R') || xy.includes('C')) {
+        // With -z, renames/copies emit the new path first followed by the original path.
+        skipNextToken = true
+      }
+      if (xy[0] === 'D' || xy[1] === 'D') return
+      if (!filePath || filePath.endsWith('/')) return
+      const rawPath = path.resolve(workstreamRoot, filePath)
+      if (isIgnoredReadableCandidate(rawPath)) return
+      if (seen.has(rawPath)) return
+      const source: WorkstreamReadableFileSource = xy === '??' ? 'git_untracked' : 'git_modified'
+      if (isDocumentPath(rawPath)) {
+        if (docCandidates.length < MAX_GIT_DOC_CANDIDATES) {
+          seen.add(rawPath)
+          docCandidates.push({ rawPath, source })
+        }
+      } else if (otherCandidates.length < MAX_GIT_OTHER_CANDIDATES) {
+        seen.add(rawPath)
+        otherCandidates.push({ rawPath, source })
+      }
+    }
+
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = null
+      }
+    }
+
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeoutTimer)
+      if (remainder.length > 0 && !partial) {
+        consumeToken(remainder.toString('utf8'))
+        remainder = Buffer.alloc(0)
+      }
+      if (!ok && !partial) {
+        resolve({ candidates: [], partial: false })
+        return
+      }
+      resolve({
+        candidates: [...docCandidates, ...otherCandidates].slice(0, MAX_GIT_DOC_CANDIDATES),
+        partial,
       })
     }
-    // Keep markdown and HTML docs first if the repo has many dirty files.
-    results.sort((a, b) => Number(isDocumentPath(b.rawPath)) - Number(isDocumentPath(a.rawPath)))
-    return results.slice(0, 80)
-  } catch {
-    return []
-  }
+
+    const timeoutTimer = setTimeout(() => {
+      partial = true
+      try { child.kill('SIGTERM') } catch { /* ignore */ }
+      killTimer = setTimeout(() => {
+        killTimer = null
+        try { child.kill('SIGKILL') } catch { /* ignore */ }
+      }, 500)
+      killTimer.unref?.()
+      finish(true)
+    }, Math.max(1, timeoutMs))
+    timeoutTimer.unref?.()
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      if (settled) return
+      const combined = remainder.length ? Buffer.concat([remainder, chunk]) : chunk
+      let offset = 0
+      while (offset < combined.length) {
+        const nul = combined.indexOf(0, offset)
+        if (nul === -1) break
+        consumeToken(combined.subarray(offset, nul).toString('utf8'))
+        offset = nul + 1
+      }
+      remainder = offset < combined.length ? Buffer.from(combined.subarray(offset)) : Buffer.alloc(0)
+    })
+
+    child.once('error', () => {
+      clearKillTimer()
+      finish(false)
+    })
+    child.once('close', (code) => {
+      clearKillTimer()
+      finish(code === 0)
+    })
+  })
 }
 
 async function listAgyDocCandidates(agyBrainRoots: string[]): Promise<Array<{ rawPath: string; source: WorkstreamReadableFileSource }>> {
@@ -219,28 +296,29 @@ async function listAgyDocCandidates(agyBrainRoots: string[]): Promise<Array<{ ra
   return candidates
 }
 
-export async function listWorkstreamReadableFiles(input: {
+export async function listWorkstreamReadableFilesWithMeta(input: {
   workstreamRoot: string
   agyBrainRoot?: string
   agyBrainRoots?: string[]
   transcriptFiles?: Array<{ path: string; evidence: 'touched' | 'inspected'; lastActivityAt?: string }>
   terminalMentions?: Array<{ rawPath: string; cwd: string }>
   limit?: number
-}): Promise<WorkstreamReadableFile[]> {
+  gitStatusTimeoutMs?: number
+}): Promise<{ files: WorkstreamReadableFile[]; partial: boolean }> {
   const scopedAgyRoots = input.agyBrainRoots ?? []
   const roots = [input.workstreamRoot, input.agyBrainRoot, ...scopedAgyRoots].filter((root): root is string => Boolean(root))
-  const [realWorkstreamRoot, allowedRoots, gitCandidates, agyCandidates] = await Promise.all([
+  const [realWorkstreamRoot, allowedRoots, gitScan, agyCandidates] = await Promise.all([
     realpath(input.workstreamRoot).catch(() => path.resolve(input.workstreamRoot)),
     Promise.all(roots.map(async (root) => realpath(root).catch(() => null))),
-    listGitWorkingTreeCandidates(input.workstreamRoot),
+    listGitWorkingTreeCandidates(input.workstreamRoot, input.gitStatusTimeoutMs),
     listAgyDocCandidates(scopedAgyRoots),
   ])
   const validRoots = allowedRoots.filter((root): root is string => Boolean(root))
-  if (!validRoots.length) return []
+  if (!validRoots.length) return { files: [], partial: gitScan.partial }
 
   const rawCandidates: Array<{ candidatePath: string; source: WorkstreamReadableFileSource }> = []
   for (const item of agyCandidates) rawCandidates.push({ candidatePath: item.rawPath, source: item.source })
-  for (const item of gitCandidates) rawCandidates.push({ candidatePath: item.rawPath, source: item.source })
+  for (const item of gitScan.candidates) rawCandidates.push({ candidatePath: item.rawPath, source: item.source })
   for (const item of input.transcriptFiles ?? []) {
     if (!item.path) continue
     if (item.evidence === 'inspected' && !isDocumentPath(item.path)) continue
@@ -304,7 +382,7 @@ export async function listWorkstreamReadableFiles(input: {
   }
 
   const limit = Math.max(1, Math.min(input.limit ?? 24, 60))
-  return [...resolvedMap.values()]
+  const files = [...resolvedMap.values()]
     .sort((left, right) => (
       Number(right.kind !== 'text') - Number(left.kind !== 'text')
       || right.modifiedAt.localeCompare(left.modifiedAt)
@@ -312,6 +390,19 @@ export async function listWorkstreamReadableFiles(input: {
       || left.displayPath.localeCompare(right.displayPath)
     ))
     .slice(0, limit)
+  return { files, partial: gitScan.partial }
+}
+
+export async function listWorkstreamReadableFiles(input: {
+  workstreamRoot: string
+  agyBrainRoot?: string
+  agyBrainRoots?: string[]
+  transcriptFiles?: Array<{ path: string; evidence: 'touched' | 'inspected'; lastActivityAt?: string }>
+  terminalMentions?: Array<{ rawPath: string; cwd: string }>
+  limit?: number
+  gitStatusTimeoutMs?: number
+}): Promise<WorkstreamReadableFile[]> {
+  return (await listWorkstreamReadableFilesWithMeta(input)).files
 }
 
 const SENSITIVE_DIR_SEGMENTS = new Set(['.ssh', '.gnupg', '.aws', '.kube'])

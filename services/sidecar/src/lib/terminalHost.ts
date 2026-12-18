@@ -64,6 +64,16 @@ export interface TerminalLogReplay {
   bytes: number
   truncated: boolean
   logPath?: string
+  logId?: string
+  offset?: number
+  nextOffset?: number
+  incremental?: boolean
+  reset?: boolean
+}
+
+export interface ReadTerminalLogOptions {
+  offset?: number
+  logId?: string
 }
 
 export interface CreateTerminalInput {
@@ -632,18 +642,100 @@ export function createTerminal(input: CreateTerminalInput) {
   return record
 }
 
-export function readTerminalLog(id: string, maxBytes: number | undefined): TerminalLogReplay {
+export function trimIncompleteTrailingUtf8(buffer: Buffer, end: number): number {
+  if (end <= 0) return 0
+  const minStart = Math.max(0, end - 3)
+  for (let index = end - 1; index >= minStart; index -= 1) {
+    const byte = buffer[index]
+    if ((byte & 0x80) === 0) return end
+    if ((byte & 0xc0) === 0x80) continue
+    if (byte < 0xc2 || byte > 0xf4) return end
+    const expectedLength = byte >= 0xf0 ? 4 : byte >= 0xe0 ? 3 : 2
+    return end - index < expectedLength ? index : end
+  }
+  return end
+}
+
+export function readTerminalLog(
+  id: string,
+  maxBytes: number | undefined,
+  options?: ReadTerminalLogOptions,
+): TerminalLogReplay {
   const session = terminalSessions.get(id)
   if (!session?.record.logPath) {
-    return { data: '', bytes: 0, truncated: false }
+    return {
+      data: '',
+      bytes: 0,
+      truncated: false,
+      offset: 0,
+      nextOffset: 0,
+      incremental: false,
+      reset: options?.offset !== undefined,
+    }
   }
 
   const replayBytes = Math.max(0, Math.min(maxBytes ?? MAX_LOG_REPLAY_BYTES, MAX_LOG_REPLAY_BYTES))
   const stat = fs.statSync(session.record.logPath)
   session.record.logBytes = stat.size
+  const currentLogId = `${session.record.id}:${session.record.startedAt}:${stat.dev}:${stat.ino}`
+  const requestedOffset = options?.offset
+  const hasRequestedOffset = requestedOffset !== undefined
+  const requestedLogId = options?.logId
+  const holdBackPartialUtf8 = session.record.status === 'running'
+
+  if (hasRequestedOffset) {
+    const logIdMatches = !requestedLogId || requestedLogId === currentLogId
+    const offsetValid = Number.isInteger(requestedOffset) && requestedOffset >= 0 && requestedOffset <= stat.size
+    const deltaBytes = offsetValid ? stat.size - requestedOffset : Number.POSITIVE_INFINITY
+    if (logIdMatches && offsetValid && deltaBytes <= replayBytes) {
+      if (deltaBytes === 0) {
+        return {
+          data: '',
+          bytes: stat.size,
+          truncated: false,
+          logPath: session.record.logPath,
+          logId: currentLogId,
+          offset: requestedOffset,
+          nextOffset: requestedOffset,
+          incremental: true,
+          reset: false,
+        }
+      }
+      const buffer = Buffer.alloc(deltaBytes)
+      let bytesRead = 0
+      const fd = fs.openSync(session.record.logPath, 'r')
+      try {
+        bytesRead = fs.readSync(fd, buffer, 0, deltaBytes, requestedOffset)
+      } finally {
+        fs.closeSync(fd)
+      }
+      const sliceEnd = holdBackPartialUtf8 ? trimIncompleteTrailingUtf8(buffer, bytesRead) : bytesRead
+      return {
+        data: buffer.subarray(0, sliceEnd).toString('utf8'),
+        bytes: stat.size,
+        truncated: false,
+        logPath: session.record.logPath,
+        logId: currentLogId,
+        offset: requestedOffset,
+        nextOffset: requestedOffset + sliceEnd,
+        incremental: true,
+        reset: false,
+      }
+    }
+  }
 
   if (stat.size === 0 || replayBytes === 0) {
-    return { data: '', bytes: stat.size, truncated: stat.size > 0, logPath: session.record.logPath }
+    return {
+      data: '',
+      bytes: stat.size,
+      truncated: stat.size > 0,
+      logPath: session.record.logPath,
+      logId: currentLogId,
+      offset: stat.size,
+      nextOffset: stat.size,
+      incremental: false,
+      reset: hasRequestedOffset,
+    }
   }
 
   const start = Math.max(0, stat.size - replayBytes)
@@ -661,12 +753,20 @@ export function readTerminalLog(id: string, maxBytes: number | undefined): Termi
   if (start > 0) {
     while (sliceStart < bytesRead && (buffer[sliceStart] & 0xc0) === 0x80) sliceStart += 1
   }
+  const sliceEnd = holdBackPartialUtf8
+    ? Math.max(sliceStart, trimIncompleteTrailingUtf8(buffer, bytesRead))
+    : bytesRead
 
   return {
-    data: buffer.subarray(sliceStart, bytesRead).toString('utf8'),
+    data: buffer.subarray(sliceStart, sliceEnd).toString('utf8'),
     bytes: stat.size,
     truncated: start > 0,
     logPath: session.record.logPath,
+    logId: currentLogId,
+    offset: start + sliceStart,
+    nextOffset: start + sliceEnd,
+    incremental: false,
+    reset: hasRequestedOffset,
   }
 }
 

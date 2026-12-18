@@ -1,7 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process'
+import { createRequire } from 'node:module'
 import net from 'node:net'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { ensureUiBuild } from '../../../scripts/ensure-ui-build.mjs'
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -117,72 +119,80 @@ function killChild(child, signal = 'SIGTERM') {
   }
 }
 
-// Build both browser surfaces before launch so Connect phone can start its
-// gateway without a second setup step. We intentionally skip sidecar here;
-// its build may be broken during refactors and shouldn't block launching the app.
-const build = run(
-  'corepack',
-  ['pnpm', 'build:ui'],
-  workspaceRoot
-)
-
-build.on('exit', async (code) => {
-  if (code && code !== 0) {
-    process.exit(code)
-  }
-
-  const existingSidecar = await isSidecarHealthy()
-  let sidecar = null
-  if (existingSidecar && reuseExistingSidecar) {
-    console.warn(`[gogoagent/desktop] reusing existing sidecar at ${sidecarBaseUrl()}`)
-  } else {
-    if (existingSidecar) {
-      printSidecarCleanupHint(Number(env.GOGOAGENT_PORT), 'A healthy gogoagent sidecar is already running.')
-      console.error(`[gogoagent/desktop] refusing to switch ports implicitly because that would hide this sidecar's live terminals. Reuse it, stop it first, or explicitly choose an unused GOGOAGENT_PORT.`)
-      process.exit(1)
-    } else if (!(await isPortFree(Number(env.GOGOAGENT_PORT)))) {
-      printSidecarCleanupHint(Number(env.GOGOAGENT_PORT), 'The selected port is occupied by a process that is not a healthy gogoagent sidecar.')
-      console.error(`[gogoagent/desktop] refusing to switch ports implicitly. Stop that process or explicitly choose an unused GOGOAGENT_PORT.`)
-      process.exit(1)
-    }
-    sidecar = run('corepack', ['pnpm', sidecarDevScript], sidecarDir, { detached: true })
-    if (keepSidecarOnExit) sidecar.unref()
-  }
-  let electron = null
-
-  let shuttingDown = false
-  function shutdown(exitCode = 0, options = {}) {
-    if (shuttingDown) return
-    shuttingDown = true
-    const killSidecar = options.killSidecar ?? !keepSidecarOnExit
-    if (killSidecar) killChild(sidecar)
-    killChild(electron)
-    if (!killSidecar) {
-      process.exit(exitCode)
-      return
-    }
-    setTimeout(() => {
-      killChild(sidecar, 'SIGKILL')
-      killChild(electron, 'SIGKILL')
-      process.exit(exitCode)
-    }, 2000)
-  }
-
-  sidecar?.on('exit', (exitCode) => {
-    if (exitCode && exitCode !== 0) shutdown(exitCode)
-  })
-
-  process.on('SIGINT', () => shutdown(0, { killSidecar: true }))
-  process.on('SIGTERM', () => shutdown(0, { killSidecar: true }))
-
+function startSidecarProcess() {
+  const watch = sidecarDevScript === 'dev:watch'
   try {
-    await waitForSidecar()
-  } catch (error) {
-    console.error(`[gogoagent/desktop] ${error instanceof Error ? error.message : String(error)}`)
-    shutdown(1, { killSidecar: true })
+    const req = createRequire(path.join(sidecarDir, 'package.json'))
+    const tsxCli = req.resolve('tsx/cli')
+    return run(process.execPath, watch ? [tsxCli, 'watch', 'src/index.ts'] : [tsxCli, 'src/index.ts'], sidecarDir, { detached: true })
+  } catch {
+    return run('corepack', ['pnpm', sidecarDevScript], sidecarDir, { detached: true })
+  }
+}
+
+// Reuse a verified UI build when inputs and outputs are unchanged so reopening
+// the app stays fast while keeping Connect phone ready on first use.
+try {
+  const startedAt = Date.now()
+  const { rebuilt } = await ensureUiBuild(workspaceRoot)
+  const ms = Date.now() - startedAt
+  if (rebuilt) console.log(`[gogoagent/desktop] rebuilt desktop + phone UI in ${ms}ms`)
+} catch (error) {
+  console.error(`[gogoagent/desktop] UI build failed: ${error instanceof Error ? error.message : String(error)}`)
+  process.exit(1)
+}
+
+const existingSidecar = await isSidecarHealthy()
+let sidecar = null
+if (existingSidecar && reuseExistingSidecar) {
+  console.warn(`[gogoagent/desktop] reusing existing sidecar at ${sidecarBaseUrl()}`)
+} else {
+  if (existingSidecar) {
+    printSidecarCleanupHint(Number(env.GOGOAGENT_PORT), 'A healthy gogoagent sidecar is already running.')
+    console.error(`[gogoagent/desktop] refusing to switch ports implicitly because that would hide this sidecar's live terminals. Reuse it, stop it first, or explicitly choose an unused GOGOAGENT_PORT.`)
+    process.exit(1)
+  } else if (!(await isPortFree(Number(env.GOGOAGENT_PORT)))) {
+    printSidecarCleanupHint(Number(env.GOGOAGENT_PORT), 'The selected port is occupied by a process that is not a healthy gogoagent sidecar.')
+    console.error(`[gogoagent/desktop] refusing to switch ports implicitly. Stop that process or explicitly choose an unused GOGOAGENT_PORT.`)
+    process.exit(1)
+  }
+  sidecar = startSidecarProcess()
+  if (keepSidecarOnExit) sidecar.unref()
+}
+let electron = null
+
+let shuttingDown = false
+function shutdown(exitCode = 0, options = {}) {
+  if (shuttingDown) return
+  shuttingDown = true
+  const killSidecar = options.killSidecar ?? !keepSidecarOnExit
+  if (killSidecar) killChild(sidecar)
+  killChild(electron)
+  if (!killSidecar) {
+    process.exit(exitCode)
     return
   }
+  setTimeout(() => {
+    killChild(sidecar, 'SIGKILL')
+    killChild(electron, 'SIGKILL')
+    process.exit(exitCode)
+  }, 2000)
+}
 
-  electron = run('node', [path.join(rootDir, 'node_modules/electron/cli.js'), '.'], rootDir, { detached: true })
-  electron.on('exit', (exitCode) => shutdown(exitCode ?? 0))
+sidecar?.on('exit', (exitCode) => {
+  if (exitCode && exitCode !== 0) shutdown(exitCode)
 })
+
+process.on('SIGINT', () => shutdown(0, { killSidecar: true }))
+process.on('SIGTERM', () => shutdown(0, { killSidecar: true }))
+
+try {
+  await waitForSidecar()
+} catch (error) {
+  console.error(`[gogoagent/desktop] ${error instanceof Error ? error.message : String(error)}`)
+  shutdown(1, { killSidecar: true })
+  process.exit(1)
+}
+
+electron = run('node', [path.join(rootDir, 'node_modules/electron/cli.js'), '.'], rootDir, { detached: true })
+electron.on('exit', (exitCode) => shutdown(exitCode ?? 0))

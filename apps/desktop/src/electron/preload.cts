@@ -411,7 +411,7 @@ contextBridge.exposeInMainWorld('gogoagent', {
     },
     get: getProjectDetail,
     markViewed: (projectId: string, terminalId?: string) =>
-      requestJson<{ view: import('@gogoagent/shared').WorkstreamView }>(`/workstreams/${encodeURIComponent(projectId)}/view`, {
+      requestJson<{ view: import('@gogoagent/shared').WorkstreamView; revision?: number }>(`/workstreams/${encodeURIComponent(projectId)}/view`, {
         method: 'POST', body: { terminalId },
       }),
     suggestTitle: (projectId: string) =>
@@ -485,8 +485,8 @@ contextBridge.exposeInMainWorld('gogoagent', {
     getDocument: (id: string) =>
       requestJson<WorkstreamDocument>(`/workstreams/${encodeURIComponent(id)}/document`),
     listReadableFiles: async (id: string) => {
-      const response = await requestJson<{ files: WorkstreamReadableFile[] }>(`/workstreams/${encodeURIComponent(id)}/readable-files`)
-      return response.files
+      const response = await requestJson<{ files: WorkstreamReadableFile[]; partial?: boolean }>(`/workstreams/${encodeURIComponent(id)}/readable-files`)
+      return { files: response.files, partial: Boolean(response.partial) }
     },
     readTextFile: (id: string, filePath: string, terminalId?: string) =>
       requestJson<WorkstreamTextFile>(`/workstreams/${encodeURIComponent(id)}/read-file`, { method: 'POST', body: { path: filePath, terminalId } }),

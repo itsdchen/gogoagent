@@ -36,6 +36,21 @@ import {
   type HudWidthPreset,
   type SupervisorHudController,
 } from './supervisorHud.js'
+import {
+  BoundedSessionCache,
+  DEFAULT_SESSION_CACHE_MAX_BYTES,
+  SessionDigestSummaryCache,
+  clampText,
+  digestText,
+  extractSessionDigestSummary,
+  extractWorkstreamChangeDigest,
+  isTimelineNoiseMessage,
+  selectLatestDigestExcerpt,
+  stripAnsi,
+  type SessionDigestSummary,
+  type WorkstreamChangeDigest,
+} from './sessionCache.js'
+import { HealthPollTracker, WorkstreamViewWriter } from './desktopSync.js'
 
 type TerminalKind = 'shell' | 'claude' | 'codex' | 'agy'
 type AgentTerminalKind = Exclude<TerminalKind, 'shell'>
@@ -457,11 +472,14 @@ let activeTranscript: TranscriptView | null = null
 let transcriptRequestVersion = 0
 let projectsListVersion = 0
 let loadAllProjectsInFlight = 0
-let sidecarWasUnreachable = false
 let activeRefineProjectId: string | null = null
 const projectDetailCache = new Map<string, CacheEntry<ProjectDetail>>()
 const projectDocumentCache = new Map<string, CacheEntry<WorkstreamDocument>>()
-const sessionDetailCache = new Map<string, CacheEntry<SessionDetail>>()
+const sessionDetailCache = new BoundedSessionCache({
+  ttlMs: 60_000,
+  maxBytes: DEFAULT_SESSION_CACHE_MAX_BYTES,
+})
+const sessionDigestSummaryCache = new SessionDigestSummaryCache({ ttlMs: 60_000 })
 const contextPreviewLoadedIds = new Set<string>()
 const contextPreviewFailedIds = new Set<string>()
 const sessionDetailRequests = new Map<string, Promise<SessionDetail>>()
@@ -494,7 +512,7 @@ let autoDocumentToggleBusy = false
 let currentHostSession: HostSessionInfo | null = null
 let hostsBusy = false
 let changeVisit: { workstreamId: string; ready: boolean; previousViewedAt?: string } | null = null
-let changeSessionDetails: SessionDetail[] = []
+let changeSessionDigest: WorkstreamChangeDigest = { hasMessages: false }
 let changeSessionCount = 0
 let changeSessionLoad: 'loading' | 'loaded' | 'error' = 'loading'
 type OverviewChatTurn = { role: 'user' | 'assistant'; text: string; response?: WorkstreamChatResponse }
@@ -589,7 +607,9 @@ const TRANSCRIPT_INITIAL_MESSAGE_LIMIT = 160
 const TRANSCRIPT_MESSAGE_PAGE_SIZE = 240
 const TRANSCRIPT_SEARCH_DEBOUNCE_MS = 120
 const PROJECT_DETAIL_CACHE_MS = 60_000
+const PROJECT_DETAIL_CACHE_MAX_ENTRIES = 64
 const SESSION_DETAIL_CACHE_MS = 60_000
+const CACHE_SWEEP_INTERVAL_MS = 30_000
 const PROJECT_ACTIVITY_UI_THROTTLE_MS = 15_000
 const RESUME_TRANSCRIPT_SESSION_LIMIT = 4
 const RESUME_TRANSCRIPT_MESSAGE_LIMIT = 28
@@ -629,6 +649,7 @@ let readerFile: WorkstreamTextFile | null = null
 let readerHtmlViewMode: 'preview' | 'source' = 'preview'
 let readerHtmlAllowScripts = true
 let readerSuggestedFiles: WorkstreamReadableFile[] = []
+let readerSuggestedPartial = false
 let readerSuggestedVersion = 0
 interface ReaderPassageContext {
   workstreamId: string
@@ -1537,14 +1558,21 @@ function renderQuickReadButton() {
 
 function renderRecentReadableFiles() {
   const files = selectedProjectId ? readerSuggestedFiles : []
-  readerRecentCount.textContent = `(${files.length})`
-  readerRecentFiles.classList.toggle('hidden', !selectedProjectId || files.length === 0)
+  const partial = Boolean(selectedProjectId && readerSuggestedPartial)
+  readerRecentCount.textContent = partial ? `(${files.length} · partial)` : `(${files.length})`
+  readerRecentFiles.title = partial
+    ? 'Directory scan stopped early; showing partial file suggestions. Click Refresh to retry.'
+    : ''
+  readerRecentFiles.classList.toggle('hidden', !selectedProjectId || (files.length === 0 && !partial))
+  const partialNotice = partial
+    ? '<p class="meta reader-partial-note">File scan stopped early in a large directory; showing partial suggestions.</p>'
+    : ''
   if (!files.length) {
-    readerRecentList.innerHTML = ''
+    readerRecentList.innerHTML = partialNotice
     renderQuickReadButton()
     return
   }
-  readerRecentList.innerHTML = files.map((file, index) => {
+  readerRecentList.innerHTML = partialNotice + files.map((file, index) => {
     const active = readerFile?.path === file.path ? ' active' : ''
     const showSubpath = file.displayPath !== file.name
     return `<button class="secondary-button reader-recent-item${active}" type="button" data-recent-file-index="${index}" title="${esc(file.path)}">
@@ -1564,11 +1592,14 @@ function renderRecentReadableFiles() {
 async function loadWorkstreamReadableFiles(workstreamId: string) {
   const version = ++readerSuggestedVersion
   try {
-    const files = await window.gogoagent.workstreams.listReadableFiles(workstreamId)
+    const response = await window.gogoagent.workstreams.listReadableFiles(workstreamId)
     if (version !== readerSuggestedVersion || selectedProjectId !== workstreamId) return
-    if (JSON.stringify(files) === JSON.stringify(readerSuggestedFiles)) return
+    const files = Array.isArray(response) ? response : response.files
+    const partial = Array.isArray(response) ? false : Boolean(response.partial)
+    if (partial === readerSuggestedPartial && JSON.stringify(files) === JSON.stringify(readerSuggestedFiles)) return
     readerSuggestedFiles = files
-    if (!readerFile && files.length > 0) readerRecentFiles.open = true
+    readerSuggestedPartial = partial
+    if (!readerFile && (files.length > 0 || partial)) readerRecentFiles.open = true
     renderRecentReadableFiles()
   } catch {
     if (version !== readerSuggestedVersion || selectedProjectId !== workstreamId) return
@@ -1827,6 +1858,7 @@ function resetReaderViewState(workstreamId: string | null = null, lastReader?: {
   readerHtmlAllowScripts = false
   fileReaderContent.classList.remove('html-preview')
   readerSuggestedFiles = []
+  readerSuggestedPartial = false
   readerSuggestedVersion += 1
   fileReaderTitle.textContent = 'Reader'
   fileReaderPath.value = lastReader?.path ?? ''
@@ -2248,12 +2280,6 @@ function highlight(text: string, query: string): string {
   return html
 }
 
-function stripAnsi(text: string): string {
-  return text
-    .replace(/\x1b\][^\x07]*(?:\x07|\x1b\\)/g, '')
-    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
-}
-
 function getCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string, ttlMs: number) {
   const entry = cache.get(key)
   if (!entry) return null
@@ -2261,10 +2287,18 @@ function getCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string, ttlMs
     cache.delete(key)
     return null
   }
+  cache.delete(key)
+  cache.set(key, entry)
   return entry.value
 }
 
-function setCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T) {
+function setCachedValue<T>(cache: Map<string, CacheEntry<T>>, key: string, value: T, maxEntries = PROJECT_DETAIL_CACHE_MAX_ENTRIES) {
+  cache.delete(key)
+  while (cache.size >= maxEntries) {
+    const oldestKey = cache.keys().next().value
+    if (oldestKey === undefined) break
+    cache.delete(oldestKey)
+  }
   cache.set(key, { value, cachedAt: Date.now() })
 }
 
@@ -2275,6 +2309,13 @@ function pruneCache<T>(cache: Map<string, CacheEntry<T>>, ttlMs: number) {
   }
 }
 
+function pruneRendererCaches() {
+  pruneCache(projectDetailCache, PROJECT_DETAIL_CACHE_MS)
+  pruneCache(projectDocumentCache, PROJECT_DETAIL_CACHE_MS)
+  sessionDetailCache.pruneExpired()
+  sessionDigestSummaryCache.pruneExpired()
+}
+
 async function getProjectDetail(projectId: string) {
   const detail = await window.gogoagent.projects.get(projectId)
   setCachedValue(projectDetailCache, projectId, detail)
@@ -2282,14 +2323,15 @@ async function getProjectDetail(projectId: string) {
 }
 
 async function getSessionDetail(sessionId: string) {
-  const cached = getCachedValue(sessionDetailCache, sessionId, SESSION_DETAIL_CACHE_MS)
+  const cached = sessionDetailCache.get(sessionId)
   if (cached) return cached
   const pending = sessionDetailRequests.get(sessionId)
   if (pending) return pending
 
   const request = window.gogoagent.sessions.get(sessionId)
     .then((detail) => {
-      setCachedValue(sessionDetailCache, sessionId, detail)
+      sessionDetailCache.set(sessionId, detail)
+      sessionDigestSummaryCache.set(sessionId, extractSessionDigestSummary(detail))
       return detail
     })
     .finally(() => {
@@ -2443,10 +2485,18 @@ function terminalNeedsInput(view: TerminalView) {
   return view.record.status === 'running' && Boolean(view.record.needsInput) && !view.needsInputSuppressed
 }
 
-function loadedSessionDetails(detail: ProjectDetail) {
-  return detail.sessions
-    .map((session) => getCachedValue(sessionDetailCache, session.id, SESSION_DETAIL_CACHE_MS))
-    .filter((sessionDetail): sessionDetail is SessionDetail => Boolean(sessionDetail))
+function loadedSessionDigestSummaries(detail: ProjectDetail): SessionDigestSummary[] {
+  const summaries: SessionDigestSummary[] = []
+  for (const session of detail.sessions) {
+    const sessionDetail = sessionDetailCache.get(session.id)
+    if (sessionDetail) {
+      summaries.push(extractSessionDigestSummary(sessionDetail))
+      continue
+    }
+    const summary = sessionDigestSummaryCache.get(session.id)
+    if (summary) summaries.push(summary)
+  }
+  return summaries
 }
 
 async function loadWorkstreamContextPreview(detail: ProjectDetail, selectionVersion: number) {
@@ -2460,24 +2510,6 @@ async function loadWorkstreamContextPreview(detail: ProjectDetail, selectionVers
   if (results.length && results.every((result) => result.status === 'rejected')) contextPreviewFailedIds.add(detail.project.id)
   else contextPreviewFailedIds.delete(detail.project.id)
   renderWorkstreamDigest(currentDetail)
-}
-
-function digestText(text: string, max = 180) {
-  return clampText(stripAnsi(text).replace(/\s+/g, ' ').trim(), max)
-}
-
-function isUsefulDigestMessage(message: SessionMessageRecord) {
-  if (message.role !== 'assistant') return false
-  if (isTimelineNoiseMessage(message)) return false
-  const text = digestText(message.text, 600)
-  if (text.length < 8) return false
-  if (/^\[(?:earlier|older) terminal (?:output|log) omitted/i.test(text)) return false
-  if (/<local-command-/i.test(text)) return false
-  if (/^\[request interrupted by user\]/i.test(text)) return false
-  if (/^\[terminal log is empty\]/i.test(text)) return false
-  if (/^(ran \d+ shell command|baked for|cogitated for)\b/i.test(text)) return false
-  if (/^gogoagent terminal log title\b/i.test(text)) return false
-  return true
 }
 
 function digestTerminalState(): WorkstreamDigestItem {
@@ -2521,17 +2553,14 @@ function digestTerminalState(): WorkstreamDigestItem {
 }
 
 function latestDigestAction(detail: ProjectDetail): WorkstreamDigestItem {
-  const latestMessage = loadedSessionDetails(detail)
-    .flatMap((sessionDetail) => sessionDetail.messages.map((message) => ({ session: sessionDetail.session, message })))
-    .filter(({ message }) => isUsefulDigestMessage(message))
-    .sort((a, b) => b.message.timestamp.localeCompare(a.message.timestamp))[0]
+  const latestMessage = selectLatestDigestExcerpt(loadedSessionDigestSummaries(detail), 'latestUpdate')
 
   if (latestMessage) {
     return {
       label: 'Agent update',
-      value: digestText(latestMessage.message.text),
-      detail: `${latestMessage.session.title || latestMessage.session.id} · ${fmtRelative(latestMessage.message.timestamp)}`,
-      sessionId: latestMessage.session.id,
+      value: latestMessage.value,
+      detail: `${latestMessage.sessionTitle} · ${fmtRelative(latestMessage.timestamp)}`,
+      sessionId: latestMessage.sessionId,
     }
   }
 
@@ -2548,19 +2577,14 @@ function latestDigestAction(detail: ProjectDetail): WorkstreamDigestItem {
 }
 
 function latestRequestDigest(detail: ProjectDetail): WorkstreamDigestItem {
-  const latestRequest = loadedSessionDetails(detail)
-    .flatMap((sessionDetail) => sessionDetail.messages.map((message) => ({ session: sessionDetail.session, message })))
-    .filter(({ message }) => {
-      return message.role === 'user' && !isTimelineNoiseMessage(message) && digestText(message.text).length >= 8
-    })
-    .sort((a, b) => b.message.timestamp.localeCompare(a.message.timestamp))[0]
+  const latestRequest = selectLatestDigestExcerpt(loadedSessionDigestSummaries(detail), 'latestRequest')
 
   if (latestRequest) {
     return {
       label: 'Your request',
-      value: digestText(latestRequest.message.text),
-      detail: `${latestRequest.session.title || latestRequest.session.id} · ${fmtRelative(latestRequest.message.timestamp)}`,
-      sessionId: latestRequest.session.id,
+      value: latestRequest.value,
+      detail: `${latestRequest.sessionTitle} · ${fmtRelative(latestRequest.timestamp)}`,
+      sessionId: latestRequest.sessionId,
     }
   }
 
@@ -2627,13 +2651,8 @@ function renderWorkstreamChanges(detail: ProjectDetail) {
   const waiting = currentWorkstreamTerminals().find(terminalNeedsInput)
   if (waiting) items.push({ label: 'Needs you now', value: `${terminalLabel(waiting.record.kind)} is waiting for input.`, when: waiting.record.lastActivityAt, tone: 'attention', action: 'terminal', id: waiting.record.id })
 
-  const messages = changeSessionDetails.flatMap((sessionDetail) => sessionDetail.messages
-    .filter((message) => !baseline || afterVisit(message.timestamp))
-    .map((message) => ({ session: sessionDetail.session, message })))
-    .filter(({ message }) => isUsefulDigestMessage(message))
-    .sort((a, b) => b.message.timestamp.localeCompare(a.message.timestamp))
-  const check = messages.find(({ message }) => /\b(?:typecheck|tests?|build|lint|verification)\b/i.test(message.text))
-  if (check) items.push({ label: 'Check mentioned', value: digestText(check.message.text, 170), when: check.message.timestamp, tone: 'check', action: 'session', id: check.session.id })
+  const { check, latestUpdate, hasMessages } = changeSessionDigest
+  if (check) items.push({ label: 'Check mentioned', value: check.value, when: check.when, tone: 'check', action: 'session', id: check.sessionId })
 
   if (afterVisit(detail.project.state?.updatedAt)) {
     const state = detail.project.state
@@ -2650,9 +2669,8 @@ function renderWorkstreamChanges(detail: ProjectDetail) {
     items.push({ label: 'Article updated', value: 'The working document has newer saved content.', when: currentWorkstreamDocument.updatedAt, tone: 'knowledge', action: 'article' })
   }
 
-  const latestUpdate = messages.find(({ message }) => message.id !== check?.message.id)
-  if (latestUpdate) items.push({ label: 'Agent update', value: digestText(latestUpdate.message.text, 170), when: latestUpdate.message.timestamp, tone: 'activity', action: 'session', id: latestUpdate.session.id })
-  if (!messages.length && changeSessionCount > 0) {
+  if (latestUpdate) items.push({ label: 'Agent update', value: latestUpdate.value, when: latestUpdate.when, tone: 'activity', action: 'session', id: latestUpdate.sessionId })
+  if (!hasMessages && changeSessionCount > 0) {
     const latestSession = detail.sessions
       .filter((session) => !baseline || afterVisit(session.updatedAt))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]
@@ -2681,12 +2699,13 @@ async function loadWorkstreamChanges(detail: ProjectDetail, selectionVersion: nu
     .filter((session) => !baseline || (Number.isFinite(baselineMs) && Date.parse(session.updatedAt) > baselineMs))
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
   changeSessionCount = candidates.length
-  changeSessionDetails = []
+  changeSessionDigest = { hasMessages: false }
   changeSessionLoad = 'loading'
   renderWorkstreamChanges(detail)
   const results = await Promise.allSettled(candidates.slice(0, 4).map((session) => getSessionDetail(session.id)))
   if (selectionVersion !== projectSelectionVersion || currentDetail?.project.id !== detail.project.id) return
-  changeSessionDetails = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
+  const fulfilled = results.flatMap((result) => result.status === 'fulfilled' ? [result.value] : [])
+  changeSessionDigest = extractWorkstreamChangeDigest(fulfilled, baseline)
   changeSessionLoad = results.some((result) => result.status === 'rejected') ? 'error' : 'loaded'
   renderWorkstreamChanges(currentDetail)
 }
@@ -3560,14 +3579,35 @@ async function loadWorkstreamDocument(workstreamId: string, selectionVersion: nu
   try {
     const document = await window.gogoagent.workstreams.getDocument(workstreamId)
     if (selectionVersion !== projectSelectionVersion || selectedProjectId !== workstreamId || documentEditing) return
-    if (JSON.stringify(document) === JSON.stringify(currentWorkstreamDocument)) return
+    setCachedValue(projectDocumentCache, workstreamId, document)
+    const changed = JSON.stringify(document) !== JSON.stringify(currentWorkstreamDocument)
     currentWorkstreamDocument = document
-    if (!quiet) documentStatus.textContent = ''
+    if (!quiet && changed) documentStatus.textContent = ''
     // Detail and document load concurrently. renderDetail draws both if the document arrives first.
     if (!currentDetail) return
-    renderWorkstreamDocument()
-    renderWorkstreamChanges(currentDetail)
-    if (currentWorkstreamView === 'overview') finishViewScroll(true)
+    if (changed) {
+      renderWorkstreamDocument()
+      renderWorkstreamChanges(currentDetail)
+      if (currentWorkstreamView === 'overview') finishViewScroll(true)
+    }
+    if (
+      changeVisit?.workstreamId === workstreamId
+      && changeVisit.ready
+      && !currentDetail.project.archivedAt
+      && document.updatedAt
+    ) {
+      const targetDetail = currentDetail
+      markWorkstreamViewedIfNeeded(workstreamId, activeTerminalId, {
+        project: targetDetail.project,
+        documentUpdatedAt: document.updatedAt,
+        onMarked: (view) => {
+          if (selectedProjectId !== workstreamId) return
+          targetDetail.project.view = view
+          targetDetail.project.newSinceLastView = false
+          syncProjectFromDetail(targetDetail.project)
+        },
+      })
+    }
   } catch (error) {
     if (selectionVersion !== projectSelectionVersion || selectedProjectId !== workstreamId) return
     if (documentEditing || quiet) return
@@ -3593,8 +3633,15 @@ async function applyPendingAutoDraft() {
     })
     if (selectionVersion !== projectSelectionVersion || currentDetail?.project.id !== workstreamId) return
     currentWorkstreamDocument = saved
+    setCachedValue(projectDocumentCache, workstreamId, saved)
     documentStatus.textContent = 'Applied auto-drafted highlights.'
-    if (currentDetail) renderWorkstreamChanges(currentDetail)
+    if (currentDetail) {
+      renderWorkstreamChanges(currentDetail)
+      markWorkstreamViewedIfNeeded(workstreamId, activeTerminalId, {
+        project: currentDetail.project,
+        documentUpdatedAt: saved.updatedAt,
+      })
+    }
   } catch (error) {
     if (selectionVersion === projectSelectionVersion && currentDetail?.project.id === workstreamId) {
       documentStatus.textContent = `Could not apply update: ${(error as Error).message}`
@@ -3680,11 +3727,18 @@ async function saveWorkstreamDocument() {
     })
     if (selectionVersion !== projectSelectionVersion || currentDetail?.project.id !== workstreamId) return
     currentWorkstreamDocument = saved
+    setCachedValue(projectDocumentCache, workstreamId, saved)
     pendingWorkstreamDocument = null
     documentEditing = false
     // The heading shows the save time unless the document was cleared.
     documentStatus.textContent = documentSections.some(({ key }) => saved.sections[key].trim()) ? '' : 'Working document saved.'
-    if (currentDetail) renderWorkstreamChanges(currentDetail)
+    if (currentDetail) {
+      renderWorkstreamChanges(currentDetail)
+      markWorkstreamViewedIfNeeded(workstreamId, activeTerminalId, {
+        project: currentDetail.project,
+        documentUpdatedAt: saved.updatedAt,
+      })
+    }
   } catch (error) {
     if (selectionVersion === projectSelectionVersion && currentDetail?.project.id === workstreamId) {
       documentStatus.textContent = `Save failed: ${(error as Error).message}`
@@ -3698,13 +3752,7 @@ async function saveWorkstreamDocument() {
 type WorkstreamStateField = 'goal' | 'currentState' | 'blocker' | 'nextAction' | 'lastVerification'
 
 function latestVerification(detail: ProjectDetail) {
-  const match = loadedSessionDetails(detail)
-    .flatMap((sessionDetail) => sessionDetail.messages)
-    .filter((message) => message.role === 'assistant' || message.role === 'terminal')
-    .filter((message) => /\b(?:typecheck|tests?|build|lint|verification|git diff --check)\b/i.test(message.text))
-    .filter((message) => /\b(?:pass(?:ed|es)?|succeed(?:ed|s)?|complete(?:d)?|clean|green|ok)\b/i.test(message.text))
-    .sort((a, b) => b.timestamp.localeCompare(a.timestamp))[0]
-  return match ? digestText(match.text, 220) : ''
+  return selectLatestDigestExcerpt(loadedSessionDigestSummaries(detail), 'latestVerification')?.value ?? ''
 }
 
 function derivedWorkstreamState(detail: ProjectDetail): Record<WorkstreamStateField, string> {
@@ -4779,7 +4827,7 @@ function selectTerminal(id: string | null, options: { jumpToPrompt?: boolean } =
     saveStringRecord(LAST_VIEWED_TERMINALS_STORAGE_KEY, lastViewedTerminalIdsByWorkstream)
   }
   if (workstreamId && workstreamId === selectedProjectId) {
-    void window.gogoagent.projects.markViewed(workstreamId, id ?? undefined).catch(() => undefined)
+    markWorkstreamViewedIfNeeded(workstreamId, id)
   }
   for (const view of terminalViews.values()) {
     view.element.classList.toggle('hidden', view.record.id !== id)
@@ -5193,6 +5241,9 @@ function showDraftWorkstream(view?: TerminalView) {
   else terminalOnlyCwd = null
   selectedProjectId = null
   currentDetail = null
+  changeVisit = null
+  changeSessionDigest = { hasMessages: false }
+  changeSessionCount = 0
   resetReaderViewState()
   renderReadingList()
   renderReaderNotes()
@@ -5664,15 +5715,76 @@ function delay(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms))
 }
 
-let lastActivityRenderedAt: string | null = null
 let lastProjectListFingerprint: string | null = null
-let lastWorkstreamViewRevision: number | null = null
+let refreshProjectsInFlight: Promise<void> | null = null
+let refreshProjectsQueued = false
+const healthPollTracker = new HealthPollTracker()
+
+function resolveWorkstreamTerminalId(projectId: string, terminalId?: string | null): string | undefined {
+  if (!terminalId) return undefined
+  const view = terminalViews.get(terminalId)
+  return view?.record.workstreamId === projectId ? terminalId : undefined
+}
+
+function knownWorkstreamDocumentUpdatedAt(projectId: string, overrideDocUpdatedAt?: string): string | undefined {
+  const candidates = [
+    overrideDocUpdatedAt,
+    currentWorkstreamDocument?.workstreamId === projectId ? currentWorkstreamDocument.updatedAt : undefined,
+    getCachedValue(projectDocumentCache, projectId, PROJECT_DETAIL_CACHE_MS)?.updatedAt,
+  ].filter((value): value is string => Boolean(value))
+  if (!candidates.length) return undefined
+  return candidates.sort().at(-1)
+}
+
+const workstreamViewWriter = new WorkstreamViewWriter({
+  sendMarkViewed: (projectId, terminalId) => window.gogoagent.projects.markViewed(projectId, terminalId),
+  getCheckInput: (projectId, terminalId, overrideProject, overrideDocUpdatedAt) => {
+    const project = overrideProject
+      ?? (currentDetail?.project.id === projectId ? currentDetail.project : projects.find((entry) => entry.id === projectId))
+    const terminalActivityTimestamps: Array<string | undefined> = []
+    for (const view of terminalViews.values()) {
+      if (view.record.workstreamId !== projectId) continue
+      terminalActivityTimestamps.push(view.record.lastActivityAt ?? view.record.endedAt ?? view.record.startedAt)
+    }
+    return {
+      project,
+      terminalId,
+      terminalActivityTimestamps,
+      documentUpdatedAt: knownWorkstreamDocumentUpdatedAt(projectId, overrideDocUpdatedAt),
+    }
+  },
+  onApplied: (projectId, view, revision) => {
+    healthPollTracker.noteSelfViewRevision(revision)
+    const listed = projects.find((entry) => entry.id === projectId)
+    if (listed) {
+      listed.view = view
+      listed.newSinceLastView = false
+    }
+    const cached = projectDetailCache.get(projectId)?.value
+    if (cached) {
+      cached.project.view = view
+      cached.project.newSinceLastView = false
+    }
+    if (currentDetail?.project.id === projectId) {
+      currentDetail.project.view = view
+      currentDetail.project.newSinceLastView = false
+    }
+  },
+})
+
+function markWorkstreamViewedIfNeeded(
+  projectId: string,
+  rawTerminalId?: string | null,
+  options: { project?: Project; documentUpdatedAt?: string; onMarked?: (view: NonNullable<Project['view']>) => void } = {},
+) {
+  const terminalId = resolveWorkstreamTerminalId(projectId, rawTerminalId)
+  workstreamViewWriter.request(projectId, terminalId, options)
+}
 
 async function checkHealth() {
   try {
     const health = await window.gogoagent.getHealth()
-    const recovered = sidecarWasUnreachable
-    sidecarWasUnreachable = false
+    const { outcome, recovered } = healthPollTracker.onSuccess(health)
     if (recovered || appNoticeSource === 'health') {
       setAppNotice('')
     }
@@ -5682,30 +5794,17 @@ async function checkHealth() {
     footerActivity.textContent = activity && !routine.test(activity.label)
       ? `${activity.label} · ${fmtRelative(activity.at)}`
       : ''
-    if (recovered) {
-      if (typeof health.workstreamViewRevision === 'number') {
-        lastWorkstreamViewRevision = health.workstreamViewRevision
-      }
-      lastActivityRenderedAt = activity?.at ?? null
+    if (outcome === 'recover') {
       void loadExistingTerminals()
       void loadAllProjects({ preserveActiveDetail: true })
       return true
     }
-    if (typeof health.workstreamViewRevision === 'number') {
-      if (lastWorkstreamViewRevision !== null && health.workstreamViewRevision !== lastWorkstreamViewRevision) {
-        void refreshProjectsIfChanged()
-      }
-      lastWorkstreamViewRevision = health.workstreamViewRevision
-    }
-    if (activity && lastActivityRenderedAt !== activity.at) {
-      lastActivityRenderedAt = activity.at
-      if (/title|Renamed|terminal|Updated|Imported|Auto-updated|Staged|Deep check|Cross-check/i.test(activity.label)) {
-        void refreshProjectsIfChanged()
-      }
+    if (outcome === 'refresh_projects') {
+      void refreshProjectsIfChanged()
     }
     return true
   } catch (error) {
-    sidecarWasUnreachable = true
+    healthPollTracker.markUnreachable()
     setAppNotice(`Sidecar unreachable: ${(error as Error).message}`, { source: 'health', tone: 'error' })
     footerActivity.textContent = ''
     return false
@@ -5714,35 +5813,51 @@ async function checkHealth() {
 
 async function refreshProjectsIfChanged() {
   if (loadAllProjectsInFlight > 0) return
-  const requestedArchived = showArchivedWorkstreams
-  const version = ++projectsListVersion
-  try {
-    const listedProjects = await window.gogoagent.projects.list({ archived: requestedArchived })
-    if (version !== projectsListVersion || requestedArchived !== showArchivedWorkstreams) return
-    const fingerprint = `${requestedArchived ? 'archived' : 'active'}::` + listedProjects
-      .map((p) => `${p.id}:${p.name}:${p.sessionCount}:${p.lastUpdatedAt}:${p.draft ? 'draft' : ''}:${p.activeTerminalIds?.join(',') ?? ''}:${p.needsInputTerminalIds?.join(',') ?? ''}:${p.archivedAt ?? ''}:${p.view?.viewedAt ?? ''}:${p.view?.terminalId ?? ''}:${p.newSinceLastView ? 'new' : ''}`)
-      .join('|')
-    if (fingerprint === lastProjectListFingerprint) return
-    lastProjectListFingerprint = fingerprint
-    projects = sortProjectsByActivity(listedProjects)
-    renderProjectsList()
-    if (selectedProjectId && projects.some((p) => p.id === selectedProjectId)) {
-      const project = projects.find((p) => p.id === selectedProjectId)
-      if (project) {
-        if (currentDetail?.project.id === selectedProjectId) {
-          currentDetail = { ...currentDetail, project }
-          setCachedValue(projectDetailCache, selectedProjectId, currentDetail)
+  if (refreshProjectsInFlight) {
+    refreshProjectsQueued = true
+    return refreshProjectsInFlight
+  }
+  const run = (async () => {
+    const requestedArchived = showArchivedWorkstreams
+    const version = ++projectsListVersion
+    try {
+      const listedProjects = await window.gogoagent.projects.list({ archived: requestedArchived })
+      if (version !== projectsListVersion || requestedArchived !== showArchivedWorkstreams) return
+      const fingerprint = `${requestedArchived ? 'archived' : 'active'}::` + listedProjects
+        .map((p) => `${p.id}:${p.name}:${p.sessionCount}:${p.lastUpdatedAt}:${p.draft ? 'draft' : ''}:${p.activeTerminalIds?.join(',') ?? ''}:${p.needsInputTerminalIds?.join(',') ?? ''}:${p.archivedAt ?? ''}:${p.view?.viewedAt ?? ''}:${p.view?.terminalId ?? ''}:${p.newSinceLastView ? 'new' : ''}`)
+        .join('|')
+      if (fingerprint === lastProjectListFingerprint) return
+      lastProjectListFingerprint = fingerprint
+      projects = sortProjectsByActivity(listedProjects)
+      renderProjectsList()
+      if (selectedProjectId && projects.some((p) => p.id === selectedProjectId)) {
+        const project = projects.find((p) => p.id === selectedProjectId)
+        if (project) {
+          if (currentDetail?.project.id === selectedProjectId) {
+            currentDetail = { ...currentDetail, project }
+            setCachedValue(projectDetailCache, selectedProjectId, currentDetail)
+          }
+          if (renameInput.classList.contains('hidden')) {
+            detailTitle.textContent = project.name
+            detailTitle.title = project.name + ' · Click to rename'
+          }
         }
-        if (renameInput.classList.contains('hidden')) {
-          detailTitle.textContent = project.name
-          detailTitle.title = project.name + ' · Click to rename'
-        }
+      } else if (selectedProjectId) {
+        showEmptyDetail(showArchivedWorkstreams ? 'Select an archived workstream.' : 'Select a workstream.')
       }
-    } else if (selectedProjectId) {
-      showEmptyDetail(showArchivedWorkstreams ? 'Select an archived workstream.' : 'Select a workstream.')
+    } catch {
+      // Silent — footer already shows sidecar state.
     }
-  } catch {
-    // Silent — footer already shows sidecar state.
+  })()
+  refreshProjectsInFlight = run
+  try {
+    await run
+  } finally {
+    if (refreshProjectsInFlight === run) refreshProjectsInFlight = null
+    if (refreshProjectsQueued) {
+      refreshProjectsQueued = false
+      if (loadAllProjectsInFlight === 0) void refreshProjectsIfChanged()
+    }
   }
 }
 
@@ -6207,6 +6322,9 @@ function showEmptyDetail(message = 'Select a workstream.') {
   terminalResumeMenu.hidePopover()
   selectedProjectId = null
   currentDetail = null
+  changeVisit = null
+  changeSessionDigest = { hasMessages: false }
+  changeSessionCount = 0
   resetReaderViewState()
   renderReadingList()
   renderReaderNotes()
@@ -6251,7 +6369,7 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     resetReaderViewState(projectId, lastReader)
     workstreamHandoff.open = false
     changeVisit = { workstreamId: projectId, ready: false }
-    changeSessionDetails = []
+    changeSessionDigest = { hasMessages: false }
     changeSessionCount = 0
     changeSessionLoad = 'loading'
     currentWorkstreamView = initialView ?? rememberedWorkstreamView(projectId)
@@ -6279,7 +6397,7 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     hudController?.updateState(hudStateByWorkstream.get(projectId) ?? null)
   }
   if (switchedWorkstreams && selectedProjectId) {
-    void window.gogoagent.projects.markViewed(selectedProjectId, activeTerminalId ?? undefined).catch(() => undefined)
+    markWorkstreamViewedIfNeeded(selectedProjectId, activeTerminalId)
   }
   const cachedDetail = !switchedWorkstreams && currentDetail
     ? currentDetail
@@ -6364,14 +6482,15 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     void loadWorkstreamContextPreview(currentDetail, selectionVersion)
     updateGlobalLaunchControls()
     if (!freshDetail.project.archivedAt) {
-      void window.gogoagent.projects.markViewed(projectId, activeTerminalId ?? undefined)
-        .then(({ view }) => {
+      markWorkstreamViewedIfNeeded(projectId, activeTerminalId, {
+        project: freshDetail.project,
+        onMarked: (view) => {
           if (selectedProjectId !== projectId) return
           freshDetail.project.view = view
           freshDetail.project.newSinceLastView = false
           syncProjectFromDetail(freshDetail.project)
-        })
-        .catch(() => undefined)
+        },
+      })
     }
   } catch (error) {
     if (selectionVersion !== projectSelectionVersion || selectedProjectId !== projectId) return
@@ -6749,12 +6868,6 @@ function renderTimelineOrderButton(enabled = (currentDetail?.sessions.length ?? 
   timelineOrderButton.setAttribute('aria-label', `Timeline order: ${currentLabel}. Click to show ${nextLabel}.`)
 }
 
-function clampText(text: string, max = 260) {
-  const normalized = text.replace(/\s+/g, ' ').trim()
-  if (normalized.length <= max) return normalized
-  return `${normalized.slice(0, max - 1).trim()}…`
-}
-
 function renderCandidatePills(candidates: ExtractionCandidate[]) {
   if (!candidates.length) return ''
   return `
@@ -6908,19 +7021,6 @@ function renderTimelineMessageGroup(
       </div>
     </article>
   `
-}
-
-function isTimelineNoiseMessage(message: SessionMessageRecord) {
-  const text = message.text.replace(/\s+/g, ' ').trim()
-  if (!text) return true
-  if (text === '[Request interrupted by user]') return true
-  if (/^\[(?:earlier|older) terminal (?:output|log) omitted/i.test(text)) return true
-  if (/^\[terminal log is empty\]/i.test(text)) return true
-  if (/^<local-command-(?:caveat|stdout|stderr)>/i.test(text)) return true
-  if (/^<command-name>.*<\/command-name>/i.test(text)) return true
-  if (/^gogoagent terminal log title\b/i.test(text)) return true
-  if (message.role === 'assistant' && /^login expired\s*[·.]\s*please run \/login\.?$/i.test(text)) return true
-  return false
 }
 
 function orderedTimelineMessages(messages: SessionMessageRecord[]) {
@@ -8437,10 +8537,9 @@ async function loadAllProjects(options: { preserveActiveDetail?: boolean } = {})
   const requestedArchived = showArchivedWorkstreams
   const version = ++projectsListVersion
   loadAllProjectsInFlight += 1
+  refreshProjectsQueued = false
   try {
-    pruneCache(projectDetailCache, PROJECT_DETAIL_CACHE_MS)
-    pruneCache(projectDocumentCache, PROJECT_DETAIL_CACHE_MS)
-    pruneCache(sessionDetailCache, SESSION_DETAIL_CACHE_MS)
+    pruneRendererCaches()
     const listedProjects = await window.gogoagent.projects.list({ archived: requestedArchived })
     if (version !== projectsListVersion || requestedArchived !== showArchivedWorkstreams) return
     lastProjectListFingerprint = `${requestedArchived ? 'archived' : 'active'}::` + listedProjects
@@ -9715,25 +9814,30 @@ updateGlobalLaunchControls()
 
 async function boot() {
   void loadHostSessionInfo()
-  if (await waitForSidecar()) {
-    void checkHealth()
-    void loadAutoDocumentSettings()
-    await syncWorkspaceUiStateFromSidecar(true)
-    await loadExistingTerminals()
-    await loadAllProjects()
-    const initial = window.gogoagent.system.initialWorkstream
-    if (initial && !selectedProjectId && projects.some(project => project.id === initial)) await selectProject(initial)
-    if (!projects.length && !showArchivedWorkstreams) setLauncherOpen(true)
-  } else {
-    renderEmpty(projectsList, 'Sidecar is not reachable yet. Click Reload after it starts.')
+  try {
+    if (await waitForSidecar()) {
+      await checkHealth()
+      void loadAutoDocumentSettings()
+      await syncWorkspaceUiStateFromSidecar(true)
+      await loadExistingTerminals()
+      await loadAllProjects()
+      const initial = window.gogoagent.system.initialWorkstream
+      if (initial && !selectedProjectId && projects.some(project => project.id === initial)) await selectProject(initial)
+      if (!projects.length && !showArchivedWorkstreams) setLauncherOpen(true)
+    } else {
+      healthPollTracker.markUnreachable()
+      renderEmpty(projectsList, 'Sidecar is not reachable yet. Click Reload after it starts.')
+    }
+  } finally {
+    window.setInterval(() => void checkHealth(), 3000)
   }
 }
 
 void boot()
-window.setInterval(() => void checkHealth(), 3000)
 window.setInterval(() => {
+  pruneRendererCaches()
   if (!document.hidden) void syncWorkspaceUiStateFromSidecar(!workspaceUiSyncedOnce)
-}, 30_000)
+}, CACHE_SWEEP_INTERVAL_MS)
 window.addEventListener('focus', () => {
   void syncWorkspaceUiStateFromSidecar(!workspaceUiSyncedOnce)
   refitActiveTerminalForDisplayChange()

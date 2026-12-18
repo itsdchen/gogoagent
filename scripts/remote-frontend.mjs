@@ -5,6 +5,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { ensureUiBuild } from './ensure-ui-build.mjs'
 
 const workspaceRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const desktopRoot = path.join(workspaceRoot, 'apps/desktop')
@@ -425,7 +426,7 @@ let healthProbeTimer = null
 
 try {
   if (!skipBuild) {
-    await run('corepack', ['pnpm', 'build:ui'], workspaceRoot)
+    await ensureUiBuild(workspaceRoot)
     if (stopping) throw new Error('Remote attachment was stopped.')
   }
 

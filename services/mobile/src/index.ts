@@ -1,5 +1,5 @@
 import http from 'node:http'
-import { randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -83,6 +83,19 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown, he
     ...headers,
   })
   res.end(JSON.stringify(payload))
+}
+
+function ifNoneMatchMatches(headerValue: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue
+  if (!raw) return false
+  for (const part of raw.split(',')) {
+    const token = part.trim()
+    if (!token) continue
+    if (token === '*') return true
+    const normalized = token.startsWith('W/') ? token.slice(2).trim() : token
+    if (normalized === etag) return true
+  }
+  return false
 }
 
 async function readJsonBody(req: http.IncomingMessage) {
@@ -372,7 +385,24 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
     const projects = (projectResponse as { projects?: unknown[] }).projects ?? []
     const attention = (attentionResponse as { items?: unknown[] }).items ?? []
     const terminals = (terminalResponse as { terminals?: unknown[] }).terminals ?? []
-    sendJson(res, 200, { projects, attention, terminals })
+    const body = JSON.stringify({ projects, attention, terminals })
+    const etag = `"${createHash('sha256').update(body).digest('base64url')}"`
+    if (ifNoneMatchMatches(req.headers['if-none-match'], etag)) {
+      securityHeaders(res)
+      res.writeHead(304, {
+        etag,
+        'cache-control': 'no-store',
+      })
+      res.end()
+      return
+    }
+    securityHeaders(res)
+    res.writeHead(200, {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      etag,
+    })
+    res.end(body)
     return
   }
 
@@ -429,7 +459,19 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   const logMatch = url.pathname.match(/^\/api\/terminals\/([^/]+)\/log$/)
   if (logMatch && req.method === 'GET') {
     const terminalId = decodeURIComponent(logMatch[1])
-    sendJson(res, 200, await sidecarJson(`/terminals/${encodeURIComponent(terminalId)}/log?maxBytes=262144`))
+    const requestedMaxBytes = Number(url.searchParams.get('maxBytes'))
+    const maxBytes = Number.isInteger(requestedMaxBytes) && requestedMaxBytes > 0
+      ? Math.min(requestedMaxBytes, 262_144)
+      : 262_144
+    const params = new URLSearchParams({ maxBytes: String(maxBytes) })
+    const offsetParam = url.searchParams.get('offset')
+    if (offsetParam !== null && offsetParam !== '') {
+      const parsedOffset = Number(offsetParam)
+      params.set('offset', Number.isInteger(parsedOffset) && parsedOffset >= 0 ? String(parsedOffset) : '-1')
+    }
+    const logIdParam = url.searchParams.get('logId')?.trim()
+    if (logIdParam) params.set('logId', logIdParam.slice(0, 256))
+    sendJson(res, 200, await sidecarJson(`/terminals/${encodeURIComponent(terminalId)}/log?${params.toString()}`))
     return
   }
 

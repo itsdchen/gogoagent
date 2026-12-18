@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sidecarModule = path.join(root, 'services/sidecar/dist/services/sidecar/src/lib/workstreamFiles.js')
 const rendererModule = path.join(root, 'apps/desktop/dist/renderer/markdownReader.js')
-const { extractTerminalMarkdownPaths, listWorkstreamReadableFiles, readWorkstreamTextFile } = await import(pathToFileURL(sidecarModule).href)
+const { extractTerminalMarkdownPaths, listWorkstreamReadableFiles, listWorkstreamReadableFilesWithMeta, readWorkstreamTextFile } = await import(pathToFileURL(sidecarModule).href)
 const { renderMarkdownReader } = await import(pathToFileURL(rendererModule).href)
 const base = await mkdtemp(path.join(os.tmpdir(), 'gogoagent-reader-'))
 
@@ -110,6 +110,83 @@ try {
   assert.ok(!names.includes('walkthrough.md.resolved'), 'must skip AGY resolved backups')
   assert.ok(names.indexOf('walkthrough.md') < names.indexOf('code.ts'), 'markdown docs should sort ahead of plain code files')
   assert.ok(names.indexOf('report.html') < names.indexOf('code.ts'), 'HTML docs should sort ahead of plain code files')
+
+  // Large untracked dataset (>512 KiB git status output): streaming must find a late README,
+  // handle renames, exclude sensitive paths, and stay bounded.
+  const largeRepo = path.join(base, 'large-dataset-repo')
+  const datasetDir = path.join(largeRepo, 'datasets', 'batch')
+  await mkdir(datasetDir, { recursive: true })
+  execFileSync('git', ['init', '-q'], { cwd: largeRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: largeRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: largeRepo })
+  await writeFile(path.join(largeRepo, 'old-guide.md'), '# Guide\n')
+  execFileSync('git', ['add', 'old-guide.md'], { cwd: largeRepo })
+  execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: largeRepo })
+  execFileSync('git', ['mv', 'old-guide.md', 'renamed-guide.md'], { cwd: largeRepo })
+  // Create 20,000 untracked CSV files so `git status -z -uall` exceeds 512 KiB (~700 KiB+).
+  for (let batch = 0; batch < 200; batch += 1) {
+    await Promise.all(Array.from({ length: 100 }, (_, offset) => {
+      const idx = batch * 100 + offset
+      return writeFile(path.join(datasetDir, `row_${String(idx).padStart(5, '0')}_sample_data.csv`), 'a,b\n1,2\n')
+    }))
+  }
+  await writeFile(path.join(largeRepo, 'zzz-README.md'), '# Late README\n')
+  await writeFile(path.join(largeRepo, '.env'), 'SECRET=1\n')
+  const largeScan = await listWorkstreamReadableFilesWithMeta({ workstreamRoot: largeRepo, gitStatusTimeoutMs: 10_000 })
+  const largeNames = largeScan.files.map((file) => file.name)
+  assert.equal(largeScan.partial, false, 'full streamed scan should complete without truncation')
+  assert.ok(largeNames.includes('zzz-README.md'), 'late README beyond 512 KiB git status output must appear')
+  assert.ok(largeNames.includes('renamed-guide.md'), 'renamed markdown doc must be preserved')
+  assert.ok(!largeNames.includes('old-guide.md'), 'original path of renamed file must not appear')
+  assert.ok(!largeNames.includes('.env'), 'sensitive .env file must stay excluded')
+
+  // Timeout regression: a git process that ignores SIGTERM must still be SIGKILLed
+  // while returning partial: true with any already-streamed usable suggestions.
+  const stubBinDir = path.join(base, 'stub-bin')
+  const stubRepo = path.join(base, 'stub-timeout-repo')
+  const pidFile = path.join(base, 'stub-git.pid')
+  await mkdir(stubBinDir, { recursive: true })
+  await mkdir(stubRepo, { recursive: true })
+  await writeFile(path.join(stubRepo, 'partial-doc.md'), '# Partial doc\n')
+  const stubGitPath = path.join(stubBinDir, 'git')
+  await writeFile(stubGitPath, `#!${process.execPath}
+const fs = require('node:fs')
+process.on('SIGTERM', () => {})
+fs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid), 'utf8')
+process.stdout.write('?? partial-doc.md\\0')
+setInterval(() => {}, 1000)
+`, 'utf8')
+  await chmod(stubGitPath, 0o755)
+  const originalPath = process.env.PATH ?? ''
+  process.env.PATH = `${stubBinDir}${path.delimiter}${originalPath}`
+  let stubPid = 0
+  try {
+    const partialScan = await listWorkstreamReadableFilesWithMeta({
+      workstreamRoot: stubRepo,
+      gitStatusTimeoutMs: 120,
+    })
+    assert.equal(partialScan.partial, true, 'timed-out git status must return partial: true')
+    assert.ok(partialScan.files.some((file) => file.name === 'partial-doc.md'), 'partial scan must retain streamed suggestions')
+    stubPid = Number((await readFile(pidFile, 'utf8')).trim())
+    assert.ok(Number.isInteger(stubPid) && stubPid > 0, 'stub git should have recorded its pid')
+    const killDeadline = Date.now() + 1500
+    let alive = true
+    while (Date.now() < killDeadline) {
+      try {
+        process.kill(stubPid, 0)
+        await new Promise((resolve) => setTimeout(resolve, 50))
+      } catch {
+        alive = false
+        break
+      }
+    }
+    assert.equal(alive, false, 'SIGTERM-ignoring git child must be terminated by SIGKILL fallback')
+  } finally {
+    process.env.PATH = originalPath
+    if (stubPid > 0) {
+      try { process.kill(stubPid, 'SIGKILL') } catch { /* already dead */ }
+    }
+  }
 
   process.stdout.write('Workstream file reader smoke passed.\n')
 } finally {

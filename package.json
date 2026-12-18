@@ -6,7 +6,7 @@
   "packageManager": "pnpm@10.6.0",
   "scripts": {
     "build": "corepack pnpm -r build",
-    "build:ui": "corepack pnpm --filter @gogoagent/mobile build && corepack pnpm --filter @gogoagent/desktop build",
+    "build:ui": "node scripts/ensure-ui-build.mjs --force",
     "dev": "corepack pnpm --filter @gogoagent/desktop dev",
     "lint": "corepack pnpm -r lint",
     "mobile": "corepack pnpm --filter @gogoagent/mobile build && corepack pnpm --filter @gogoagent/mobile start",
@@ -27,6 +27,7 @@
     "test:mobile": "corepack pnpm --filter @gogoagent/mobile build && node scripts/mobile-smoke.mjs",
     "test:mobile-lifecycle": "corepack pnpm --filter @gogoagent/mobile build && corepack pnpm --filter @gogoagent/sidecar build && node scripts/mobile-lifecycle-smoke.mjs",
     "test:mobile-workspace": "node scripts/mobile-workspace-smoke.mjs",
+    "test:performance": "corepack pnpm build:ui && corepack pnpm --filter @gogoagent/sidecar build && node scripts/performance-smoke.mjs",
     "typecheck": "corepack pnpm --filter @gogoagent/shared build && corepack pnpm --filter @gogoagent/shared typecheck && corepack pnpm --filter @gogoagent/sidecar typecheck && corepack pnpm --filter @gogoagent/desktop typecheck && corepack pnpm --filter @gogoagent/mobile typecheck"
   },
   "pnpm": {
