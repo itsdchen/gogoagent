@@ -22,7 +22,10 @@ import type {
   WorkstreamChatResponse,
   WorkstreamDocumentSections,
   WorkLocationRecord,
+  WorkstreamImageFile,
+  WorkstreamOverviewExcerpts,
   WorkstreamReadableFile,
+  WorkstreamReaderFile,
   WorkstreamSupervisorHudState,
   WorkstreamTextFile,
   WorkspaceUiState,
@@ -78,6 +81,7 @@ type IconName =
   | 'clipboard-paste'
   | 'code-2'
   | 'copy'
+  | 'external-link'
   | 'folder'
   | 'folder-input'
   | 'lightbulb'
@@ -110,6 +114,7 @@ const ICON_PATHS: Record<IconName, string> = {
   'clipboard-paste': '<path d="M15 2H9a1 1 0 0 0-1 1v2h8V3a1 1 0 0 0-1-1z"></path><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h6"></path><path d="M16 4h2a2 2 0 0 1 2 2v7"></path><path d="M21 18h-8"></path><path d="m17 14 4 4-4 4"></path>',
   'code-2': '<path d="m18 16 4-4-4-4"></path><path d="m6 8-4 4 4 4"></path><path d="m14.5 4-5 16"></path>',
   copy: '<rect width="14" height="14" x="8" y="8" rx="2"></rect><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>',
+  'external-link': '<path d="M15 3h6v6M10 14 21 3M10 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"></path>',
   folder: '<path d="M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"></path>',
   'folder-input': '<path d="M2 6.5V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.7.9l.8 1.2a2 2 0 0 0 1.7.9H20a2 2 0 0 1 2 2v2"></path><path d="M2 13v5a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-5"></path><path d="M12 10v8"></path><path d="m9 15 3 3 3-3"></path>',
   lightbulb: '<path d="M15 14c.2-1 .7-1.7 1.5-2.5A5 5 0 1 0 7.5 11.5C8.3 12.3 8.8 13 9 14"></path><path d="M9 18h6"></path><path d="M10 22h4"></path><path d="M10 18a2 2 0 0 1-1-1.7V14h6v2.3a2 2 0 0 1-1 1.7"></path>',
@@ -192,6 +197,8 @@ const workstreamViewTabs = document.querySelector('#workstream-view-tabs') as HT
 const viewButtons = [...workstreamViewTabs.querySelectorAll<HTMLButtonElement>('.workstream-view-tab')]
 const workstreamActions = document.querySelector('.workstream-action-row') as HTMLElement
 const terminalLaunchControls = document.querySelector('#terminal-launch-controls') as HTMLElement
+const terminalEditor = document.querySelector('#terminal-editor') as HTMLButtonElement
+const terminalEditorMenu = document.querySelector('#terminal-editor-menu') as HTMLElement
 const workstreamsToggle = document.querySelector('#workstreams-toggle') as HTMLButtonElement
 const workstreamsToggleCount = document.querySelector('#workstreams-toggle-count') as HTMLElement
 const overviewChatToggle = document.querySelector('#overview-chat-toggle') as HTMLButtonElement
@@ -273,6 +280,7 @@ const fileReaderPath = document.querySelector('#file-reader-path') as HTMLInputE
 const fileReaderStatus = document.querySelector('#file-reader-status') as HTMLParagraphElement
 const fileReaderMeta = document.querySelector('#file-reader-meta') as HTMLSpanElement
 const fileReaderContent = document.querySelector('#file-reader-content') as HTMLDivElement
+const fileReaderImageSize = document.querySelector('#file-reader-image-size') as HTMLButtonElement
 const fileReaderHtmlMode = document.querySelector('#file-reader-html-mode') as HTMLButtonElement
 const fileReaderHtmlScripts = document.querySelector('#file-reader-html-scripts') as HTMLButtonElement
 const fileReaderRefresh = document.querySelector('#file-reader-refresh') as HTMLButtonElement
@@ -356,6 +364,7 @@ const refineStatus = document.querySelector('#refine-status') as HTMLElement
 const suggestTitleButton = document.querySelector('#suggest-title-button') as HTMLButtonElement
 const terminalFocusButton = document.querySelector('#terminal-focus-button') as HTMLButtonElement
 const footerStats = document.querySelector('#footer-stats') as HTMLElement
+const undoArchiveButton = document.querySelector('#undo-archive') as HTMLButtonElement
 const footerActivity = document.querySelector('#footer-activity') as HTMLElement
 
 const phoneToggle = document.querySelector('#phone-toggle') as HTMLButtonElement
@@ -466,6 +475,7 @@ let refinePollTimer: number | null = null
 let labelPollTimer: number | null = null
 let labelJobInFlight = false
 let showArchivedWorkstreams = false
+const pendingArchives = new Set<string>()
 const WORKSTREAM_PAGE_SIZE = 20
 const sidebarPages = { active: 1, archived: 1, directory: 1, search: 1 }
 let activeTranscript: TranscriptView | null = null
@@ -475,6 +485,7 @@ let loadAllProjectsInFlight = 0
 let activeRefineProjectId: string | null = null
 const projectDetailCache = new Map<string, CacheEntry<ProjectDetail>>()
 const projectDocumentCache = new Map<string, CacheEntry<WorkstreamDocument>>()
+const overviewExcerptsCache = new Map<string, CacheEntry<WorkstreamOverviewExcerpts>>()
 const sessionDetailCache = new BoundedSessionCache({
   ttlMs: 60_000,
   maxBytes: DEFAULT_SESSION_CACHE_MAX_BYTES,
@@ -645,7 +656,10 @@ let switcherOpenGeneration = 0
 const readerLastOpenByWorkstream = new Map<string, { path: string; terminalId: string | null }>()
 let readerWorkstreamId: string | null = null
 let readerTerminalId: string | null = null
-let readerFile: WorkstreamTextFile | null = null
+type ReaderImage = Omit<WorkstreamImageFile, 'base64'> & { image: HTMLImageElement; objectUrl?: string }
+type PreloadReaderImage = WorkstreamImageFile | (Omit<WorkstreamImageFile, 'base64'> & { bytes: Uint8Array })
+let readerFile: WorkstreamTextFile | ReaderImage | null = null
+let readerRestorePending = false
 let readerHtmlViewMode: 'preview' | 'source' = 'preview'
 let readerHtmlAllowScripts = true
 let readerSuggestedFiles: WorkstreamReadableFile[] = []
@@ -1214,7 +1228,7 @@ function resolveReaderHref(href: string, currentFilePath?: string) {
   const cleaned = selectedFilePath(href)
   if (!cleaned) return ''
   if (cleaned.startsWith('/') || cleaned.startsWith('~/') || cleaned === '~') return cleaned
-  if (currentFilePath && (cleaned.startsWith('./') || cleaned.startsWith('../') || !cleaned.includes('/'))) {
+  if (currentFilePath && (cleaned.startsWith('./') || cleaned.startsWith('../') || !cleaned.includes('/') || /\.(?:png|jpe?g|gif|webp|ico|bmp|avif)$/i.test(cleaned))) {
     const slash = Math.max(currentFilePath.lastIndexOf('/'), currentFilePath.lastIndexOf('\\'))
     if (slash > 0) {
       const baseDir = currentFilePath.slice(0, slash)
@@ -1534,10 +1548,10 @@ function readableFileSourceLabel(source: WorkstreamReadableFile['source']) {
 }
 
 function isReaderDocumentFile(file: Pick<WorkstreamReadableFile, 'kind' | 'path'>) {
-  return file.kind === 'markdown' || file.kind === 'html' || /\.html?$/i.test(file.path)
+  return file.kind === 'image' || file.kind === 'markdown' || isReaderHtmlFile(file)
 }
 
-function isReaderHtmlFile(file: Pick<WorkstreamTextFile, 'kind' | 'path'>) {
+function isReaderHtmlFile(file: Pick<WorkstreamReadableFile, 'kind' | 'path'>) {
   return file.kind === 'html' || /\.html?$/i.test(file.path)
 }
 
@@ -1552,7 +1566,7 @@ function renderQuickReadButton() {
   }
   terminalQuickReadButton.dataset.filePath = latestDoc.path
   const labelElement = terminalQuickReadButton.querySelector<HTMLElement>('.button-label')
-  if (labelElement) labelElement.textContent = `Read ${latestDoc.name}`
+  if (labelElement) labelElement.textContent = `${latestDoc.kind === 'image' ? 'View' : 'Read'} ${latestDoc.name}`
   terminalQuickReadButton.title = `Open ${latestDoc.displayPath} (${readableFileSourceLabel(latestDoc.source)} · ${fmtRelative(latestDoc.modifiedAt)}) in Reader.`
 }
 
@@ -1849,11 +1863,20 @@ function renderReadingList() {
   readerSavedList.innerHTML = rows
 }
 
+function disposeReaderFile(file: WorkstreamTextFile | ReaderImage | null) {
+  if (file?.kind === 'image' && file.objectUrl) {
+    URL.revokeObjectURL(file.objectUrl)
+    file.objectUrl = undefined
+  }
+}
+
 function resetReaderViewState(workstreamId: string | null = null, lastReader?: { path: string; terminalId: string | null }) {
   readerRequestVersion += 1
   readerWorkstreamId = workstreamId
   readerTerminalId = lastReader?.terminalId ?? null
+  disposeReaderFile(readerFile)
   readerFile = null
+  readerRestorePending = Boolean(lastReader)
   readerHtmlViewMode = 'preview'
   readerHtmlAllowScripts = false
   fileReaderContent.classList.remove('html-preview')
@@ -1873,7 +1896,9 @@ function resetReaderViewState(workstreamId: string | null = null, lastReader?: {
   readingListOpen = false
 }
 
-function updateReaderHtmlControls() {
+function updateReaderPreviewControls() {
+  fileReaderImageSize.classList.toggle('hidden', readerFile?.kind !== 'image')
+  if (readerFile?.kind !== 'image') fileReaderImageSize.onclick = null
   const isHtml = Boolean(readerFile && isReaderHtmlFile(readerFile))
   fileReaderHtmlMode.classList.toggle('hidden', !isHtml)
   fileReaderHtmlScripts.classList.toggle('hidden', !isHtml || readerHtmlViewMode !== 'preview')
@@ -1885,15 +1910,98 @@ function updateReaderHtmlControls() {
 
 let readerHtmlPreviewVersion = 0
 
+async function prepareReaderImage(input: PreloadReaderImage): Promise<ReaderImage> {
+  const image = new Image()
+  image.alt = input.path.split(/[\\/]/).pop() || 'Image preview'
+  image.draggable = false
+  image.decoding = 'async'
+  let objectUrl: string | undefined
+  let src: string
+  if ('bytes' in input && input.bytes instanceof Uint8Array) {
+    const copy = new Uint8Array(input.bytes.byteLength)
+    copy.set(input.bytes)
+    const blob = new Blob([copy], { type: input.mimeType })
+    objectUrl = URL.createObjectURL(blob)
+    src = objectUrl
+  } else {
+    src = `data:${input.mimeType};base64,${'base64' in input ? input.base64 : ''}`
+  }
+  try {
+    // Validate the image before replacing a working preview. Never navigate to the file.
+    await new Promise<void>((resolve, reject) => {
+      image.onload = () => resolve()
+      image.onerror = () => reject(new Error('Could not display this image. Check the file and try again.'))
+      image.src = src
+    })
+    if (image.naturalWidth <= 0 || image.naturalHeight <= 0) {
+      throw new Error('Could not display this image. Check the file and try again.')
+    }
+    if (image.naturalWidth * image.naturalHeight > 40_000_000) {
+      throw new Error('This image is too large to preview (40 megapixel limit).')
+    }
+    await image.decode().catch(() => { throw new Error('Could not decode this image.') })
+    return {
+      kind: 'image',
+      path: input.path,
+      size: input.size,
+      modifiedAt: input.modifiedAt,
+      mimeType: input.mimeType,
+      image,
+      objectUrl,
+    }
+  } catch (error) {
+    if (objectUrl) URL.revokeObjectURL(objectUrl)
+    throw error
+  }
+}
+
+function renderReaderImage(image: HTMLImageElement) {
+  const viewport = document.createElement('div')
+  viewport.className = 'reader-image'
+  image.style.setProperty('--image-ratio', String(image.naturalWidth / image.naturalHeight))
+  const toggle = (x = 0.5, y = 0.5) => {
+    const actual = viewport.classList.toggle('actual-size')
+    viewport.tabIndex = actual ? 0 : -1
+    fileReaderImageSize.textContent = actual ? 'Fit to window' : 'Actual size'
+    image.title = fileReaderImageSize.textContent
+    // Zoom around the clicked point, or the center for keyboard and toolbar use.
+    viewport.scrollLeft = actual ? image.clientWidth * x - viewport.clientWidth / 2 : 0
+    viewport.scrollTop = actual ? image.clientHeight * y - viewport.clientHeight / 2 : 0
+  }
+  fileReaderImageSize.textContent = image.title = 'Actual size'
+  fileReaderImageSize.onclick = () => toggle()
+  image.onclick = event => {
+    const x = image.clientWidth > 0 ? event.offsetX / image.clientWidth : 0.5
+    const y = image.clientHeight > 0 ? event.offsetY / image.clientHeight : 0.5
+    toggle(x, y)
+  }
+  viewport.append(image)
+  fileReaderContent.replaceChildren(viewport)
+}
+
+function fitReaderImage() {
+  const viewport = readerFile?.kind === 'image' ? readerFile.image.parentElement : null
+  if (!viewport?.offsetWidth) return
+  // Allow for the header, wrapped toolbar and saved files above the image.
+  const top = viewport.getBoundingClientRect().top + viewScroller().scrollTop
+  viewport.style.setProperty('--preview-top', Math.ceil(top) + 'px')
+}
+
+new ResizeObserver(() => {
+  if (readerFile?.kind === 'image') requestAnimationFrame(fitReaderImage)
+}).observe(fileReaderView)
+
 function renderCurrentReaderFile() {
   const file = readerFile
-  updateReaderHtmlControls()
+  updateReaderPreviewControls()
   if (!file) {
     fileReaderContent.classList.remove('html-preview')
     return
   }
-  const isHtml = isReaderHtmlFile(file)
-  if (isHtml && readerHtmlViewMode === 'preview') {
+  if (file.kind === 'image') {
+    fileReaderContent.classList.remove('html-preview')
+    renderReaderImage(file.image)
+  } else if (isReaderHtmlFile(file) && readerHtmlViewMode === 'preview') {
     const previewVersion = ++readerHtmlPreviewVersion
     fileReaderContent.classList.add('html-preview')
     const shell = document.createElement('div')
@@ -1934,7 +2042,7 @@ function renderCurrentReaderFile() {
 function updateReaderKeepButton() {
   const file = readerFile
   const workstreamId = readerWorkstreamId
-  updateReaderHtmlControls()
+  updateReaderPreviewControls()
   fileReaderRefresh.classList.toggle('hidden', !file)
   fileReaderKeep.classList.toggle('hidden', !file || !workstreamId)
   if (!file || !workstreamId) return
@@ -1954,7 +2062,8 @@ function setReaderPathOpen(open: boolean, focus = false) {
   }
 }
 
-async function readReaderPath(restoring = false) {
+async function readReaderPath(restoring = false, fallbackPath?: string) {
+  readerRestorePending = false
   const version = ++readerRequestVersion
   const workstreamId = readerWorkstreamId
   const filePath = fileReaderPath.value
@@ -1965,17 +2074,37 @@ async function readReaderPath(restoring = false) {
     return
   }
   try {
-    const file = await window.gogoagent.workstreams.readTextFile(workstreamId, filePath, readerTerminalId ?? undefined)
+    let result: Awaited<ReturnType<typeof window.gogoagent.workstreams.readFile>>
+    try {
+      result = await window.gogoagent.workstreams.readFile(workstreamId, filePath, readerTerminalId ?? undefined)
+    } catch (error) {
+      if (
+        fallbackPath
+        && fallbackPath !== filePath
+        && /file not found/i.test((error as Error).message)
+      ) {
+        result = await window.gogoagent.workstreams.readFile(workstreamId, fallbackPath, readerTerminalId ?? undefined)
+      } else {
+        throw error
+      }
+    }
     if (version !== readerRequestVersion || workstreamId !== selectedProjectId) return
+    const file = result.kind === 'image' ? await prepareReaderImage(result) : result
+    if (version !== readerRequestVersion || workstreamId !== selectedProjectId) {
+      disposeReaderFile(file)
+      return
+    }
     if (previousFile?.path !== file.path) {
       readerHtmlViewMode = 'preview'
       readerHtmlAllowScripts = false
     }
+    disposeReaderFile(previousFile)
     readerFile = file
     readerLastOpenByWorkstream.set(workstreamId, { path: file.path, terminalId: readerTerminalId })
     fileReaderPath.value = file.path
     fileReaderTitle.textContent = file.path.split(/[\\/]/).pop() || file.path
-    fileReaderMeta.textContent = `${fmtBytes(file.size)} · modified ${fmtRelative(file.modifiedAt)}`
+    const dimensions = file.kind === 'image' ? `${file.image.naturalWidth} × ${file.image.naturalHeight} px · ` : ''
+    fileReaderMeta.textContent = `${dimensions}${fmtBytes(file.size)} · modified ${fmtRelative(file.modifiedAt)}`
     renderCurrentReaderFile()
     if (!restoring) viewScrollPositions.delete('reader:' + workstreamId)
     fileReaderStatus.textContent = ''
@@ -1983,6 +2112,7 @@ async function readReaderPath(restoring = false) {
     setReaderPathOpen(false)
     readerRecentFiles.open = false
     renderRecentReadableFiles()
+    if (file.kind === 'image') fitReaderImage()
     if (currentWorkstreamView === 'reader') {
       if (restoring) finishViewScroll(true)
       else {
@@ -1998,7 +2128,7 @@ async function readReaderPath(restoring = false) {
   }
 }
 
-async function openFileReader(filePath: string, workstreamId: string | null, terminalId: string | null = null) {
+async function openFileReader(filePath: string, workstreamId: string | null, terminalId: string | null = null, fallbackPath?: string) {
   if (!workstreamId) {
     setAppNotice('Attach this terminal to a workstream to read its files here.')
     return
@@ -2006,6 +2136,7 @@ async function openFileReader(filePath: string, workstreamId: string | null, ter
   if (selectedProjectId !== workstreamId) await selectProject(workstreamId, 'reader')
   if (selectedProjectId !== workstreamId) return
   readerWorkstreamId = workstreamId
+  readerRestorePending = false
   if (filePath.trim()) {
     readerTerminalId = terminalId
     fileReaderPath.value = filePath
@@ -2013,7 +2144,7 @@ async function openFileReader(filePath: string, workstreamId: string | null, ter
   setWorkstreamView('reader')
   if (filePath.trim()) {
     setReaderPathOpen(!readerFile)
-    void readReaderPath()
+    void readReaderPath(false, fallbackPath)
   } else {
     fileReaderStatus.textContent = ''
     setReaderPathOpen(true, true)
@@ -2038,7 +2169,7 @@ function selectedFilePath(selection: string) {
   return firstLine
 }
 
-const TERMINAL_LINK_PATTERN = /(?:file:\/\/\/[^\s"'`<>()[\]]+|(?:~\/|\/|\.\.?\/)[A-Za-z0-9._@\-/]+\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?|[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)+\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?|\b[A-Za-z0-9._-]+\.(?:md|markdown|mdown|html?)(?::\d+(?::\d+)?)?)/gi
+const TERMINAL_LINK_PATTERN = /(?:file:\/\/\/[^\s"'`<>()[\]]+|(?:~\/|\/|\.\.?\/)[A-Za-z0-9._@\-/]+\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?|[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)+\.[A-Za-z0-9]{1,12}(?::\d+(?::\d+)?)?|\b[A-Za-z0-9._-]+\.(?:md|markdown|mdown|html?|png|jpe?g|gif|webp|ico|bmp|avif)(?::\d+(?::\d+)?)?)/gi
 
 function registerTerminalFileLinkProvider(
   terminal: InstanceType<typeof window.Terminal>,
@@ -2312,6 +2443,7 @@ function pruneCache<T>(cache: Map<string, CacheEntry<T>>, ttlMs: number) {
 function pruneRendererCaches() {
   pruneCache(projectDetailCache, PROJECT_DETAIL_CACHE_MS)
   pruneCache(projectDocumentCache, PROJECT_DETAIL_CACHE_MS)
+  pruneCache(overviewExcerptsCache, SESSION_DETAIL_CACHE_MS)
   sessionDetailCache.pruneExpired()
   sessionDigestSummaryCache.pruneExpired()
 }
@@ -2690,6 +2822,60 @@ function renderWorkstreamChanges(detail: ProjectDetail) {
     changeSessionLoad === 'error' ? 'Some recent session excerpts could not be loaded.' : '',
     changeSessionLoad !== 'loading' && changeSessionCount > 4 ? `Checked excerpts from up to 4 of ${changeSessionCount} ${baseline ? 'updated' : 'recorded'} sessions. Open Activity for the full history.` : '',
   ].filter(Boolean).join(' ')
+}
+
+function overviewExcerptsCacheKey(detail: ProjectDetail, baseline?: string) {
+  const sessionKey = detail.sessions
+    .slice()
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .slice(0, 6)
+    .map((session) => `${session.id}:${session.updatedAt}`)
+    .join('|')
+  return `${detail.project.id}::${baseline ?? ''}::${sessionKey}`
+}
+
+async function loadWorkstreamOverviewExcerpts(detail: ProjectDetail, selectionVersion: number) {
+  const baseline = changeVisit?.workstreamId === detail.project.id ? changeVisit.previousViewedAt : undefined
+  const cacheKey = overviewExcerptsCacheKey(detail, baseline)
+  const cached = getCachedValue(overviewExcerptsCache, cacheKey, SESSION_DETAIL_CACHE_MS)
+  if (cached) {
+    for (const summary of cached.summaries) sessionDigestSummaryCache.set(summary.sessionId, summary)
+    contextPreviewLoadedIds.add(detail.project.id)
+    contextPreviewFailedIds.delete(detail.project.id)
+    changeSessionDigest = cached.changes
+    changeSessionCount = cached.changeSessionCount
+    changeSessionLoad = 'loaded'
+    renderWorkstreamDigest(detail)
+    return
+  }
+
+  changeSessionDigest = { hasMessages: false }
+  changeSessionLoad = 'loading'
+  renderWorkstreamChanges(detail)
+
+  try {
+    const excerpts = await window.gogoagent.workstreams.getOverviewExcerpts(detail.project.id, baseline)
+    if (selectionVersion !== projectSelectionVersion || currentDetail?.project.id !== detail.project.id) return
+    setCachedValue(overviewExcerptsCache, cacheKey, excerpts)
+    for (const summary of excerpts.summaries) sessionDigestSummaryCache.set(summary.sessionId, summary)
+    contextPreviewLoadedIds.add(detail.project.id)
+    contextPreviewFailedIds.delete(detail.project.id)
+    changeSessionDigest = excerpts.changes
+    changeSessionCount = excerpts.changeSessionCount
+    changeSessionLoad = 'loaded'
+    renderWorkstreamDigest(currentDetail)
+  } catch (error) {
+    if (selectionVersion !== projectSelectionVersion || currentDetail?.project.id !== detail.project.id) return
+    if (/ -> 404\b/.test((error as Error).message)) {
+      void loadWorkstreamChanges(detail, selectionVersion)
+      void loadWorkstreamContextPreview(detail, selectionVersion)
+      return
+    }
+    contextPreviewLoadedIds.add(detail.project.id)
+    contextPreviewFailedIds.add(detail.project.id)
+    changeSessionLoad = 'error'
+    renderWorkstreamDigest(currentDetail)
+  }
 }
 
 async function loadWorkstreamChanges(detail: ProjectDetail, selectionVersion: number) {
@@ -5230,6 +5416,7 @@ async function createTerminal(kind: TerminalKind, selectedNativeSessionId?: stri
 }
 
 function showDraftWorkstream(view?: TerminalView) {
+  closeTerminalMenus()
   rememberViewScroll()
   projectSelectionVersion++
   detailRoot.classList.remove('awaiting-detail')
@@ -5929,33 +6116,34 @@ function togglePinnedWorkstream(projectId: string) {
   } else {
     pinnedWorkstreamIds.add(projectId)
   }
+  savePinnedWorkstreams()
+}
+
+function savePinnedWorkstreams() {
   saveStringSet(PINNED_WORKSTREAMS_STORAGE_KEY, pinnedWorkstreamIds)
   void pushWorkspaceUiPatch({ pinnedWorkstreamIds: [...pinnedWorkstreamIds] })
   projects = sortProjectsByActivity(projects)
   renderProjectsList()
 }
 
-function movePinnedWorkstream(projectId: string, direction: -1 | 1, focus: 'card' | 'button' | 'none' = 'button', candidates?: string[]) {
-  const peers = projects.filter(project => pinnedWorkstreamIds.has(project.id)
-    && liveSince.has(project.id) === liveSince.has(projectId))
-  const visiblePinned = peers.filter(project => candidates
-    ? candidates.includes(project.id) : projectRows.has(`card:${project.id}`)).map(project => project.id)
-  const index = visiblePinned.indexOf(projectId)
-  const neighborId = visiblePinned[index + direction]
-  if (index < 0 || !neighborId) return
+function movePinnedWorkstream(projectId: string, destination: -1 | 1 | string, candidates?: string[]) {
   const order = [...pinnedWorkstreamIds]
-  const a = order.indexOf(projectId)
-  const b = order.indexOf(neighborId)
-  ;[order[a], order[b]] = [order[b], order[a]]
+  // Only shift visible peers. Hidden pins and the other activity group keep their slots.
+  const slots = order.flatMap((id, index) => {
+    const visible = candidates ? candidates.includes(id) : projectRows.has(`card:${id}`)
+    return visible && liveSince.has(id) === liveSince.has(projectId) ? [index] : []
+  })
+  const peers = slots.map(index => order[index])
+  const from = peers.indexOf(projectId)
+  const to = typeof destination === 'string' ? peers.indexOf(destination) : from + destination
+  if (from < 0 || to < 0 || to >= peers.length || from === to) return
+  peers.splice(from, 1)
+  peers.splice(to, 0, projectId)
+  slots.forEach((slot, index) => { order[slot] = peers[index] })
   pinnedWorkstreamIds.clear()
   order.forEach((id) => pinnedWorkstreamIds.add(id))
-  saveStringSet(PINNED_WORKSTREAMS_STORAGE_KEY, pinnedWorkstreamIds)
-  void pushWorkspaceUiPatch({ pinnedWorkstreamIds: [...pinnedWorkstreamIds] })
-  projects = sortProjectsByActivity(projects)
-  renderProjectsList()
-  const card = projectRows.get(`card:${projectId}`)?.node
-  if (focus === 'card') card?.focus()
-  else if (focus === 'button') (card?.querySelector<HTMLButtonElement>(`button[data-move-direction="${direction}"]:enabled`) ?? card)?.focus()
+  savePinnedWorkstreams()
+  if (!candidates && typeof destination === 'number') projectRows.get(`card:${projectId}`)?.node.focus()
 }
 
 function renderArchivedToggle() {
@@ -6045,7 +6233,7 @@ async function refreshWaitingQuestions() {
   }
 }
 
-function editingMovingProject(ids: string[]) {
+function editingAnyProject(ids: string[]) {
   return selectedProjectId && ids.includes(selectedProjectId) &&
     (stateEditing || documentEditing || !renameInput.classList.contains('hidden'))
 }
@@ -6054,17 +6242,19 @@ const projectMoves = setupProjectMoves({
   find: id => projects.find(project => project.id === id),
   launch: (project, branch) => launchHere(project.repoRoot, branch ? project : undefined),
   related: showRelated,
+  canArchive: project => !liveTerminalIds(project).length && !pendingArchives.has(project.id),
+  archive: project => void toggleWorkstreamArchive(project, 'sidebar'),
   openLocal: id => { void selectProject(id) },
   refresh: ids => {
-    if (selectedProjectId && ids.includes(selectedProjectId) && !editingMovingProject(ids)) {
+    if (selectedProjectId && ids.includes(selectedProjectId) && !editingAnyProject(ids)) {
       showEmptyDetail('Project moved. Select a workstream to open it on the desktop.')
     } else {
-      if (editingMovingProject(ids)) setAppNotice('Editing the local copy. Changes made here stay on this machine.', { tone: 'info' })
+      if (editingAnyProject(ids)) setAppNotice('Editing the local copy. Changes made here stay on this machine.', { tone: 'info' })
       renderProjectsList()
     }
   },
   save: async ids => {
-    if (editingMovingProject(ids)) {
+    if (editingAnyProject(ids)) {
       throw new Error('Save your edits before moving this project.')
     }
     ids.forEach(id => flushPendingScratchpadSync(id))
@@ -6074,6 +6264,47 @@ const projectMoves = setupProjectMoves({
   bytes: fmtBytes,
   compact: compactPath,
 })
+
+let localEditorsAvailable = false
+
+function updateTerminalEditorVisibility(project: Project | null) {
+  const hidden = !localEditorsAvailable || !project || Boolean(projectMoves.label(project.id))
+  terminalEditor.classList.toggle('hidden', hidden)
+  if (hidden) terminalEditorMenu.hidePopover()
+}
+
+async function setupEditorActions() {
+  if (window.gogoagent.system.remote) return
+  const editors = await window.gogoagent.projects.listEditors()
+  if (!editors.length) return
+  localEditorsAvailable = true
+  const chooseEditor = editors.length > 1
+  if (chooseEditor) terminalEditor.popoverTargetElement = terminalEditorMenu
+  for (const editor of editors) {
+    const label = `Open in ${editor}`
+    const open = (id: string) => {
+      void window.gogoagent.projects.openInEditor(id, editor).catch(error => {
+        setAppNotice(`Could not open in ${editor}. ${error.message}`)
+      })
+    }
+    projectMoves.addEditorAction(label, open)
+    const button = chooseEditor ? document.createElement('button') : terminalEditor
+    if (chooseEditor) {
+      button.type = 'button'
+      button.textContent = editor
+      terminalEditorMenu.append(button)
+    } else {
+      button.title = label
+      button.setAttribute('aria-label', label)
+    }
+    button.onclick = () => {
+      if (chooseEditor) terminalEditorMenu.hidePopover()
+      if (selectedProjectId) open(selectedProjectId)
+    }
+  }
+  updateTerminalEditorVisibility(currentDetail?.project ?? (selectedProjectId ? projects.find(p => p.id === selectedProjectId) ?? null : null))
+}
+void setupEditorActions().catch(error => console.warn('Could not detect editors', error))
 
 const directoryFindings = setupDirectoryFindings({
   project: () => currentDetail?.project,
@@ -6105,6 +6336,59 @@ function reviewSelectedFinding(element: Element | null, fallback: string) {
 }
 
 let projectRows = new Map<string, { html: string; node: HTMLElement }>()
+let draggedPin: HTMLElement | null = null
+let pinDropTarget: HTMLElement | null = null
+
+function clearPinDropTarget() {
+  if (pinDropTarget) delete pinDropTarget.dataset.pinDrop
+  pinDropTarget = null
+}
+
+function endPinDrag() {
+  clearPinDropTarget()
+  draggedPin?.classList.remove('dragging')
+  draggedPin = null
+}
+
+projectsList.addEventListener('dragstart', event => {
+  const card = event.target
+  if (!(card instanceof HTMLElement) || !card.matches('.project-card[draggable="true"]') || !event.dataTransfer) return
+  draggedPin = card
+  card.classList.add('dragging')
+  card.addEventListener('dragend', endPinDrag, { once: true })
+  event.dataTransfer.effectAllowed = 'move'
+  // Keep the id, title and directory inside the renderer.
+  event.dataTransfer.setData('application/x-gogoagent-pin', 'move')
+})
+
+function previewPinDrop(event: DragEvent) {
+  if (!draggedPin || !event.dataTransfer) return
+  const target = event.target instanceof Element ? event.target.closest<HTMLElement>('.project-card[draggable="true"]') : null
+  if (target !== pinDropTarget) clearPinDropTarget()
+  if (!target || target === draggedPin || liveSince.has(target.dataset.projectId!) !== liveSince.has(draggedPin.dataset.projectId!)) return
+  event.preventDefault()
+  event.dataTransfer.dropEffect = 'move'
+  // Leave the rows in place until drop so the pointer stays over the intended target.
+  if (target === pinDropTarget) return
+  pinDropTarget = target
+  target.dataset.pinDrop = draggedPin.offsetTop < target.offsetTop ? 'after' : 'before'
+}
+
+projectsList.addEventListener('dragenter', previewPinDrop)
+projectsList.addEventListener('dragover', previewPinDrop)
+
+projectsList.addEventListener('dragleave', event => {
+  if (!(event.relatedTarget instanceof Node) || !projectsList.contains(event.relatedTarget)) clearPinDropTarget()
+})
+
+projectsList.addEventListener('drop', event => {
+  if (!draggedPin) return
+  event.preventDefault()
+  const from = draggedPin.dataset.projectId
+  const to = pinDropTarget?.dataset.projectId
+  endPinDrag()
+  if (from && to) movePinnedWorkstream(from, to)
+})
 
 function sidebarListScope() {
   if (projectsSearch.value.trim()) return 'search'
@@ -6136,9 +6420,8 @@ function renderProjectsList() {
   const limit = WORKSTREAM_PAGE_SIZE * sidebarPages[scope]
   const visible = filtered.slice(0, limit)
   const pinned = visible.filter(project => pinnedWorkstreamIds.has(project.id))
-  const livePins = pinned.filter(project => liveSince.has(project.id)).map(project => project.id)
-  const inactivePins = pinned.filter(project => !liveSince.has(project.id)).map(project => project.id)
-  const showOrderControls = !related && !projectsSearch.value.trim()
+  const livePins = pinned.filter(project => liveSince.has(project.id)).length
+  const inactivePins = pinned.length - livePins
 
   // Retain unchanged cards across syncs, searches and selection changes.
   const nextRows = new Map<string, { html: string; node: HTMLElement }>()
@@ -6162,8 +6445,7 @@ function renderProjectsList() {
     previousLive = live
     const selected = project.id === selectedProjectId ? ' selected' : ''
     const pinned = pinnedWorkstreamIds.has(project.id)
-    const visiblePinnedIds = live ? livePins : inactivePins
-    const pinnedIndex = pinned ? visiblePinnedIds.indexOf(project.id) : -1
+    const draggable = pinned && (live ? livePins : inactivePins) > 1 && scope !== 'directory' && scope !== 'search'
     const statusNote = workstreamStatusNote(project)
     const branch = project.branch && project.branch !== 'main' ? `<span class="project-branch"> · ${esc(project.branch)}</span>` : ''
     const waiting = projectNeedsInputTerminalIds(project)
@@ -6176,15 +6458,19 @@ function renderProjectsList() {
     const lastActive = fmtRelative(project.lastUpdatedAt)
     const pathLabel = pathBasename(project.repoRoot)
     const desktop = projectMoves.label(project.id)
+    const archiveAction = project.archivedAt ? 'Restore' : 'Archive'
     addRow(`card:${project.id}`, `
-      <div class="project-card${selected}${project.archivedAt ? ' archived' : ''}${pinned ? ' pinned' : ''}" data-project-id="${esc(project.id)}" role="button" tabindex="0" aria-label="${esc(project.name)}, ${status}${pinned ? ', pinned' : ''}, ${esc(project.repoRoot)}" title="Open ${esc(project.name)}. ${status}. Last active ${esc(lastActive)}. ${esc(project.repoRoot)}.">
+      <div class="project-card${selected}${project.archivedAt ? ' archived' : ''}${pinned ? ' pinned' : ''}" data-project-id="${esc(project.id)}" role="button" tabindex="0"
+        ${draggable ? 'draggable="true" aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"' : ''}
+        aria-label="${esc(project.name)}, ${status}${pinned ? ', pinned' : ''}, ${esc(project.repoRoot)}" title="Open ${esc(project.name)}. ${draggable ? 'Drag to reorder pins. ' : ''}${status}. Last active ${esc(lastActive)}. ${esc(project.repoRoot)}.">
         ${indicator}
         <span class="project-card-title-row">
           <span class="session-card-title">${esc(project.name)}</span>
           <span class="project-card-controls">
-            ${pinned && showOrderControls && visiblePinnedIds.length > 1 ? `
-              <button class="project-move-button icon-button secondary-button" type="button" data-move-project-id="${esc(project.id)}" data-move-direction="-1" title="Move pinned workstream up (Alt+↑ when focused)." aria-label="Move ${esc(project.name)} up" ${pinnedIndex === 0 ? 'disabled' : ''}>${iconMarkup('arrow-up')}</button>
-              <button class="project-move-button icon-button secondary-button" type="button" data-move-project-id="${esc(project.id)}" data-move-direction="1" title="Move pinned workstream down (Alt+↓ when focused)." aria-label="Move ${esc(project.name)} down" ${pinnedIndex === visiblePinnedIds.length - 1 ? 'disabled' : ''}>${iconMarkup('arrow-down')}</button>
+            ${!desktop && (!live || project.archivedAt) ? `
+              <button class="project-archive-button icon-button secondary-button" type="button" title="${archiveAction} workstream" aria-label="${archiveAction} ${esc(project.name)}" ${pendingArchives.has(project.id) ? 'disabled' : ''}>
+                ${iconMarkup(project.archivedAt ? 'archive-restore' : 'archive')}
+              </button>
             ` : ''}
             <button class="project-pin-button icon-button secondary-button${pinned ? ' pinned' : ''}" type="button" data-pin-project-id="${esc(project.id)}" title="${esc(pinTitle)}" aria-label="${esc(pinTitle)}" aria-pressed="${pinned ? 'true' : 'false'}">
               ${iconMarkup('pin')}
@@ -6220,11 +6506,13 @@ function renderProjectsList() {
     else cursor = cursor.nextElementSibling
   }
   projectRows = nextRows
+  if (draggedPin && !draggedPin.isConnected) endPinDrag()
+  if (pinDropTarget && !pinDropTarget.isConnected) clearPinDropTarget()
   // A status change can replace the card while someone is using the keyboard.
   if (focusedCard && focused && !focused.isConnected) {
     const card = projectRows.get(`card:${focusedCard.dataset.projectId}`)?.node
-    const action = ['.project-input-indicator', '.directory-link', '.project-pin-button',
-      '[data-move-direction="-1"]', '[data-move-direction="1"]'].find(selector => focused.matches(selector))
+    const action = ['.project-input-indicator', '.directory-link', '.project-pin-button', '.project-archive-button']
+      .find(selector => focused.matches(selector))
     const button = action ? card?.querySelector<HTMLButtonElement>(action + ':enabled') : undefined
     ;(button ?? card)?.focus({ preventScroll: true })
   }
@@ -6251,13 +6539,14 @@ projectsList.addEventListener('click', (event) => {
   else if (button.classList.contains('directory-link')) {
     const project = projects.find(p => p.id === id)
     if (project) showRelated(project)
+  } else if (button.classList.contains('project-archive-button')) {
+    const project = projects.find(p => p.id === id)
+    if (project) void toggleWorkstreamArchive(project, 'sidebar')
   } else if (button.dataset.pinProjectId) {
     togglePinnedWorkstream(id)
     const card = projectRows.get(`card:${id}`)?.node
     card?.querySelector<HTMLButtonElement>('.project-pin-button')?.focus({ preventScroll: true })
     card?.scrollIntoView({ block: 'nearest' })
-  } else if (button.dataset.moveProjectId) {
-    movePinnedWorkstream(id, button.dataset.moveDirection === '-1' ? -1 : 1)
   } else if (button.dataset.inputProjectId) {
     void jumpToNeedsInputTerminal(id, button.dataset.inputTerminalId || undefined)
   }
@@ -6269,7 +6558,7 @@ projectsList.addEventListener('keydown', (event) => {
   if (!id) return // Nested buttons handle Enter and Space natively.
   if (event.altKey && !event.ctrlKey && !event.metaKey && (event.key === 'ArrowUp' || event.key === 'ArrowDown')) {
     event.preventDefault()
-    if (!related && pinnedWorkstreamIds.has(id) && !projectsSearch.value.trim()) movePinnedWorkstream(id, event.key === 'ArrowUp' ? -1 : 1, 'card')
+    if (event.target.draggable) movePinnedWorkstream(id, event.key === 'ArrowUp' ? -1 : 1)
   } else if (event.key === 'Enter' || event.key === ' ') {
     event.preventDefault()
     if (!projectMoves.route(id)) void selectProject(id)
@@ -6313,13 +6602,19 @@ function syncProjectFromDetail(project: Project) {
   renderProjectsList()
 }
 
+function closeTerminalMenus() {
+  terminalTools.hidePopover()
+  terminalLaunchControls.hidePopover()
+  terminalResumeMenu.hidePopover()
+  terminalEditorMenu.hidePopover()
+}
+
 function showEmptyDetail(message = 'Select a workstream.') {
   rememberViewScroll()
   appShell.classList.remove('detail-selected', 'sidebar-open', 'terminal-focused')
   setKnowledgeOpen(false)
   detailActions.hidePopover()
-  terminalTools.hidePopover()
-  terminalResumeMenu.hidePopover()
+  closeTerminalMenus()
   selectedProjectId = null
   currentDetail = null
   changeVisit = null
@@ -6362,9 +6657,7 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
   setKnowledgeOpen(false)
   detailActions.hidePopover()
   if (switchedWorkstreams) {
-    terminalTools.hidePopover()
-    terminalLaunchControls.hidePopover()
-    terminalResumeMenu.hidePopover()
+    closeTerminalMenus()
     const lastReader = readerLastOpenByWorkstream.get(projectId)
     resetReaderViewState(projectId, lastReader)
     workstreamHandoff.open = false
@@ -6411,7 +6704,7 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
   renderReadingList()
   renderReaderNotes()
   renderRecentReadableFiles()
-  if (switchedWorkstreams && fileReaderPath.value) void readReaderPath(true)
+  if (readerRestorePending && currentWorkstreamView === 'reader') void readReaderPath(true)
   void loadWorkstreamReadableFiles(projectId)
   void refreshSupervisorHud(projectId)
   setStateEditing(false)
@@ -6477,9 +6770,8 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     renderDetail(currentDetail, switchedWorkstreams ? cachedDetail : null)
     renderOverviewChat()
     finishViewScroll()
-    void loadWorkstreamChanges(currentDetail, selectionVersion)
+    void loadWorkstreamOverviewExcerpts(currentDetail, selectionVersion)
     void loadInvestigations(projectId, selectionVersion)
-    void loadWorkstreamContextPreview(currentDetail, selectionVersion)
     updateGlobalLaunchControls()
     if (!freshDetail.project.archivedAt) {
       markWorkstreamViewedIfNeeded(projectId, activeTerminalId, {
@@ -6507,6 +6799,7 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
 
 function renderDetailMeta(project: Project) {
   detailNewHere.classList.toggle('hidden', !!project.archivedAt || !!projectMoves.label(project.id))
+  updateTerminalEditorVisibility(project)
   detailMeta.textContent = [
     compactPath(project.repoRoot),
     project.branch,
@@ -6528,11 +6821,7 @@ function renderTerminalFocusButton(project: Project | null) {
 }
 
 function renderViewTabs() {
-  if (currentWorkstreamView !== 'terminal') {
-    terminalLaunchControls.hidePopover()
-    terminalResumeMenu.hidePopover()
-    terminalTools.hidePopover()
-  }
+  if (currentWorkstreamView !== 'terminal') closeTerminalMenus()
   detailRoot.dataset.view = currentWorkstreamView
   for (const button of viewButtons) {
     button.setAttribute('aria-pressed', String(button.dataset.view === currentWorkstreamView))
@@ -6596,6 +6885,7 @@ function setWorkstreamView(view: WorkstreamView) {
     void directoryFindings.load(currentDetail?.project)
     if (selectedProjectId && !documentEditing) void loadWorkstreamDocument(selectedProjectId, projectSelectionVersion, true)
   } else if (view === 'reader') {
+    if (readerRestorePending) void readReaderPath(true)
     if (selectedProjectId) void loadWorkstreamReadableFiles(selectedProjectId)
     ;(fileReaderForm.classList.contains('hidden') ? fileReaderContent : fileReaderPath).focus({ preventScroll: true })
   } else if (view === 'terminal') {
@@ -6819,6 +7109,7 @@ function renderDetail(detail: ProjectDetail, previous?: ProjectDetail | null) {
   renderDetailMeta(project)
   applyTerminalFocus(project)
   archiveWorkstreamButton.innerHTML = project.archivedAt ? buttonContent('archive-restore', 'Restore') : buttonContent('archive', 'Archive')
+  archiveWorkstreamButton.disabled = pendingArchives.has(project.id)
   archiveWorkstreamButton.title = project.archivedAt
     ? 'Restore this workstream to the active list.'
     : 'Archive this workstream and hide it from the default list.'
@@ -7698,43 +7989,73 @@ async function saveWorkstreamName() {
   }
 }
 
-async function toggleWorkstreamArchive() {
-  if (!currentDetail) return
+let archiveUndoTimer: number | undefined
 
-  const project = currentDetail.project
-  const archived = Boolean(project.archivedAt)
-  archiveWorkstreamButton.disabled = true
-  renameStatus.textContent = archived ? 'Restoring workstream...' : 'Archiving workstream...'
+function showArchiveUndo(project?: Project) {
+  window.clearTimeout(archiveUndoTimer)
+  footerStats.classList.toggle('hidden', !!project)
+  undoArchiveButton.classList.toggle('hidden', !project)
+  undoArchiveButton.onclick = null
+  undoArchiveButton.dataset.projectId = project?.id ?? ''
+  if (!project) return
+  undoArchiveButton.title = `Restore ${project.name}`
+  undoArchiveButton.setAttribute('aria-label', `Undo archive of ${project.name}`)
+  undoArchiveButton.onclick = () => void toggleWorkstreamArchive(project, 'undo')
+  archiveUndoTimer = window.setTimeout(() => showArchiveUndo(), 8000)
+}
+
+async function toggleWorkstreamArchive(project: Project, source: 'sidebar' | 'detail' | 'undo') {
+  const { id } = project
+  const restoring = Boolean(project.archivedAt)
+  if (pendingArchives.has(id)) return
+  if (source === 'sidebar' && (projectMoves.label(id) || (!restoring && liveTerminalIds(project).length))) return
+  if (editingAnyProject([id])) {
+    setAppNotice('Save or cancel your edits first.', { tone: 'info' })
+    return
+  }
+
+  pendingArchives.add(id)
+  if (currentDetail?.project.id === id) archiveWorkstreamButton.disabled = true
+  renderProjectsList()
 
   try {
-    const response = archived
-      ? await window.gogoagent.workstreams.restore(project.id)
-      : await window.gogoagent.workstreams.archive(project.id)
+    const { project: updated } = restoring
+      ? await window.gogoagent.workstreams.restore(id)
+      : await window.gogoagent.workstreams.archive(id)
+    projectDetailCache.delete(id)
+    lastProjectListFingerprint = null
+    if (!restoring) showArchiveUndo(updated)
+    else if (undoArchiveButton.dataset.projectId === id) showArchiveUndo()
 
-    if (archived) {
-      selectedProjectId = null
-      currentDetail = null
-      showArchivedWorkstreams = false
-      projects = []
-      await loadAllProjects()
-      await selectProject(response.project.id)
+    // Only the detail menu's Restore action should open the restored workstream.
+    if (restoring && source === 'detail' && selectedProjectId === id && showArchivedWorkstreams) {
+      await toggleArchivedWorkstreams()
+      if (!selectedProjectId && !showArchivedWorkstreams) await selectProject(id)
       return
     }
 
-    projectDetailCache.delete(response.project.id)
-    if (currentDetail?.project.id === response.project.id) {
-      currentDetail = { ...currentDetail, project: response.project }
-      syncProjectFromDetail(response.project)
-      showEmptyDetail('Workstream archived.')
-    } else {
-      syncProjectFromDetail(response.project)
+    const row = projectRows.get(`card:${id}`)?.node
+    const index = row?.contains(document.activeElement) ? filterProjects().findIndex(p => p.id === id) : -1
+    syncProjectFromDetail(updated)
+    if (selectedProjectId === id && !projectBelongsInCurrentList(updated)) {
+      showEmptyDetail(restoring ? 'Workstream restored.' : 'Workstream archived.')
+    } else if (currentDetail?.project.id === id) {
+      // A shared finding can open an archived source from the active list.
+      currentDetail = { ...currentDetail, project: updated }
+      renderDetail(currentDetail)
     }
+    if (index >= 0) {
+      const cards = projectsList.querySelectorAll<HTMLElement>('.project-card')
+      ;(cards[index] ?? cards[index - 1] ?? projectsSearch).focus({ preventScroll: true })
+    }
+    // Supersede any list request started before the archive was saved.
+    if (loadAllProjectsInFlight || refreshProjectsInFlight) void loadAllProjects({ preserveActiveDetail: true })
   } catch (error) {
-    if (currentDetail?.project.id === project.id) {
-      renameStatus.textContent = `${archived ? 'Restore' : 'Archive'} failed: ${(error as Error).message}`
-    }
+    setAppNotice(`${restoring ? 'Restore' : 'Archive'} failed: ${(error as Error).message}`)
   } finally {
-    archiveWorkstreamButton.disabled = false
+    pendingArchives.delete(id)
+    if (currentDetail?.project.id === id) archiveWorkstreamButton.disabled = false
+    if (projectRows.has(`card:${id}`)) renderProjectsList()
   }
 }
 
@@ -8577,7 +8898,7 @@ async function loadAllProjects(options: { preserveActiveDetail?: boolean } = {})
               renderTouchedPaths(freshDetail.touchedPaths)
               if (previousSessionKey !== nextSessionKey) {
                 renderTimeline(freshDetail)
-                void loadWorkstreamChanges(freshDetail, targetSelectionVersion)
+                void loadWorkstreamOverviewExcerpts(freshDetail, targetSelectionVersion)
               }
             }).catch(() => undefined)
           }
@@ -8966,8 +9287,18 @@ fileReaderContent.addEventListener('click', (event) => {
   const fileLink = target.closest<HTMLButtonElement>('button[data-reader-href]')
   if (fileLink && selectedProjectId) {
     const href = fileLink.dataset.readerHref ?? ''
+    const cleaned = selectedFilePath(href)
     const resolved = resolveReaderHref(href, readerFile?.path)
-    if (resolved) void openFileReader(resolved, selectedProjectId, readerTerminalId)
+    const fallback = cleaned
+      && !cleaned.startsWith('/')
+      && !cleaned.startsWith('~/')
+      && !cleaned.startsWith('./')
+      && !cleaned.startsWith('../')
+      && cleaned.includes('/')
+      && cleaned !== resolved
+      ? cleaned
+      : undefined
+    if (resolved) void openFileReader(resolved, selectedProjectId, readerTerminalId, fallback)
     return
   }
   const sectionAction = target.closest<HTMLButtonElement>('button[data-reader-section-action]')
@@ -9121,7 +9452,7 @@ fileReaderPathToggle.addEventListener('click', () => {
 fileReaderView.addEventListener('keydown', (event) => {
   if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
   const target = event.target
-  if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) return
+  if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"], .reader-image')) return
   const scrollContent = contentRoot.scrollHeight > contentRoot.clientHeight + 1
   const step = 56
   const page = Math.max(step, Math.round((scrollContent ? contentRoot.clientHeight : window.innerHeight) * 0.85))
@@ -9226,7 +9557,9 @@ detailActions.addEventListener('click', event => {
 renameWorkstreamButton.addEventListener('click', startInlineRename)
 renameSaveButton.addEventListener('click', () => void saveWorkstreamName())
 renameCancelButton.addEventListener('click', () => cancelInlineRename())
-archiveWorkstreamButton.addEventListener('click', () => void toggleWorkstreamArchive())
+archiveWorkstreamButton.addEventListener('click', () => {
+  if (currentDetail) void toggleWorkstreamArchive(currentDetail.project, 'detail')
+})
 terminalFocusButton.addEventListener('click', () => toggleTerminalFocus())
 stateEditButton.addEventListener('click', editWorkstreamState)
 stateSaveButton.addEventListener('click', () => void saveWorkstreamState())
@@ -9319,7 +9652,7 @@ switcherQuery.addEventListener('keydown', (event) => {
         .filter((item): item is Extract<SwitcherTarget, { kind: 'workstream' }> => item.kind === 'workstream')
         .filter((item) => pinnedWorkstreamIds.has(item.id))
         .map((item) => item.id)
-      movePinnedWorkstream(target.id, event.key === 'ArrowUp' ? -1 : 1, 'none', visiblePinned)
+      movePinnedWorkstream(target.id, event.key === 'ArrowUp' ? -1 : 1, visiblePinned)
     } else {
       return
     }

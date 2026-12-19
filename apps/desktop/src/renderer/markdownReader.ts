@@ -33,7 +33,7 @@ function parseMarkdownLink(text: string, start: number): { label: string; target
       }
     }
   }
-  if (labelEnd <= start + 1 || text[labelEnd + 1] !== '(') return null
+  if (labelEnd < 0 || text[labelEnd + 1] !== '(') return null
   let parenDepth = 0
   let targetEnd = -1
   for (let index = labelEnd + 1; index < text.length; index += 1) {
@@ -70,10 +70,11 @@ function inline(text: string, depth = 0): string {
         continue
       }
     }
-    if (marker === '[') {
-      const link = parseMarkdownLink(text, index)
+    const image = marker === '!' && text[index + 1] === '['
+    if (marker === '[' || image) {
+      const link = parseMarkdownLink(text, image ? index + 1 : index)
       if (link) {
-        const renderedLabel = inline(link.label, depth + 1)
+        const renderedLabel = inline(link.label || (image ? 'View image' : 'Open link'), depth + 1)
         const normalizedTarget = link.target.replace(/[\u0000-\u0020]+/g, '')
         if (/^(?:javascript|data|vbscript):/i.test(normalizedTarget)) {
           result += renderedLabel

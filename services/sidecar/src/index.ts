@@ -26,7 +26,8 @@ import {
 } from './lib/parseTranscript.js'
 import { parseCodexTranscript, searchCodexTranscriptFile } from './lib/parseCodexTranscript.js'
 import { loadAgyConversationSessions, loadAgyWorkspaceResume } from './lib/agyConversations.js'
-import { extractTerminalMarkdownPaths, listWorkstreamReadableFilesWithMeta, readWorkstreamTextFile } from './lib/workstreamFiles.js'
+import { extractTerminalReaderPaths, listWorkstreamReadableFilesWithMeta, readWorkstreamFileRaw } from './lib/workstreamFiles.js'
+import { extractOverviewChangeDigest, extractOverviewSessionSummary } from './lib/overviewExcerpts.js'
 import { decisionPromptFromLog, decisionQuestion } from './lib/decisionPrompt.js'
 import { getAllAutoTitles } from './lib/autoTitleStore.js'
 import { getAllRefined, getRefinedForSession } from './lib/refineCache.js'
@@ -564,10 +565,24 @@ let scanInFlight: Promise<SnapshotGeneration> | null = null
 let scanInFlightSeq = -1
 let snapshotCache: SnapshotGeneration | null = null
 let snapshotInvalidationSeq = 0
+let mobileDashboardCache: { stateKey: string; etag: string; body: string } | null = null
 const deepCheckRouteReservations = new Set<string>()
 function invalidateSnapshotCache() {
   snapshotInvalidationSeq += 1
   snapshotCache = null
+}
+
+function ifNoneMatchMatches(headerValue: string | string[] | undefined, etag: string): boolean {
+  const raw = Array.isArray(headerValue) ? headerValue.join(',') : headerValue
+  if (!raw) return false
+  for (const part of raw.split(',')) {
+    const token = part.trim()
+    if (!token) continue
+    if (token === '*') return true
+    const normalized = token.startsWith('W/') ? token.slice(2).trim() : token
+    if (normalized === etag) return true
+  }
+  return false
 }
 const decisionReceipts = new Map<string, Omit<TerminalDecisionReceipt, 'terminalStatus'>>()
 const SNAPSHOT_CACHE_MS = Number(process.env.GOGOAGENT_SNAPSHOT_CACHE_MS ?? 5000)
@@ -2136,7 +2151,7 @@ const server = http.createServer(async (req, res) => {
       for (const record of workstreamTerminals) {
         try {
           const replay = readTerminalLog(record.id, 32_768)
-          for (const rawPath of extractTerminalMarkdownPaths(replay.data)) {
+          for (const rawPath of extractTerminalReaderPaths(replay.data)) {
             terminalMentions.push({ rawPath, cwd: record.cwd })
           }
         } catch {
@@ -2201,18 +2216,145 @@ const server = http.createServer(async (req, res) => {
       const allExtraRoots = handoff
         ? [handoff.handoffDir, path.join(handoff.handoffDir, 'docs'), path.join(handoff.handoffDir, 'transcripts'), ...auditRoots, ...agyBrainRoots]
         : [...auditRoots, ...agyBrainRoots]
-      const file = await readWorkstreamTextFile({
+      const file = await readWorkstreamFileRaw({
         selectedPath: typeof body?.path === 'string' ? body.path : '',
         workstreamRoot: project.repoRoot,
         terminalCwd: terminal?.cwd,
         agyBrainRoots: allExtraRoots,
       })
+      if (file.kind === 'image' && url.searchParams.get('binary') === '1') {
+        res.writeHead(200, {
+          'content-type': file.mimeType,
+          'content-length': String(file.bytes.length),
+          'cache-control': 'no-store',
+          'x-gogoagent-file-kind': 'image',
+          'x-gogoagent-file-path': encodeURIComponent(file.path),
+          'x-gogoagent-file-size': String(file.size),
+          'x-gogoagent-file-modified-at': file.modifiedAt,
+        })
+        res.end(file.bytes)
+        return
+      }
+      const jsonFile = file.kind === 'image'
+        ? { path: file.path, size: file.size, modifiedAt: file.modifiedAt, kind: file.kind, mimeType: file.mimeType, base64: file.bytes.toString('base64') }
+        : file
       res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(file))
+      res.end(JSON.stringify(jsonFile))
     } catch (error) {
       if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(400, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'Could not read this text file', detail: error instanceof Error ? error.message : String(error) }))
+      res.end(JSON.stringify({ error: 'Could not read this file', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
+  const overviewExcerptsMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/overview-excerpts$/)
+  if (overviewExcerptsMatch && req.method === 'GET') {
+    const workstreamId = decodeURIComponent(overviewExcerptsMatch[1])
+    try {
+      const generation = await buildSnapshotGeneration(false, true)
+      const project = generation.snapshot.workstreams.find((entry) => entry.id === workstreamId)
+      if (!project) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Workstream not found' }))
+        return
+      }
+      const sinceParam = url.searchParams.get('since')?.trim() || undefined
+      const sinceMs = sinceParam ? Date.parse(sinceParam) : Number.NaN
+      const sessionSet = new Set(project.sessionIds)
+      const projectSessions = generation.snapshot.sessions.filter((session) => sessionSet.has(session.id))
+      const recentSessions = projectSessions
+        .slice()
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+        .slice(0, 3)
+      const changeCandidates = projectSessions
+        .filter((session) => !sinceParam || (Number.isFinite(sinceMs) && Date.parse(session.updatedAt) > sinceMs))
+        .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      const topChangeSessions = changeCandidates.slice(0, 4)
+
+      const neededIds = [...new Set([
+        ...recentSessions.map((session) => session.id),
+        ...topChangeSessions.map((session) => session.id),
+      ])]
+      const hydratedById = new Map<string, { session: typeof projectSessions[number]; messages: TranscriptParseResult['messages'] }>()
+      await Promise.all(neededIds.map(async (sessionId) => {
+        const result = generation.sessionResultById.get(sessionId)
+        const session = projectSessions.find((entry) => entry.id === sessionId)
+        if (!result || !session) return
+        try {
+          const hydrated = await hydrateSessionResult(result)
+          hydratedById.set(sessionId, { session, messages: hydrated.messages })
+        } catch {
+          // Ignore individual session read failures; caller still gets available excerpts.
+        }
+      }))
+
+      const summaries = recentSessions
+        .map((session) => hydratedById.get(session.id))
+        .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
+        .map((entry) => extractOverviewSessionSummary(entry))
+      const changeDetails = topChangeSessions
+        .map((session) => hydratedById.get(session.id))
+        .filter((entry): entry is NonNullable<typeof entry> => Boolean(entry))
+      const changes = extractOverviewChangeDigest(changeDetails, sinceParam)
+
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({
+        workstreamId,
+        summaries,
+        changes,
+        changeSessionCount: changeCandidates.length,
+      }))
+    } catch (error) {
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Failed to load overview excerpts', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
+  if (url.pathname === '/mobile/dashboard' && req.method === 'GET') {
+    try {
+      const generation = await buildSnapshotGeneration()
+      const pinnedIds = (await getWorkspaceUiState()).pinnedWorkstreamIds
+      const terminals = terminalRecords()
+      const terminalsKey = terminals
+        .map((t) => `${t.id}:${t.status}:${t.needsInput ? 1 : 0}:${t.exitCode ?? ''}:${t.userInteracted ? 1 : 0}:${t.lastActivityAt ?? ''}:${t.endedAt ?? ''}:${t.logBytes}:${t.title}`)
+        .join('|')
+      const stateKey = `${snapshotInvalidationSeq}:${generation.builtAt}:${getWorkstreamViewRevision()}:${pinnedIds.join(',')}:${terminalsKey}`
+
+      let cached = mobileDashboardCache
+      if (!cached || cached.stateKey !== stateKey) {
+        const projects = generation.snapshot.workstreams.filter((project) => !project.archivedAt)
+        const pinnedRanks = new Map(pinnedIds.map((id, index) => [id, index]))
+        projects.sort((a, b) => {
+          const aRank = pinnedRanks.get(a.id) ?? Number.POSITIVE_INFINITY
+          const bRank = pinnedRanks.get(b.id) ?? Number.POSITIVE_INFINITY
+          if (aRank !== bRank) return aRank - bRank
+          return b.lastUpdatedAt.localeCompare(a.lastUpdatedAt)
+        })
+        const attention = buildAttentionItems(generation.snapshot)
+        const body = JSON.stringify({ projects, attention, terminals })
+        const etag = cached && cached.body === body
+          ? cached.etag
+          : `"${createHash('sha256').update(body).digest('base64url')}"`
+        cached = { stateKey, etag, body }
+        mobileDashboardCache = cached
+      }
+
+      if (ifNoneMatchMatches(req.headers['if-none-match'], cached.etag)) {
+        res.writeHead(304, { etag: cached.etag, 'cache-control': 'no-store' })
+        res.end()
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        etag: cached.etag,
+      })
+      res.end(cached.body)
+    } catch (error) {
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Failed to build mobile dashboard', detail: error instanceof Error ? error.message : String(error) }))
     }
     return
   }
@@ -3058,6 +3200,26 @@ const server = http.createServer(async (req, res) => {
     } catch (error) {
       res.writeHead(500, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ error: 'Failed to suggest title', detail: error instanceof Error ? error.message : String(error) }))
+    }
+    return
+  }
+
+  const projectRootMatch = url.pathname.match(/^\/projects\/([^/]+)\/root$/)
+  if (projectRootMatch && req.method === 'GET') {
+    const projectId = decodeURIComponent(projectRootMatch[1])
+    try {
+      const snapshot = (await getGenerationForWorkstream(projectId)).snapshot
+      const project = snapshot.workstreams.find((entry) => entry.id === projectId)
+      if (!project) {
+        res.writeHead(404, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Project not found' }))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ id: project.id, repoRoot: project.repoRoot }))
+    } catch (error) {
+      res.writeHead(500, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Failed to resolve project root', detail: error instanceof Error ? error.message : String(error) }))
     }
     return
   }

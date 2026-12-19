@@ -19,6 +19,12 @@ Workstreams with live terminals appear first. Pins lead each group.
 Green means running, amber means waiting for input, and gray means inactive.
 Click an amber dot to jump to the prompt.
 
+Click **IDE** beside **+ Terminal** to open a local workstream's folder
+in VS Code or Antigravity. You can also right-click the workstream in the sidebar.
+
+Open images in **Reader** from the recent files list, or Ctrl-click a file
+path in Terminal (Cmd-click on macOS). Click the image to toggle actual size.
+
 <details>
 <summary>Start another workstream in the same directory</summary>
 

@@ -6,6 +6,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { ProjectMovePreview, ProjectMoveProgress, ProjectMoveResult } from '@gogoagent/shared'
+import { findLocalEditors, openLocalEditor, type LocalEditor } from './localEditors.js'
 import {
   getCurrentHostSessionInfo,
   listRemoteHostProfiles,
@@ -124,6 +125,21 @@ ipcMain.handle(SELECT_DIRECTORY_CHANNEL, async (event, defaultPath?: unknown) =>
     ? await dialog.showOpenDialog(window, options)
     : await dialog.showOpenDialog(options)
   return result.canceled ? null : result.filePaths[0] ?? null
+})
+
+const localEditors = findLocalEditors()
+ipcMain.handle('gogoagent:editors:list', async () => [...(await localEditors).keys()])
+ipcMain.handle('gogoagent:editors:open', async (event, editor: LocalEditor, directory: unknown) => {
+  const launcher = (await localEditors).get(editor)
+  if (event.senderFrame !== event.sender.mainFrame || !launcher || typeof directory !== 'string') {
+    return 'This editor is unavailable for this workstream.'
+  }
+  try {
+    await openLocalEditor(launcher, directory, sanitizedChildEnv({ VSCODE_IPC_HOOK_CLI: undefined }))
+    return null
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code ? 'Check that the editor is still installed.' : (error as Error).message
+  }
 })
 
 ipcMain.handle(HOSTS_LIST_CHANNEL, async () => getCurrentHostSessionInfo(repoRoot))

@@ -264,6 +264,37 @@ function recordPairingFailure(req: http.IncomingMessage) {
   }
 }
 
+async function sidecarMobileDashboard(ifNoneMatch?: string): Promise<
+  | { status: 304; etag: string }
+  | { status: 200; etag: string; body: string }
+  | { status: 404 }
+> {
+  const token = (await readFile(sidecarTokenPath, 'utf8')).trim()
+  if (!token) throw new Error('The sidecar authentication token is empty')
+  const headers: Record<string, string> = { authorization: `Bearer ${token}` }
+  if (ifNoneMatch) headers['if-none-match'] = ifNoneMatch
+  const response = await fetch(`${sidecarUrl}/mobile/dashboard`, {
+    method: 'GET',
+    headers,
+    signal: AbortSignal.timeout(10_000),
+  })
+  if (response.status === 404) return { status: 404 }
+  if (response.status === 304) {
+    return { status: 304, etag: response.headers.get('etag') ?? ifNoneMatch ?? '' }
+  }
+  const text = await response.text()
+  if (!response.ok) {
+    let payload: unknown
+    try { payload = text ? JSON.parse(text) : {} } catch { payload = { error: text || `Sidecar returned ${response.status}` } }
+    throw new SidecarRequestError(response.status, payload)
+  }
+  return {
+    status: 200,
+    etag: response.headers.get('etag') ?? `"${createHash('sha256').update(text).digest('base64url')}"`,
+    body: text,
+  }
+}
+
 async function sidecarJson(pathName: string, init: { method?: 'GET' | 'POST' | 'PATCH'; body?: unknown } = {}) {
   const token = (await readFile(sidecarTokenPath, 'utf8')).trim()
   if (!token) throw new Error('The sidecar authentication token is empty')
@@ -377,6 +408,29 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, ur
   }
 
   if (url.pathname === '/api/dashboard' && req.method === 'GET') {
+    const rawIfNoneMatch = Array.isArray(req.headers['if-none-match'])
+      ? req.headers['if-none-match'].join(',')
+      : req.headers['if-none-match']
+    const fast = await sidecarMobileDashboard(rawIfNoneMatch)
+    if (fast.status === 304) {
+      securityHeaders(res)
+      res.writeHead(304, {
+        ...(fast.etag ? { etag: fast.etag } : {}),
+        'cache-control': 'no-store',
+      })
+      res.end()
+      return
+    }
+    if (fast.status === 200) {
+      securityHeaders(res)
+      res.writeHead(200, {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        etag: fast.etag,
+      })
+      res.end(fast.body)
+      return
+    }
     const [projectResponse, attentionResponse, terminalResponse] = await Promise.all([
       sidecarJson('/projects'),
       sidecarJson('/attention'),

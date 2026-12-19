@@ -560,13 +560,24 @@ export interface HostSessionInfo {
   localConnectHint?: LocalConnectHint
 }
 
-export interface WorkstreamTextFile {
+interface WorkstreamFileInfo {
   path: string
-  content: string
-  kind: 'markdown' | 'html' | 'text'
   size: number
   modifiedAt: string
 }
+
+export interface WorkstreamTextFile extends WorkstreamFileInfo {
+  kind: 'markdown' | 'html' | 'text'
+  content: string
+}
+
+export interface WorkstreamImageFile extends WorkstreamFileInfo {
+  kind: 'image'
+  mimeType: 'image/png' | 'image/jpeg' | 'image/gif' | 'image/webp' | 'image/bmp' | 'image/avif' | 'image/x-icon'
+  base64: string
+}
+
+export type WorkstreamReaderFile = WorkstreamTextFile | WorkstreamImageFile
 
 export type WorkstreamReadableFileSource =
   | 'agy_doc'
@@ -576,14 +587,46 @@ export type WorkstreamReadableFileSource =
   | 'agent_read'
   | 'terminal_mention'
 
-export interface WorkstreamReadableFile {
-  path: string
+export interface WorkstreamReadableFile extends WorkstreamFileInfo {
   displayPath: string
   name: string
-  kind: 'markdown' | 'html' | 'text'
+  kind: WorkstreamReaderFile['kind']
   source: WorkstreamReadableFileSource
-  size: number
-  modifiedAt: string
+}
+
+export interface OverviewDigestExcerpt {
+  value: string
+  timestamp: string
+  sessionId: string
+  sessionTitle: string
+}
+
+export interface OverviewSessionDigestSummary {
+  sessionId: string
+  sessionTitle: string
+  sessionUpdatedAt: string
+  latestUpdate?: OverviewDigestExcerpt
+  latestRequest?: OverviewDigestExcerpt
+  latestVerification?: OverviewDigestExcerpt
+}
+
+export interface OverviewChangeMessageExcerpt {
+  value: string
+  when: string
+  sessionId: string
+}
+
+export interface WorkstreamOverviewChangeDigest {
+  check?: OverviewChangeMessageExcerpt
+  latestUpdate?: OverviewChangeMessageExcerpt
+  hasMessages: boolean
+}
+
+export interface WorkstreamOverviewExcerpts {
+  workstreamId: string
+  summaries: OverviewSessionDigestSummary[]
+  changes: WorkstreamOverviewChangeDigest
+  changeSessionCount: number
 }
 
 export interface WorkstreamChatResponse {

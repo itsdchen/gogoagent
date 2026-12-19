@@ -142,6 +142,8 @@ declare global {
       projects: {
         list: (options?: { archived?: boolean }) => Promise<import('@gogoagent/shared').Project[]>
         get: (projectId: string) => Promise<import('@gogoagent/shared').ProjectDetail>
+        listEditors: () => Promise<import('../electron/localEditors.js').LocalEditor[]>
+        openInEditor: (projectId: string, editor: import('../electron/localEditors.js').LocalEditor) => Promise<void>
         markViewed: (projectId: string, terminalId?: string) => Promise<{ view: import('@gogoagent/shared').WorkstreamView; revision?: number }>
         suggestTitle: (projectId: string) => Promise<{ name: string; summary: string }>
       }
@@ -210,7 +212,11 @@ declare global {
         ) => Promise<{ project: import('@gogoagent/shared').Project }>
         getDocument: (id: string) => Promise<import('@gogoagent/shared').WorkstreamDocument>
         listReadableFiles: (id: string) => Promise<{ files: import('@gogoagent/shared').WorkstreamReadableFile[]; partial?: boolean } | import('@gogoagent/shared').WorkstreamReadableFile[]>
-        readTextFile: (id: string, filePath: string, terminalId?: string) => Promise<import('@gogoagent/shared').WorkstreamTextFile>
+        getOverviewExcerpts: (id: string, since?: string) => Promise<import('@gogoagent/shared').WorkstreamOverviewExcerpts>
+        readFile: (id: string, filePath: string, terminalId?: string) => Promise<
+          | import('@gogoagent/shared').WorkstreamReaderFile
+          | (Omit<import('@gogoagent/shared').WorkstreamImageFile, 'base64'> & { bytes: Uint8Array })
+        >
         draftDocument: (id: string) => Promise<import('@gogoagent/shared').WorkstreamDocument>
         saveDocument: (id: string, document: import('@gogoagent/shared').WorkstreamDocument) => Promise<import('@gogoagent/shared').WorkstreamDocument>
         dismissPendingDocumentDraft: (id: string) => Promise<import('@gogoagent/shared').WorkstreamDocument>

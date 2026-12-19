@@ -3,15 +3,21 @@ import { constants as fsConstants } from 'node:fs'
 import { open, readdir, realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { WorkstreamReadableFile, WorkstreamReadableFileSource, WorkstreamTextFile } from '@gogoagent/shared'
+import type { WorkstreamImageFile, WorkstreamReadableFile, WorkstreamReadableFileSource, WorkstreamReaderFile, WorkstreamTextFile } from '@gogoagent/shared'
+
+export type WorkstreamRawReaderFile =
+  | WorkstreamTextFile
+  | (Omit<WorkstreamImageFile, 'base64'> & { bytes: Buffer })
 
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
+const MAX_IMAGE_BYTES = 12 * 1024 * 1024
 const MAX_GIT_DOC_CANDIDATES = 80
 const MAX_GIT_OTHER_CANDIDATES = 80
 const DEFAULT_GIT_STATUS_TIMEOUT_MS = 2500
 const MARKDOWN_EXT = /\.(?:md|markdown|mdown)$/i
 const HTML_EXT = /\.(?:html?)$/i
-const BINARY_EXT = /\.(?:png|jpe?g|gif|webp|ico|bmp|svgz|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|wasm|node|so|dylib|dll|exe|bin|dmg|pkg|deb|rpm|ttf|otf|woff2?|eot|mp3|mp4|mov|avi|mkv|wav|flac|ogg|pyc|pyo|class|o|a|sqlite|db)$/i
+const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|ico|bmp|avif)$/i
+const BINARY_EXT = /\.(?:svgz|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|wasm|node|so|dylib|dll|exe|bin|dmg|pkg|deb|rpm|ttf|otf|woff2?|eot|mp3|mp4|mov|avi|mkv|wav|flac|ogg|pyc|pyo|class|o|a|sqlite|db)$/i
 const IGNORED_FILE_NAMES = new Set(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'Cargo.lock', 'composer.lock'])
 const SOURCE_PRIORITY: Record<WorkstreamReadableFileSource, number> = {
   agy_doc: 5,
@@ -39,10 +45,39 @@ function isDocumentPath(filePath: string) {
   return isMarkdownPath(filePath) || isHtmlPath(filePath)
 }
 
-function readableFileKind(filePath: string): WorkstreamTextFile['kind'] {
+function readableFileKind(filePath: string): WorkstreamReaderFile['kind'] {
   if (isMarkdownPath(filePath)) return 'markdown'
   if (isHtmlPath(filePath)) return 'html'
+  if (IMAGE_EXT.test(filePath)) return 'image'
   return 'text'
+}
+
+function isAvifHeader(bytes: Buffer): boolean {
+  if (bytes.length < 12 || bytes.toString('latin1', 4, 8) !== 'ftyp') return false
+  const boxSize = bytes.readUInt32BE(0)
+  if (boxSize !== 0 && boxSize < 12) return false
+  const majorBrand = bytes.toString('latin1', 8, 12)
+  if (majorBrand === 'avif' || majorBrand === 'avis') return true
+  if (majorBrand !== 'mif1' && majorBrand !== 'msf1') return false
+  const scanEnd = Math.min(bytes.length, boxSize === 0 ? bytes.length : boxSize, 128)
+  for (let offset = 16; offset + 4 <= scanEnd; offset += 4) {
+    const brand = bytes.toString('latin1', offset, offset + 4)
+    if (brand === 'avif' || brand === 'avis') return true
+  }
+  return false
+}
+
+// Only label recognized raster formats as images. Chromium validates the full file on decode.
+function imageMimeType(bytes: Buffer): WorkstreamImageFile['mimeType'] {
+  const header = bytes.toString('latin1', 0, 12)
+  if (header.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png'
+  if (header.startsWith('\xff\xd8\xff')) return 'image/jpeg'
+  if (/^GIF8[79]a/.test(header)) return 'image/gif'
+  if (header.startsWith('RIFF') && header.endsWith('WEBP')) return 'image/webp'
+  if (header.startsWith('BM')) return 'image/bmp'
+  if (isAvifHeader(bytes)) return 'image/avif'
+  if (header.startsWith('\x00\x00\x01\x00')) return 'image/x-icon'
+  throw new Error('This image is damaged or in an unsupported format.')
 }
 
 const IGNORED_SEARCH_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', 'target', '__pycache__', '.venv', 'venv'])
@@ -146,7 +181,7 @@ function isIgnoredReadableCandidate(filePath: string) {
   return false
 }
 
-export function extractTerminalMarkdownPaths(rawLog: string): string[] {
+export function extractTerminalReaderPaths(rawLog: string): string[] {
   const clean = rawLog
     .slice(-32_768)
     .replace(/\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\)/g, '')
@@ -155,7 +190,7 @@ export function extractTerminalMarkdownPaths(rawLog: string): string[] {
     .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '')
   const found: string[] = []
   const seen = new Set<string>()
-  const pattern = /(?:file:\/\/\/[^\s"'`<>()[\]]+|(?:~\/|\/|\.\.?\/)?[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)*\.(?:md|markdown|mdown|html?))\b/gi
+  const pattern = /(?:file:\/\/\/[^\s"'`<>()[\]]+|(?:~\/|\/|\.\.?\/)?[A-Za-z0-9._@-]+(?:\/[A-Za-z0-9._@-]+)*\.(?:md|markdown|mdown|html?|png|jpe?g|gif|webp|ico|bmp|avif))\b/gi
   for (const match of clean.matchAll(pattern)) {
     const candidate = match[0].replace(/[.,;:!?]+$/, '')
     if (!candidate || seen.has(candidate)) continue
@@ -176,6 +211,7 @@ async function listGitWorkingTreeCandidates(
     let skipNextToken = false
     let remainder: Buffer = Buffer.alloc(0)
     const docCandidates: Array<{ rawPath: string; source: WorkstreamReadableFileSource }> = []
+    const imageCandidates: Array<{ rawPath: string; source: WorkstreamReadableFileSource }> = []
     const otherCandidates: Array<{ rawPath: string; source: WorkstreamReadableFileSource }> = []
     const seen = new Set<string>()
     let killTimer: ReturnType<typeof setTimeout> | null = null
@@ -209,6 +245,11 @@ async function listGitWorkingTreeCandidates(
           seen.add(rawPath)
           docCandidates.push({ rawPath, source })
         }
+      } else if (IMAGE_EXT.test(rawPath)) {
+        if (imageCandidates.length < 24) {
+          seen.add(rawPath)
+          imageCandidates.push({ rawPath, source })
+        }
       } else if (otherCandidates.length < MAX_GIT_OTHER_CANDIDATES) {
         seen.add(rawPath)
         otherCandidates.push({ rawPath, source })
@@ -235,7 +276,7 @@ async function listGitWorkingTreeCandidates(
         return
       }
       resolve({
-        candidates: [...docCandidates, ...otherCandidates].slice(0, MAX_GIT_DOC_CANDIDATES),
+        candidates: [...docCandidates, ...imageCandidates, ...otherCandidates].slice(0, MAX_GIT_DOC_CANDIDATES),
         partial,
       })
     }
@@ -286,7 +327,7 @@ async function listAgyDocCandidates(agyBrainRoots: string[]): Promise<Array<{ ra
         const name = entry.name
         if (name.startsWith('.')) continue
         if (/\.metadata\.json$/i.test(name) || /\.resolved(?:\.\d+)?$/i.test(name)) continue
-        if (!isDocumentPath(name) && !/\.(?:txt|patch)$/i.test(name)) continue
+        if (!isDocumentPath(name) && !IMAGE_EXT.test(name) && !/\.(?:txt|patch)$/i.test(name)) continue
         candidates.push({ rawPath: path.join(root, name), source: 'agy_doc' })
       }
     } catch {
@@ -321,7 +362,7 @@ export async function listWorkstreamReadableFilesWithMeta(input: {
   for (const item of gitScan.candidates) rawCandidates.push({ candidatePath: item.rawPath, source: item.source })
   for (const item of input.transcriptFiles ?? []) {
     if (!item.path) continue
-    if (item.evidence === 'inspected' && !isDocumentPath(item.path)) continue
+    if (item.evidence === 'inspected' && !isDocumentPath(item.path) && !IMAGE_EXT.test(item.path)) continue
     rawCandidates.push({
       candidatePath: path.resolve(input.workstreamRoot, expandUserPath(item.path)),
       source: item.evidence === 'touched' ? 'agent_written' : 'agent_read',
@@ -357,7 +398,8 @@ export async function listWorkstreamReadableFilesWithMeta(input: {
         if (isIgnoredReadableCandidate(resolved)) return
         if (isSensitiveReadablePath(resolved, explicitExtraRoots, sensitiveRoots)) return
         const info = await stat(resolved)
-        if (!info.isFile() || info.size <= 0 || info.size > MAX_TEXT_FILE_BYTES) return
+        const kind = readableFileKind(resolved)
+        if (!info.isFile() || info.size <= 0 || info.size > (kind === 'image' ? MAX_IMAGE_BYTES : MAX_TEXT_FILE_BYTES)) return
         const name = path.basename(resolved)
         const displayPath = within(realWorkstreamRoot, resolved)
           ? (path.relative(realWorkstreamRoot, resolved) || name)
@@ -366,7 +408,7 @@ export async function listWorkstreamReadableFilesWithMeta(input: {
           path: resolved,
           displayPath,
           name,
-          kind: readableFileKind(resolved),
+          kind,
           source,
           size: info.size,
           modifiedAt: info.mtime.toISOString(),
@@ -452,13 +494,13 @@ function isSensitiveReadablePath(candidate: string, explicitExtraRoots: string[]
   return false
 }
 
-export async function readWorkstreamTextFile(input: {
+export async function readWorkstreamFileRaw(input: {
   selectedPath: string
   workstreamRoot: string
   terminalCwd?: string
   agyBrainRoot?: string
   agyBrainRoots?: string[]
-}): Promise<WorkstreamTextFile> {
+}): Promise<WorkstreamRawReaderFile> {
   const selected = input.selectedPath.trim()
   if (!selected || selected.length > 4096 || selected.includes('\0')) throw new Error('Choose a file path to read.')
   const variants = pathLookupVariants(selected)
@@ -514,6 +556,8 @@ export async function readWorkstreamTextFile(input: {
   if (isSensitiveReadablePath(resolved, explicitExtraRoots, sensitiveRoots)) {
     throw new Error('This file is protected and cannot be opened in the reader.')
   }
+  const kind = readableFileKind(resolved)
+  const limit = kind === 'image' ? MAX_IMAGE_BYTES : MAX_TEXT_FILE_BYTES
   const handle = await open(
     resolved,
     fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
@@ -523,18 +567,24 @@ export async function readWorkstreamTextFile(input: {
   try {
     info = await handle.stat()
     if (!info.isFile()) throw new Error('The selected path is not a file.')
-    if (info.size > MAX_TEXT_FILE_BYTES) throw new Error('This text file is too large to read here (2 MB limit).')
-    const buffer = Buffer.allocUnsafe(MAX_TEXT_FILE_BYTES + 1)
+    if (info.size > limit) throw new Error(kind === 'image'
+      ? 'This image is too large to preview (12 MB limit).'
+      : 'This text file is too large to read here (2 MB limit).')
+    const buffer = Buffer.allocUnsafe(info.size + 1)
     let offset = 0
     while (offset < buffer.length) {
       const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset)
       if (bytesRead === 0) break
       offset += bytesRead
     }
-    if (offset > MAX_TEXT_FILE_BYTES) throw new Error('This text file is too large to read here (2 MB limit).')
+    if (offset !== info.size) throw new Error('This file changed while opening. Try again.')
     bytes = buffer.subarray(0, offset)
   } finally {
     await handle.close()
+  }
+  const metadata = { path: resolved, size: bytes.length, modifiedAt: info.mtime.toISOString() }
+  if (kind === 'image') {
+    return { ...metadata, kind, mimeType: imageMimeType(bytes), bytes }
   }
   if (bytes.includes(0)) throw new Error('This file appears to be binary.')
   let content: string
@@ -543,11 +593,20 @@ export async function readWorkstreamTextFile(input: {
   } catch {
     throw new Error('This file is not UTF-8 text.')
   }
-  return {
-    path: resolved,
-    content,
-    kind: readableFileKind(resolved),
-    size: bytes.length,
-    modifiedAt: info.mtime.toISOString(),
+  return { ...metadata, kind, content }
+}
+
+export async function readWorkstreamFile(input: {
+  selectedPath: string
+  workstreamRoot: string
+  terminalCwd?: string
+  agyBrainRoot?: string
+  agyBrainRoots?: string[]
+}): Promise<WorkstreamReaderFile> {
+  const file = await readWorkstreamFileRaw(input)
+  if (file.kind === 'image') {
+    const { bytes, ...metadata } = file
+    return { ...metadata, base64: bytes.toString('base64') }
   }
+  return file
 }

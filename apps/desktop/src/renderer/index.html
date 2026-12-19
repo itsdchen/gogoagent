@@ -372,6 +372,10 @@
                   <span class="button-label">Shell</span>
                 </button>
               </div>
+              <button id="terminal-editor" class="secondary-button project-only hidden" type="button" aria-label="Open in IDE" title="Open workstream folder in an IDE">
+                <span class="button-icon" data-icon="external-link" aria-hidden="true"></span><span class="button-label">IDE</span>
+              </button>
+              <div id="terminal-editor-menu" class="action-menu" popover="auto" role="group" aria-label="Open in IDE"></div>
               <button id="terminal-hud-toggle" class="secondary-button project-only" type="button" aria-expanded="true" aria-controls="terminal-hud-pane" aria-label="Hide progress and approvals" title="Hide progress and approvals">
                 <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
                   <rect x="1.75" y="3.25" width="16.5" height="13.5" rx="2" />
@@ -451,6 +455,7 @@
             <div class="file-reader-toolbar">
               <span id="file-reader-meta" class="meta"></span>
               <div class="button-row">
+                <button id="file-reader-image-size" class="secondary-button hidden" type="button">Actual size</button>
                 <button id="file-reader-html-mode" class="secondary-button hidden" type="button">View source</button>
                 <button id="file-reader-html-scripts" class="secondary-button hidden" type="button" aria-pressed="false" title="Toggle JavaScript inside the isolated HTML preview (runs in an opaque sandbox with network, storage, and local file access blocked).">Scripts: Off</button>
                 <button id="file-reader-refresh" class="secondary-button hidden" type="button">Refresh</button>
@@ -458,7 +463,7 @@
               </div>
             </div>
             <div id="file-reader-content" class="file-reader-content" tabindex="0" role="region" aria-label="File contents">
-              <p class="reader-empty">Open a file or Ctrl/Cmd+click a path in Terminal.</p>
+              <p class="reader-empty">Open a document or image, or Ctrl/Cmd+click a path in Terminal.</p>
             </div>
           </section>
 
@@ -514,6 +519,7 @@
 
     <footer class="app-footer">
       <span id="footer-stats" class="meta">—</span>
+      <button id="undo-archive" type="button" class="link-button hidden">Undo archive</button>
       <span id="footer-activity" class="meta footer-activity"></span>
       <button id="move-task" class="link-button hidden" type="button">Moving project…</button>
       <button id="hosts-toggle" class="link-button" type="button" title="Switch or open windows for local and remote SSH machines.">
@@ -856,6 +862,8 @@
       <button id="project-new-here" type="button" role="menuitem">New workstream here…</button>
       <button id="project-branch" type="button" role="menuitem">Start with handoff…</button>
       <button id="project-related" type="button" role="menuitem">Related workstreams</button>
+      <div id="project-editors" role="group" aria-label="Open in IDE"></div>
+      <button id="project-archive" type="button" role="menuitem">Archive workstream</button>
       <button id="move-action" type="button" role="menuitem">Move to desktop…</button>
       <button id="move-local" type="button" role="menuitem">Open local copy</button>
       <button id="move-unlink" type="button" role="menuitem">Use local copy by default</button>

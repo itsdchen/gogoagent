@@ -22,7 +22,7 @@ const {
   rankCrossCheckReviewers,
   resolveWorkstreamCrossCheckFindings,
 } = await import(pathToFileURL(crossCheckMod).href)
-const { listWorkstreamReadableFiles, readWorkstreamTextFile } = await import(pathToFileURL(filesMod).href)
+const { listWorkstreamReadableFiles, readWorkstreamFile } = await import(pathToFileURL(filesMod).href)
 const { makeTerminalCommand } = await import(pathToFileURL(termHostMod).href)
 const { buildWorkstreamSupervisorHudState, inspectLiveSessionJsonl } = await import(pathToFileURL(hudEngineMod).href)
 const {
@@ -229,13 +229,13 @@ try {
   const dossierStat = await stat(preview.dossierPath)
   assert.equal(dossierStat.mode & 0o077, 0, 'Dossier must be owner-only (0600)')
 
-  // Verify Reader integration: dossier appears in readable files and opens via readWorkstreamTextFile
+  // Verify Reader integration: dossier appears in readable files and opens via readWorkstreamFile
   const readable = await listWorkstreamReadableFiles({
     workstreamRoot: repoRoot,
     agyBrainRoots: [auditDir],
   })
   assert.ok(readable.some((f) => f.name === 'AUDIT_DOSSIER.md'))
-  const readBack = await readWorkstreamTextFile({
+  const readBack = await readWorkstreamFile({
     selectedPath: preview.dossierPath,
     workstreamRoot: repoRoot,
     agyBrainRoots: [auditDir],

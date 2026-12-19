@@ -18,6 +18,8 @@ export function setupProjectMoves(ui: {
   openLocal: (id: string) => void
   launch: (project: Project, branch: boolean) => void
   related: (project: Project) => void
+  canArchive: (project: Project) => boolean
+  archive: (project: Project) => void
   refresh: (ids: string[]) => void
   save: (ids: string[]) => Promise<void>
   notice: (message: string) => void
@@ -89,6 +91,13 @@ export function setupProjectMoves(ui: {
     const link = links.get(menuId)
     action.textContent = link ? 'Open on ' + link.label : busy || scanning ? 'View project transfer' : 'Move to desktop…'
     action.classList.toggle('hidden', window.gogoagent.system.remote)
+    get('project-editors').classList.toggle('hidden', !!link)
+    const archive = get('project-archive')
+    archive.classList.toggle('hidden', !!link || !ui.canArchive(project))
+    archive.onclick = () => {
+      menu.hidePopover()
+      ui.archive(project)
+    }
     for (const id of ['project-new-here', 'project-branch', 'project-related']) {
       const button = get(id)
       button.classList.toggle('hidden', !!link)
@@ -447,5 +456,17 @@ export function setupProjectMoves(ui: {
       updateSubmit()
     }
   }
-  return { route, label: (projectId: string) => links.get(projectId)?.label }
+  function addEditorAction(label: string, open: (projectId: string) => void) {
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.role = 'menuitem'
+    button.textContent = label
+    button.onclick = () => {
+      menu.hidePopover()
+      open(menuId)
+    }
+    get('project-editors').append(button)
+  }
+
+  return { route, label: (projectId: string) => links.get(projectId)?.label, addEditorAction }
 }

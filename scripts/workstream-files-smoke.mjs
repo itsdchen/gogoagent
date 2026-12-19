@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -10,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sidecarModule = path.join(root, 'services/sidecar/dist/services/sidecar/src/lib/workstreamFiles.js')
 const rendererModule = path.join(root, 'apps/desktop/dist/renderer/markdownReader.js')
-const { extractTerminalMarkdownPaths, listWorkstreamReadableFiles, listWorkstreamReadableFilesWithMeta, readWorkstreamTextFile } = await import(pathToFileURL(sidecarModule).href)
+const { extractTerminalReaderPaths, listWorkstreamReadableFiles, listWorkstreamReadableFilesWithMeta, readWorkstreamFile } = await import(pathToFileURL(sidecarModule).href)
 const { renderMarkdownReader } = await import(pathToFileURL(rendererModule).href)
 const base = await mkdtemp(path.join(os.tmpdir(), 'gogoagent-reader-'))
 
@@ -30,24 +30,72 @@ try {
   await writeFile(path.join(workstreamRoot, 'huge.txt'), 'x'.repeat(2 * 1024 * 1024 + 1))
 
   const input = { workstreamRoot, agyBrainRoot }
-  assert.equal((await readWorkstreamTextFile({ ...input, selectedPath: 'notes.md' })).kind, 'markdown')
-  assert.equal((await readWorkstreamTextFile({ ...input, selectedPath: agyDoc })).content, 'Agent plan')
-  assert.equal((await readWorkstreamTextFile({ ...input, selectedPath: '**plan.txt#overview**' })).content, 'Agent plan')
+  assert.equal((await readWorkstreamFile({ ...input, selectedPath: 'notes.md' })).kind, 'markdown')
+  assert.equal((await readWorkstreamFile({ ...input, selectedPath: agyDoc })).content, 'Agent plan')
+  assert.equal((await readWorkstreamFile({ ...input, selectedPath: '**plan.txt#overview**' })).content, 'Agent plan')
   await mkdir(path.join(workstreamRoot, 'docs', 'deep'), { recursive: true })
   await writeFile(path.join(workstreamRoot, 'docs', 'deep', 'nested-guide.md'), '# Nested Guide\n')
   await writeFile(path.join(workstreamRoot, '[id].md'), '# Dynamic Route\n')
   const outsideCwd = path.join(base, 'outside-cwd')
   await mkdir(outsideCwd)
   await writeFile(path.join(outsideCwd, 'notes.md'), '# Outside Shadow\n')
-  assert.match((await readWorkstreamTextFile({ ...input, selectedPath: 'nested-guide.md:12' })).content, /Nested Guide/)
-  assert.match((await readWorkstreamTextFile({ ...input, selectedPath: '[id].md' })).content, /Dynamic Route/)
-  assert.match((await readWorkstreamTextFile({ ...input, terminalCwd: outsideCwd, selectedPath: 'notes.md' })).content, /Read this\./)
-  await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: privateFile }), /outside/)
-  await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: '../private.txt' }), /outside/)
-  await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: 'escape.txt' }), /outside/)
-  await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: 'binary.dat' }), /binary/)
-  await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: 'invalid.txt' }), /UTF-8/)
-  await assert.rejects(readWorkstreamTextFile({ ...input, selectedPath: 'huge.txt' }), /too large/)
+  assert.match((await readWorkstreamFile({ ...input, selectedPath: 'nested-guide.md:12' })).content, /Nested Guide/)
+  assert.match((await readWorkstreamFile({ ...input, selectedPath: '[id].md' })).content, /Dynamic Route/)
+  assert.match((await readWorkstreamFile({ ...input, terminalCwd: outsideCwd, selectedPath: 'notes.md' })).content, /Read this\./)
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: privateFile }), /outside/)
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: '../private.txt' }), /outside/)
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: 'escape.txt' }), /outside/)
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: 'binary.dat' }), /binary/)
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: 'invalid.txt' }), /UTF-8/)
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: 'huge.txt' }), /too large/)
+
+  // Image previews use the same path resolution and protections as text reads.
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+  const imagePath = path.join(workstreamRoot, 'docs', 'deep', 'plot 1.PNG')
+  await writeFile(imagePath, png)
+  const image = await readWorkstreamFile({ ...input, selectedPath: 'docs/deep/plot%201.PNG' })
+  assert.equal(image.kind, 'image')
+  assert.equal(image.mimeType, 'image/png')
+  assert.equal(image.size, png.length)
+  assert.deepEqual(Buffer.from(image.base64, 'base64'), png)
+  assert.equal((await readWorkstreamFile({ ...input, selectedPath: 'plot 1.PNG' })).path, image.path)
+  await writeFile(path.join(agyBrainRoot, 'screen.png'), png)
+  assert.equal((await readWorkstreamFile({ ...input, selectedPath: 'screen.png' })).kind, 'image')
+  await writeFile(path.join(workstreamRoot, 'fake.png'), '<script>bad()</script>')
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: 'fake.png' }), /unsupported/)
+  // AVIF files with either direct `avif` major brand or `mif1` major brand + compatible `avif` brand.
+  const directAvif = Buffer.concat([Buffer.from([0, 0, 0, 20]), Buffer.from('ftypavif\x00\x00\x00\x00avif', 'latin1')])
+  const mif1Avif = Buffer.concat([Buffer.from([0, 0, 0, 28]), Buffer.from('ftypmif1\x00\x00\x00\x00miafavif', 'latin1')])
+  const nonAvifBmff = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypmif1\x00\x00\x00\x00heic', 'latin1')])
+  await writeFile(path.join(workstreamRoot, 'direct.avif'), directAvif)
+  await writeFile(path.join(workstreamRoot, 'mif1.avif'), mif1Avif)
+  await writeFile(path.join(workstreamRoot, 'heic-fake.avif'), nonAvifBmff)
+  assert.equal((await readWorkstreamFile({ ...input, selectedPath: 'direct.avif' })).mimeType, 'image/avif')
+  assert.equal((await readWorkstreamFile({ ...input, selectedPath: 'mif1.avif' })).mimeType, 'image/avif')
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: 'heic-fake.avif' }), /unsupported/)
+  // Local editor launcher: fast exit-0 resolves, fast failure rejects, foregrounded binary resolves after grace window.
+  const localEditorsMod = path.join(root, 'apps/desktop/dist/electron/localEditors.js')
+  const { openLocalEditor } = await import(pathToFileURL(localEditorsMod).href)
+  await openLocalEditor({ executable: process.execPath, args: ['-e', 'process.exit(0)'] }, workstreamRoot, process.env, { startupGraceMs: 120 })
+  await assert.rejects(
+    openLocalEditor({ executable: process.execPath, args: ['-e', 'process.exit(1)'] }, workstreamRoot, process.env, { startupGraceMs: 500 }),
+    /failed to start/,
+  )
+  const fgStarted = Date.now()
+  await openLocalEditor({ executable: process.execPath, args: ['-e', 'setTimeout(() => process.exit(1), 600)'] }, workstreamRoot, process.env, { startupGraceMs: 120 })
+  assert.ok(Date.now() - fgStarted < 500, 'foregrounded editor must resolve after startup grace window without hanging')
+  await writeFile(path.join(workstreamRoot, '.env.secret.png'), png)
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: '.env.secret.png' }), /protected/)
+  await writeFile(path.join(base, 'outside.png'), png)
+  await symlink(path.join(base, 'outside.png'), path.join(workstreamRoot, 'escape.png'))
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: 'escape.png' }), /outside/)
+  const largeImage = path.join(workstreamRoot, 'large.png')
+  await writeFile(largeImage, png)
+  await truncate(largeImage, 3 * 1024 * 1024)
+  assert.equal((await readWorkstreamFile({ ...input, selectedPath: largeImage })).size, 3 * 1024 * 1024)
+  await truncate(largeImage, 12 * 1024 * 1024 + 1)
+  await assert.rejects(readWorkstreamFile({ ...input, selectedPath: largeImage }), /too large/)
+  assert.deepEqual(extractTerminalReaderPaths('Saved: out/result.PNG, graph.jpeg and view.webp'), ['out/result.PNG', 'graph.jpeg', 'view.webp'])
 
   const html = renderMarkdownReader([
     '# Plan',
@@ -75,6 +123,9 @@ try {
   assert.match(html, /<table>/)
   assert.doesNotMatch(html, /<script>/)
   assert.match(html, /&lt;script&gt;/)
+  const imageLinks = renderMarkdownReader('![](figures/result.png) ![Remote](https://example.org/plot.png)')
+  assert.match(imageLinks, /data-reader-href="figures\/result\.png"[^>]*>View image</)
+  assert.doesNotMatch(imageLinks, /<img|data-reader-href="https:/)
 
   // Readable-file indexing: AGY docs, git untracked/modified files, transcript files, and terminal mentions.
   execFileSync('git', ['init', '-q'], { cwd: workstreamRoot })
@@ -84,9 +135,9 @@ try {
   await writeFile(path.join(agyBrainRoot, 'walkthrough.md'), '# Walkthrough\n')
   await writeFile(path.join(agyBrainRoot, 'walkthrough.md.metadata.json'), '{}')
   await writeFile(path.join(agyBrainRoot, 'walkthrough.md.resolved'), '# old\n')
-  const htmlFile = await readWorkstreamTextFile({ ...input, selectedPath: 'report.html' })
+  const htmlFile = await readWorkstreamFile({ ...input, selectedPath: 'report.html' })
   assert.equal(htmlFile.kind, 'html')
-  const mentioned = extractTerminalMarkdownPaths('\x1b[32mWrote docs: agent-notes.md, report.html, and file:///tmp/nope.md\x1b[0m')
+  const mentioned = extractTerminalReaderPaths('\x1b[32mWrote docs: agent-notes.md, report.html, and file:///tmp/nope.md\x1b[0m')
   assert.ok(mentioned.includes('agent-notes.md'))
   assert.ok(mentioned.includes('report.html'))
 
@@ -105,6 +156,11 @@ try {
   assert.ok(names.includes('report.html'), 'expected HTML report doc')
   assert.equal(listed.find((file) => file.name === 'report.html')?.kind, 'html')
   assert.ok(names.includes('code.ts'), 'expected transcript-touched text file')
+  const suggestion = listed.find(file => file.name === 'plot 1.PNG')
+  assert.equal(suggestion?.kind, 'image')
+  assert.ok(!('base64' in suggestion), 'suggestions contain metadata only')
+  assert.equal(listed.find(file => file.name === 'screen.png')?.source, 'agy_doc')
+  assert.ok(!names.some(name => ['large.png', '.env.secret.png', 'escape.png'].includes(name)))
   assert.ok(!names.includes('private.txt'), 'must exclude files outside allowed roots')
   assert.ok(!names.includes('walkthrough.md.metadata.json'), 'must skip AGY metadata sidecar files')
   assert.ok(!names.includes('walkthrough.md.resolved'), 'must skip AGY resolved backups')
@@ -131,11 +187,13 @@ try {
     }))
   }
   await writeFile(path.join(largeRepo, 'zzz-README.md'), '# Late README\n')
+  await writeFile(path.join(largeRepo, 'zzz-chart.png'), png)
   await writeFile(path.join(largeRepo, '.env'), 'SECRET=1\n')
   const largeScan = await listWorkstreamReadableFilesWithMeta({ workstreamRoot: largeRepo, gitStatusTimeoutMs: 10_000 })
   const largeNames = largeScan.files.map((file) => file.name)
   assert.equal(largeScan.partial, false, 'full streamed scan should complete without truncation')
   assert.ok(largeNames.includes('zzz-README.md'), 'late README beyond 512 KiB git status output must appear')
+  assert.ok(largeNames.includes('zzz-chart.png'), 'a chart should survive a large dataset scan')
   assert.ok(largeNames.includes('renamed-guide.md'), 'renamed markdown doc must be preserved')
   assert.ok(!largeNames.includes('old-guide.md'), 'original path of renamed file must not appear')
   assert.ok(!largeNames.includes('.env'), 'sensitive .env file must stay excluded')

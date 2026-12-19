@@ -10,6 +10,30 @@ Every agent that edits this repository must update this section when it starts
 work, and leave it accurate when it hands off. Keep it short and never include
 tokens, private transcript contents, personal paths, or customer data.
 
+- Agent: Antigravity CLI (Runtime + dev/build speed pass & IDE/Reader/sidebar review fixes)
+- Task: (A) Fixed four review issues in Codex's IDE launcher, Reader image preview, and sidebar changes (`openLocalEditor` 1.5 s post-spawn grace window so foregrounded IDEs don't hang IPC, `mif1`/`msf1` AVIF compatible-brand sniffing, subdirectory markdown image repo-root fallback, zero-dimension image & moved-project `#terminal-editor` guards). (B) Implemented app runtime + build/test speedups: (1) TypeScript `"incremental": true` with `.tsbuildinfo` in `node_modules/.cache/gogoagent/` plus `scripts/ensure-workspace-build.mjs` (parallel `--typecheck` and fingerprint-cached incremental builds across all `package.json` `test:*` scripts, eliminating redundant `corepack pnpm` + `@gogoagent/shared` rebuilds), (2) bounded `GET /workstreams/:id/overview-excerpts` (`services/sidecar/src/lib/overviewExcerpts.ts`, cached 60 s in `renderer.ts` with 404 fallback) so Overview transfers ~1–2 KB instead of tens of MB of full session JSON, (3) raw binary image streaming on `POST /workstreams/:id/read-file?binary=1` -> `Uint8Array` + `Blob`/`URL.createObjectURL` with deterministic `URL.revokeObjectURL` cleanup, (4) sidecar state-key-cached `GET /mobile/dashboard` with `ETag`/`304` proxied by `services/mobile` (404 fallback preserved), and (5) lightweight `GET /projects/:id/root` for instant IDE launches.
+- Started: 2026-12-18
+- Status / next step: Complete — restart sidecar + Electron (`./start.sh`) when ready.
+- Last verification: `corepack pnpm@10.6.0 typecheck`, `test:performance`, `test:workstream-files`, `test:cross-check`, `test:workstream-document`, `test:clean-start`, `test:remote-attach`, `test:mobile`, `test:mobile-lifecycle`, `test:launcher-port`, `test:decision-prompt`, and `git diff --check` passed.
+
+- Agent: Codex (desktop editor shortcuts)
+- Task: Rename the launcher beside + Terminal to IDE.
+- Started: 2026-12-18
+- Status / next step: Complete. Reload the desktop window to see the label.
+- Last verification: Desktop build, built HTML label check, and `git diff --check` passed.
+
+- Agent: Codex (Reader images)
+- Task: Preview workstream images through the existing scoped file reader.
+- Started: 2026-12-18
+- Status / next step: Complete. Restart the sidecar and Electron after finishing live terminal sessions.
+- Last verification: Typecheck, desktop and sidecar builds, Reader, AGY and cross-check smoke tests, `git diff --check` and Linux Electron previews of seven formats at four window sizes passed.
+
+- Agent: Codex (sidebar controls)
+- Task: Add quick archive and undo, then replace pin order buttons with drag-to-reorder.
+- Started: 2026-12-18
+- Status / next step: Complete. Reopen Electron with `./start.sh --frontend` while the sidecar runs.
+- Last verification: Typecheck, desktop build, `git diff --check` and 38 synthetic Electron checks passed, including native drag, keyboard ordering, saved pins, archive and undo.
+
 - Agent: Antigravity CLI (Performance pass + review rounds 1 & 2 fixes)
 - Task: Implemented the performance plan and resolved all 6 first-pass findings plus all 3 second-pass timing findings from `performance-review.md`: (1) shared verified UI build cache (`scripts/ensure-ui-build.mjs`) with single `@gogoagent/shared` compile, parallel desktop/mobile builds, `AbortController` + `Promise.allSettled` + `SIGTERM`/`SIGKILL` sibling cleanup on failure, live-PID lock preservation (never stealing while owner PID is alive, dead-PID/corrupt-lock recovery, and `{ pid, token }` ownership verification before releasing), (2) streaming NUL-delimited `git status` in `services/sidecar/src/lib/workstreamFiles.ts` with `SIGKILL` timer kept armed until child `close` and `partial` propagated through `preload.cts` into Reader UI, (3) `apps/desktop/src/renderer/sessionCache.ts` (`WeakMap` predicates, reverse-scan Overview digests, 32 MiB LRU `BoundedSessionCache`, 30 s idle sweeps), (4) `apps/desktop/src/renderer/desktopSync.ts` (`WorkstreamViewWriter` queuing latest terminal + acknowledging document-only updates only after `changeVisit.ready` so delayed detail fetches never lose the previous-visit baseline, and `HealthPollTracker` + starting the 3 s health poll in `boot()`'s `finally` block so slow startups never double-load projects/terminals), (5) mobile conditional `ETag`/`304` dashboard + incremental `offset`/`logId` terminal log reads with UTF-8 holdback and split ANSI stitching, and (6) disposable-workspace `scripts/performance-smoke.mjs` covering all regressions without touching the real checkout.
 - Started: 2026-12-17

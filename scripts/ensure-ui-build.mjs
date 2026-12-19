@@ -330,7 +330,34 @@ export async function acquireBuildLock(lockPath, options = {}) {
   }
 }
 
-async function runCombinedUiBuild(workspaceRoot) {
+async function clearStaleBuildInfoIfOutputsMissing(workspaceRoot, force) {
+  const cacheDir = path.join(workspaceRoot, 'node_modules', '.cache', 'gogoagent')
+  const groups = [
+    ['shared.tsbuildinfo', ['packages/shared/dist/index.js', 'packages/shared/dist/index.d.ts']],
+    ['desktop.tsbuildinfo', ['apps/desktop/dist/electron/main.js', 'apps/desktop/dist/electron/preload.cjs', 'apps/desktop/dist/renderer/renderer.js']],
+    ['mobile.tsbuildinfo', ['services/mobile/dist/index.js']],
+  ]
+  for (const [buildInfoName, outputs] of groups) {
+    let missing = force
+    if (!missing) {
+      for (const relPath of outputs) {
+        try {
+          const info = await stat(path.join(workspaceRoot, relPath))
+          if (!info.isFile()) { missing = true; break }
+        } catch {
+          missing = true
+          break
+        }
+      }
+    }
+    if (missing) {
+      await rm(path.join(cacheDir, buildInfoName), { force: true }).catch(() => undefined)
+    }
+  }
+}
+
+async function runCombinedUiBuild(workspaceRoot, force = false) {
+  await clearStaleBuildInfoIfOutputsMissing(workspaceRoot, force)
   const sharedDir = path.join(workspaceRoot, 'packages/shared')
   const desktopDir = path.join(workspaceRoot, 'apps/desktop')
   const mobileDir = path.join(workspaceRoot, 'services/mobile')
@@ -388,7 +415,7 @@ export async function ensureUiBuild(workspaceRoot = defaultWorkspaceRoot, option
 
     // Remove any old stamp before writing outputs so a failed/interrupted build retries cleanly.
     await rm(stampPath, { force: true }).catch(() => undefined)
-    await runCombinedUiBuild(workspaceRoot)
+    await runCombinedUiBuild(workspaceRoot, force)
     const outputs = await collectOutputManifest(workspaceRoot)
     const stamp = {
       version: STAMP_VERSION,

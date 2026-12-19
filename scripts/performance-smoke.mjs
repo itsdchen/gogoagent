@@ -419,6 +419,12 @@ async function testSessionCacheAndDigestEquivalence() {
   assert.equal(isUsefulDigestMessage(s1.messages[2]), true)
   assert.equal(digestText('\x1b[31mHello   world\x1b[0m'), 'Hello world')
 
+  // Verify exact parity between sidecar overviewExcerpts.ts and desktop sessionCache.ts.
+  const sidecarExcerptsMod = await import(path.join(root, 'services', 'sidecar', 'dist', 'services', 'sidecar', 'src', 'lib', 'overviewExcerpts.js'))
+  assert.deepEqual(sidecarExcerptsMod.extractOverviewSessionSummary(s1), extractSessionDigestSummary(s1))
+  assert.deepEqual(sidecarExcerptsMod.extractOverviewSessionSummary(s2), extractSessionDigestSummary(s2))
+  assert.deepEqual(sidecarExcerptsMod.extractOverviewChangeDigest([s1, s2], baseline), changeDigest)
+
   console.log(`Session cache & digest smoke passed (4 MiB cold: ${coldMs.toFixed(2)}ms, warm: ${warmMs.toFixed(3)}ms, budget max: ${(duringStats.estimatedBytes / (1024 * 1024)).toFixed(1)} MiB).`)
 }
 
@@ -750,6 +756,48 @@ async function testLiveMobileConditionalAndIncrementalLog() {
     })
     assert.equal(viewRes.status, 200)
     assert.equal(viewRes.json.revision, revBefore + 1, 'view write should return incremented revision')
+
+    // Fast project root lookup for instant IDE launch.
+    const rootRes = await httpRequest(`${sidecarBase}/projects/${encodeURIComponent(terminal.workstreamId)}/root`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    assert.equal(rootRes.status, 200)
+    assert.equal(rootRes.json.id, terminal.workstreamId)
+    assert.equal(rootRes.json.repoRoot, repoDir)
+
+    // Bounded Overview excerpts endpoint returns compact summary payload.
+    const excerptsRes = await httpRequest(`${sidecarBase}/workstreams/${encodeURIComponent(terminal.workstreamId)}/overview-excerpts`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    assert.equal(excerptsRes.status, 200)
+    assert.equal(excerptsRes.json.workstreamId, terminal.workstreamId)
+    assert.ok(Array.isArray(excerptsRes.json.summaries))
+    assert.ok(typeof excerptsRes.json.changeSessionCount === 'number')
+
+    // Binary image preview endpoint returns raw image bytes without base64 JSON inflation.
+    const samplePng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=', 'base64')
+    writeFileSync(path.join(repoDir, 'sample.png'), samplePng)
+    const binImgRes = await httpRequest(`${sidecarBase}/workstreams/${encodeURIComponent(terminal.workstreamId)}/read-file?binary=1`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}` },
+      body: { path: 'sample.png' },
+    })
+    assert.equal(binImgRes.status, 200)
+    assert.equal(binImgRes.headers['x-gogoagent-file-kind'], 'image')
+    assert.equal(binImgRes.headers['content-type'], 'image/png')
+    assert.equal(binImgRes.bytes, samplePng.length, 'binary image mode must serve raw image bytes without base64 bloat')
+
+    // Sidecar cached /mobile/dashboard returns 304 on unchanged stateKey without re-hashing.
+    const sidecarDash1 = await httpRequest(`${sidecarBase}/mobile/dashboard`, {
+      headers: { authorization: `Bearer ${token}` },
+    })
+    assert.equal(sidecarDash1.status, 200)
+    assert.ok(sidecarDash1.headers.etag)
+    const sidecarDash2 = await httpRequest(`${sidecarBase}/mobile/dashboard`, {
+      headers: { authorization: `Bearer ${token}`, 'if-none-match': sidecarDash1.headers.etag },
+    })
+    assert.equal(sidecarDash2.status, 304)
+    assert.equal(sidecarDash2.bytes, 0)
 
     const dash1 = await httpRequest(`${mobileBase}/api/dashboard`, {
       headers: { cookie },

@@ -4,8 +4,14 @@ import { Agent as HttpAgent, get as httpGet, request as httpRequest } from 'node
 import os from 'node:os'
 import path from 'node:path'
 import QRCode from 'qrcode'
+import type { LocalEditor } from './localEditors.js'
 import type { ProjectMovePreview, ProjectMoveProgress, ProjectMoveRequest, ProjectMoveResult } from '@gogoagent/shared'
-import type { AgentHarnessKind, AttentionItem, AutoDocumentSettings, CrossCheckDossierPreview, CrossCheckFindingsReport, DebugState, HealthResponse, HostSessionInfo, LinkedInvestigation, MessageSearchResponse, RemoteHostProfile, RepositoryState, SessionDetail, SidecarSnapshot, SupervisorHudDeepCheckState, TerminalDecision, TerminalDecisionReceipt, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamHandoffImportResult, WorkstreamReadableFile, WorkstreamState, WorkstreamSupervisorHudState, WorkstreamTextFile, WorkspaceUiState, WorkspaceUiStatePatch } from '@gogoagent/shared'
+import type { AgentHarnessKind, AttentionItem, AutoDocumentSettings, CrossCheckDossierPreview, CrossCheckFindingsReport, DebugState, HealthResponse, HostSessionInfo, LinkedInvestigation, MessageSearchResponse, RemoteHostProfile, RepositoryState, SessionDetail, SidecarSnapshot, SupervisorHudDeepCheckState, TerminalDecision, TerminalDecisionReceipt, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamHandoffImportResult, WorkstreamImageFile, WorkstreamOverviewExcerpts, WorkstreamReadableFile, WorkstreamState, WorkstreamSupervisorHudState, WorkstreamReaderFile, WorkstreamTextFile, WorkspaceUiState, WorkspaceUiStatePatch } from '@gogoagent/shared'
+
+type PreloadReaderFile =
+  | WorkstreamTextFile
+  | WorkstreamImageFile
+  | (Omit<WorkstreamImageFile, 'base64'> & { bytes: Uint8Array })
 
 type TerminalKind = 'shell' | 'claude' | 'codex' | 'agy'
 
@@ -102,7 +108,8 @@ interface SidecarRequestInit {
 
 interface SidecarRawResponse {
   status: number
-  text: string
+  headers: Record<string, string | string[] | undefined>
+  body: Buffer
 }
 
 function sendSidecarRequest(
@@ -134,7 +141,8 @@ function sendSidecarRequest(
       res.once('end', () => {
         resolve({
           status: res.statusCode ?? 0,
-          text: Buffer.concat(chunks).toString('utf8'),
+          headers: res.headers,
+          body: Buffer.concat(chunks),
         })
       })
       res.once('error', reject)
@@ -145,7 +153,7 @@ function sendSidecarRequest(
   })
 }
 
-async function requestJson<T>(path: string, init: SidecarRequestInit = {}): Promise<T> {
+async function requestSidecar(path: string, init: SidecarRequestInit = {}): Promise<SidecarRawResponse> {
   if (!path.startsWith('/') || path.startsWith('//')) {
     throw new Error(`Invalid sidecar path: ${path}`)
   }
@@ -176,14 +184,46 @@ async function requestJson<T>(path: string, init: SidecarRequestInit = {}): Prom
   if (response.status < 200 || response.status >= 300) {
     let detail = ''
     try {
-      const payload = JSON.parse(response.text) as { error?: string; detail?: string }
+      const payload = JSON.parse(response.body.toString('utf8')) as { error?: string; detail?: string }
       detail = payload.detail ?? payload.error ?? ''
     } catch {
       detail = ''
     }
     throw new Error(detail ? `${path} -> ${response.status}: ${detail}` : `${path} -> ${response.status}`)
   }
-  return (response.text ? JSON.parse(response.text) : undefined) as T
+  return response
+}
+
+async function requestJson<T>(path: string, init: SidecarRequestInit = {}): Promise<T> {
+  const response = await requestSidecar(path, init)
+  const text = response.body.toString('utf8')
+  return (text ? JSON.parse(text) : undefined) as T
+}
+
+async function readWorkstreamReaderFile(id: string, filePath: string, terminalId?: string): Promise<PreloadReaderFile> {
+  const response = await requestSidecar(`/workstreams/${encodeURIComponent(id)}/read-file?binary=1`, {
+    method: 'POST',
+    body: { path: filePath, terminalId },
+  })
+  if (response.headers['x-gogoagent-file-kind'] === 'image') {
+    const rawPath = response.headers['x-gogoagent-file-path']
+    const rawSize = response.headers['x-gogoagent-file-size']
+    const rawModified = response.headers['x-gogoagent-file-modified-at']
+    const rawMime = response.headers['content-type']
+    const resolvedPath = typeof rawPath === 'string' ? decodeURIComponent(rawPath) : filePath
+    const size = typeof rawSize === 'string' && Number.isFinite(Number(rawSize)) ? Number(rawSize) : response.body.byteLength
+    const modifiedAt = typeof rawModified === 'string' ? rawModified : new Date().toISOString()
+    const mimeType = (typeof rawMime === 'string' ? rawMime.split(';')[0].trim() : 'image/png') as WorkstreamImageFile['mimeType']
+    return {
+      kind: 'image',
+      path: resolvedPath,
+      size,
+      modifiedAt,
+      mimeType,
+      bytes: new Uint8Array(response.body.buffer, response.body.byteOffset, response.body.byteLength),
+    }
+  }
+  return JSON.parse(response.body.toString('utf8')) as WorkstreamReaderFile
 }
 
 async function getSnapshot(): Promise<SidecarSnapshot> {
@@ -410,6 +450,22 @@ contextBridge.exposeInMainWorld('gogoagent', {
       return response.projects
     },
     get: getProjectDetail,
+    listEditors: () => ipcRenderer.invoke('gogoagent:editors:list') as Promise<LocalEditor[]>,
+    openInEditor: async (projectId: string, editor: LocalEditor) => {
+      if (process.env.GOGOAGENT_REMOTE_ATTACH === '1') throw new Error('Only local folders can be opened.')
+      let repoRoot: string | undefined
+      try {
+        const fast = await requestJson<{ id: string; repoRoot: string }>(`/projects/${encodeURIComponent(projectId)}/root`)
+        if (fast?.id === projectId) repoRoot = fast.repoRoot
+      } catch (error) {
+        if (!/ -> 404\b/.test((error as Error).message)) throw error
+        const { project } = await getProjectDetail(projectId)
+        if (project?.id === projectId) repoRoot = project.repoRoot
+      }
+      if (!repoRoot) throw new Error('Workstream unavailable.')
+      const error = await ipcRenderer.invoke('gogoagent:editors:open', editor, repoRoot)
+      if (error) throw new Error(error)
+    },
     markViewed: (projectId: string, terminalId?: string) =>
       requestJson<{ view: import('@gogoagent/shared').WorkstreamView; revision?: number }>(`/workstreams/${encodeURIComponent(projectId)}/view`, {
         method: 'POST', body: { terminalId },
@@ -488,8 +544,11 @@ contextBridge.exposeInMainWorld('gogoagent', {
       const response = await requestJson<{ files: WorkstreamReadableFile[]; partial?: boolean }>(`/workstreams/${encodeURIComponent(id)}/readable-files`)
       return { files: response.files, partial: Boolean(response.partial) }
     },
-    readTextFile: (id: string, filePath: string, terminalId?: string) =>
-      requestJson<WorkstreamTextFile>(`/workstreams/${encodeURIComponent(id)}/read-file`, { method: 'POST', body: { path: filePath, terminalId } }),
+    getOverviewExcerpts: (id: string, since?: string) => {
+      const suffix = since ? `?since=${encodeURIComponent(since)}` : ''
+      return requestJson<WorkstreamOverviewExcerpts>(`/workstreams/${encodeURIComponent(id)}/overview-excerpts${suffix}`)
+    },
+    readFile: readWorkstreamReaderFile,
     draftDocument: (id: string) =>
       requestJson<WorkstreamDocument>(`/workstreams/${encodeURIComponent(id)}/document/draft`, { method: 'POST' }),
     saveDocument: (id: string, document: WorkstreamDocument) =>

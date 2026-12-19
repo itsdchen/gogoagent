@@ -3,6 +3,8 @@
   "compilerOptions": {
     "rootDir": "./src",
     "outDir": "./dist",
+    "incremental": true,
+    "tsBuildInfoFile": "../../node_modules/.cache/gogoagent/mobile.tsbuildinfo",
     "paths": {}
   },
   "include": ["src/**/*.ts"]

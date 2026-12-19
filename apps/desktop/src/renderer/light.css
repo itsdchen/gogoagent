@@ -27,6 +27,7 @@
 :root[data-theme="light"] .link-button,
 :root[data-theme="light"] .directory-suggestion,
 :root[data-theme="light"] .project-card,
+:root[data-theme="light"] .project-archive-button,
 :root[data-theme="light"] .project-pin-button,
 :root[data-theme="light"] .project-input-indicator,
 :root[data-theme="light"] .workstream-view-tab,
@@ -74,8 +75,8 @@
 :root[data-theme="light"] .project-card.selected { background: #e9f1fc; }
 :root[data-theme="light"] .project-status-note { color: #375a89; }
 :root[data-theme="light"] .session-card-path,
-:root[data-theme="light"] .project-pin-button,
-:root[data-theme="light"] .project-move-button { color: #687991; }
+:root[data-theme="light"] .project-archive-button,
+:root[data-theme="light"] .project-pin-button { color: #687991; }
 :root[data-theme="light"] .project-card .project-pin-button.pinned { color: #627187; background: transparent; border-color: transparent; }
 :root[data-theme="light"] .project-live-indicator.live { color: #348464; }
 :root[data-theme="light"] .project-input-indicator,
