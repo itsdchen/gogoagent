@@ -430,8 +430,13 @@ async function testSessionCacheAndDigestEquivalence() {
 
 async function testDesktopSyncRegressions() {
   const {
+    ArchiveUndoTracker,
     HealthPollTracker,
+    WorkstreamDraftStore,
     WorkstreamViewWriter,
+    WorkstreamVisitTracker,
+    buildQuickSwitchOrder,
+    findNextWaitingTarget,
     needsMarkViewedWrite,
   } = await import(path.join(root, 'apps', 'desktop', 'dist', 'renderer', 'desktopSync.js'))
 
@@ -617,6 +622,102 @@ async function testDesktopSyncRegressions() {
 
   const timeoutThenRecoverBoot = await simulateBoot({ failHealthAttempts: 11, waitAttempts: 10 })
   assert.deepEqual({ t: timeoutThenRecoverBoot.terminalLoads, p: timeoutThenRecoverBoot.projectLoads }, { t: 1, p: 1 }, 'recovery after retry timeout must load each list once')
+
+  // Regression 5: ArchiveUndoTracker preserves user-action order across out-of-order responses and failures.
+  const undoTracker = new ArchiveUndoTracker()
+  const projA = { ...project, id: 'ws-a', name: 'Alpha Workstream', archivedAt: '2026-12-18T12:00:00.000Z' }
+  const projB = { ...project, id: 'ws-b', name: 'Beta Workstream', archivedAt: '2026-12-18T12:00:01.000Z' }
+  // User archives A (delayed) then B (fast).
+  const seqA = undoTracker.beginArchive()
+  const seqB = undoTracker.beginArchive()
+  assert.equal(undoTracker.completeArchive(seqB, projB)?.id, 'ws-b', 'B completing first targets B')
+  assert.equal(undoTracker.completeArchive(seqA, projA)?.id, 'ws-b', 'delayed A completing second must keep Undo on B')
+  assert.equal(undoTracker.markRestored('ws-b')?.id, 'ws-a', 'restoring B pops Undo back to A')
+  assert.equal(undoTracker.markRestored('ws-a'), null, 'restoring A clears Undo')
+
+  // User archives A (succeeds) then B (fails) -> A stays undoable.
+  const seqA2 = undoTracker.beginArchive()
+  const seqB2 = undoTracker.beginArchive()
+  assert.equal(undoTracker.completeArchive(seqA2, projA)?.id, 'ws-a')
+  assert.equal(undoTracker.failArchive(seqB2)?.id, 'ws-a', 'failed newer archive must keep earlier completed archive undoable')
+
+  // User archives A (delayed) then B (fails first), then A completes -> A becomes undoable.
+  undoTracker.clear()
+  const seqA3 = undoTracker.beginArchive()
+  const seqB3 = undoTracker.beginArchive()
+  assert.equal(undoTracker.failArchive(seqB3), null)
+  assert.equal(undoTracker.completeArchive(seqA3, projA)?.id, 'ws-a')
+
+  // Regression 6: Workstream switching helpers (recency, quick-switch order, next-waiting traversal, host+workstream draft store).
+  const visits = new WorkstreamVisitTracker()
+  visits.recordVisit('ws-a')
+  visits.recordVisit('ws-b')
+  visits.recordVisit('ws-c')
+  assert.deepEqual(visits.recentIds('ws-c'), ['ws-b', 'ws-a'])
+  assert.equal(visits.previousTarget('ws-c', (id) => id !== 'ws-archived'), 'ws-b')
+  assert.equal(visits.previousTarget('ws-c', (id) => id !== 'ws-b'), 'ws-a', 'archived/moved previous target is skipped')
+  assert.equal(visits.previousTarget('ws-c', () => false), null, 'stays put when no destination is eligible')
+
+  const qsOrder = buildQuickSwitchOrder({
+    sidebarProjectIds: ['ws-c', 'ws-d', 'ws-a', 'ws-b', 'ws-e'],
+    recentProjectIds: visits.recentIds('ws-c'),
+    currentProjectId: 'ws-c',
+    limit: 20,
+  })
+  assert.deepEqual(qsOrder, ['ws-b', 'ws-a', 'ws-c', 'ws-d', 'ws-e'], 'quick switch puts recent excluding current first, then sidebar order without duplicates')
+
+  const waitingEntries = [
+    { workstreamId: 'ws-a', terminalIds: ['t-a1'], waitingTerminalIds: [] },
+    { workstreamId: 'ws-b', terminalIds: ['t-b1', 't-b-mid', 't-b2'], waitingTerminalIds: ['t-b1', 't-b2'] },
+    { workstreamId: 'ws-page2', terminalIds: ['t-p2'], waitingTerminalIds: ['t-p2'] },
+  ]
+  assert.deepEqual(
+    findNextWaitingTarget({ entries: waitingEntries, currentWorkstreamId: 'ws-a', currentTerminalId: null, currentViewIsTerminal: false }),
+    { workstreamId: 'ws-b', terminalId: 't-b1' },
+  )
+  assert.deepEqual(
+    findNextWaitingTarget({ entries: waitingEntries, currentWorkstreamId: 'ws-b', currentTerminalId: 't-b1', currentViewIsTerminal: true }),
+    { workstreamId: 'ws-b', terminalId: 't-b2' },
+  )
+  assert.deepEqual(
+    findNextWaitingTarget({ entries: waitingEntries, currentWorkstreamId: 'ws-b', currentTerminalId: 't-b2', currentViewIsTerminal: true }),
+    { workstreamId: 'ws-page2', terminalId: 't-p2' },
+  )
+  assert.deepEqual(
+    findNextWaitingTarget({ entries: waitingEntries, currentWorkstreamId: 'ws-page2', currentTerminalId: 't-p2', currentViewIsTerminal: true }),
+    { workstreamId: 'ws-b', terminalId: 't-b1' },
+    'next waiting wraps around cleanly',
+  )
+  assert.equal(
+    findNextWaitingTarget({
+      entries: [{ workstreamId: 'ws-b', terminalIds: ['t-b1'], waitingTerminalIds: ['t-b1'] }],
+      currentWorkstreamId: 'ws-b',
+      currentTerminalId: 't-b1',
+      currentViewIsTerminal: true,
+    }),
+    null,
+    'stays put when current terminal is the only waiting prompt',
+  )
+
+  const draftStore = new WorkstreamDraftStore()
+  draftStore.setAsk('local', 'ws-a', {
+    text: 'local question',
+    mode: 'answer',
+    section: 'overview',
+    drawerOpen: true,
+    selection: { start: 5, end: 10, scrollTop: 0 },
+    generation: 1,
+  })
+  draftStore.setAsk('remote:box', 'ws-a', {
+    text: 'remote question',
+    mode: 'answer',
+    section: 'overview',
+    drawerOpen: true,
+    selection: { start: 0, end: 0, scrollTop: 0 },
+    generation: 1,
+  })
+  assert.equal(draftStore.getAsk('local', 'ws-a')?.text, 'local question')
+  assert.equal(draftStore.getAsk('remote:box', 'ws-a')?.text, 'remote question')
 
   // Self-write revision 6 is swallowed; external revision jump 6 -> 8 triggers refresh.
   healthyBoot.tracker.noteSelfViewRevision(6)

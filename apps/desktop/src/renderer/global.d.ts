@@ -142,7 +142,7 @@ declare global {
       projects: {
         list: (options?: { archived?: boolean }) => Promise<import('@gogoagent/shared').Project[]>
         get: (projectId: string) => Promise<import('@gogoagent/shared').ProjectDetail>
-        listEditors: () => Promise<import('../electron/localEditors.js').LocalEditor[]>
+        listEditors: () => Promise<import('../electron/localEditors.js').LocalEditorOption[]>
         openInEditor: (projectId: string, editor: import('../electron/localEditors.js').LocalEditor) => Promise<void>
         markViewed: (projectId: string, terminalId?: string) => Promise<{ view: import('@gogoagent/shared').WorkstreamView; revision?: number }>
         suggestTitle: (projectId: string) => Promise<{ name: string; summary: string }>
@@ -212,6 +212,7 @@ declare global {
         ) => Promise<{ project: import('@gogoagent/shared').Project }>
         getDocument: (id: string) => Promise<import('@gogoagent/shared').WorkstreamDocument>
         listReadableFiles: (id: string) => Promise<{ files: import('@gogoagent/shared').WorkstreamReadableFile[]; partial?: boolean } | import('@gogoagent/shared').WorkstreamReadableFile[]>
+        searchFiles?: (id: string, query: string, limit?: number) => Promise<import('@gogoagent/shared').WorkstreamFileSearchResponse>
         getOverviewExcerpts: (id: string, since?: string) => Promise<import('@gogoagent/shared').WorkstreamOverviewExcerpts>
         readFile: (id: string, filePath: string, terminalId?: string) => Promise<
           | import('@gogoagent/shared').WorkstreamReaderFile
@@ -245,6 +246,7 @@ declare global {
         getRefineStatus: (jobId: string) => Promise<import('@gogoagent/shared').RefineJobStatus>
       }
       terminals: {
+        availableAgents: () => Promise<import('@gogoagent/shared').AgentHarnessKind[] | null>
         create: (input: {
           kind?: TerminalKind
           cwd?: string

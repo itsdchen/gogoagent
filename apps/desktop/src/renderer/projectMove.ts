@@ -466,6 +466,7 @@ export function setupProjectMoves(ui: {
       open(menuId)
     }
     get('project-editors').append(button)
+    return button
   }
 
   return { route, label: (projectId: string) => links.get(projectId)?.label, addEditorAction }

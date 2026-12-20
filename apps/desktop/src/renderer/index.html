@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self' data:; frame-src 'self' gogoagent-sandbox:; connect-src 'none'; base-uri 'none'; object-src 'none'; form-action 'self'" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' data:; frame-src 'self' gogoagent-sandbox:; connect-src 'none'; base-uri 'none'; object-src 'none'; form-action 'self'" />
     <title>gogoagent</title>
     <script src="./themeInit.js"></script>
     <link rel="stylesheet" href="./vendor/xterm.css" />
@@ -372,9 +372,14 @@
                   <span class="button-label">Shell</span>
                 </button>
               </div>
-              <button id="terminal-editor" class="secondary-button project-only hidden" type="button" aria-label="Open in IDE" title="Open workstream folder in an IDE">
-                <span class="button-icon" data-icon="external-link" aria-hidden="true"></span><span class="button-label">IDE</span>
-              </button>
+              <div id="terminal-editor-group" class="terminal-editor-group project-only hidden">
+                <button id="terminal-editor" class="secondary-button" type="button" aria-label="Open in IDE" title="Open workstream folder in an IDE">
+                  <span class="button-icon" data-icon="external-link" aria-hidden="true"></span><span class="button-label">IDE</span>
+                </button>
+                <button id="terminal-editor-switch" class="secondary-button hidden" type="button" popovertarget="terminal-editor-menu" aria-label="Choose IDE" title="Choose IDE">
+                  <span class="button-icon" data-icon="chevron-down" aria-hidden="true"></span>
+                </button>
+              </div>
               <div id="terminal-editor-menu" class="action-menu" popover="auto" role="group" aria-label="Open in IDE"></div>
               <button id="terminal-hud-toggle" class="secondary-button project-only" type="button" aria-expanded="true" aria-controls="terminal-hud-pane" aria-label="Hide progress and approvals" title="Hide progress and approvals">
                 <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
@@ -556,6 +561,8 @@
           <dl>
             <div><dt>Choose a workstream</dt><dd><kbd>Ctrl/Cmd+Shift+P</kbd></dd></div>
             <div><dt>Choose a view or terminal in this workstream</dt><dd><kbd>Ctrl/Cmd+Shift+L</kbd></dd></div>
+            <div><dt>Return to the previous workstream</dt><dd><kbd>Ctrl/Cmd+Shift+B</kbd></dd></div>
+            <div><dt>Jump to the next waiting terminal</dt><dd><kbd>Ctrl/Cmd+Shift+J</kbd></dd></div>
             <div><dt>Toggle workstream scratchpad notes</dt><dd><kbd>Ctrl/Cmd+Shift+N</kbd></dd></div>
             <div><dt>Move through picker results</dt><dd><kbd>↑</kbd> <kbd>↓</kbd></dd></div>
             <div><dt>Open a picker result</dt><dd><kbd>Enter</kbd></dd></div>

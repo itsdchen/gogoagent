@@ -4,16 +4,18 @@ import { access, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 
-const editors = [
+export const editors = [
   { name: 'VS Code', command: 'code', bundle: 'Visual Studio Code.app' },
+  { name: 'Cursor', command: 'cursor', bundle: 'Cursor.app' },
   { name: 'Antigravity', command: 'antigravity', bundle: 'Antigravity.app' },
 ] as const
 export type LocalEditor = typeof editors[number]['name']
+export type LocalEditorOption = { name: LocalEditor; available: boolean }
 type Launcher = { executable: string; args: string[] }
 
 async function findLauncher(editor: typeof editors[number]): Promise<Launcher | undefined> {
-  // Apps started from Finder often have neither editor's CLI on PATH.
-  if (process.platform === 'darwin') {
+  // Apps started from Finder often lack editor CLIs on PATH.
+  if (process.platform === 'darwin' && process.env.GOGOAGENT_TEST_PATH_ONLY_EDITORS !== '1') {
     for (const base of ['/Applications', path.join(os.homedir(), 'Applications')]) {
       const bundle = path.join(base, editor.bundle)
       if (await stat(bundle).then(s => s.isDirectory(), () => false)) {

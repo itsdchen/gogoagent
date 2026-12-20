@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmod, mkdtemp, mkdir, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, rename, rm, symlink, truncate, unlink, utimes, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -10,7 +10,14 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const sidecarModule = path.join(root, 'services/sidecar/dist/services/sidecar/src/lib/workstreamFiles.js')
 const rendererModule = path.join(root, 'apps/desktop/dist/renderer/markdownReader.js')
-const { extractTerminalReaderPaths, listWorkstreamReadableFiles, listWorkstreamReadableFilesWithMeta, readWorkstreamFile } = await import(pathToFileURL(sidecarModule).href)
+const {
+  clearWorkstreamFileIndexCache,
+  extractTerminalReaderPaths,
+  listWorkstreamReadableFiles,
+  listWorkstreamReadableFilesWithMeta,
+  readWorkstreamFile,
+  searchWorkstreamFiles,
+} = await import(pathToFileURL(sidecarModule).href)
 const { renderMarkdownReader } = await import(pathToFileURL(rendererModule).href)
 const base = await mkdtemp(path.join(os.tmpdir(), 'gogoagent-reader-'))
 
@@ -198,6 +205,41 @@ try {
   assert.ok(!largeNames.includes('old-guide.md'), 'original path of renamed file must not appear')
   assert.ok(!largeNames.includes('.env'), 'sensitive .env file must stay excluded')
 
+  // Untracked image ranking regression: 25 untracked PNGs with increasing mtimes
+  // must place output-24.png first (with partial: false), and exceeding the bounded
+  // image candidate cap must surface partial: true so incomplete ranking is flagged.
+  const imageBurstRepo = path.join(base, 'image-burst-repo')
+  await mkdir(imageBurstRepo, { recursive: true })
+  execFileSync('git', ['init', '-q'], { cwd: imageBurstRepo })
+  const baseEpochSec = Math.floor(Date.now() / 1000) - 600
+  for (let i = 0; i < 25; i += 1) {
+    const filePath = path.join(imageBurstRepo, `output-${String(i).padStart(2, '0')}.png`)
+    await writeFile(filePath, png)
+    const stamp = new Date((baseEpochSec + i * 2) * 1000)
+    await utimes(filePath, stamp, stamp)
+  }
+  const imageBurstScan = await listWorkstreamReadableFilesWithMeta({
+    workstreamRoot: imageBurstRepo,
+    gitStatusTimeoutMs: 10_000,
+  })
+  assert.equal(imageBurstScan.partial, false, '25 untracked PNGs should fit cleanly within the bounded image scan')
+  assert.equal(imageBurstScan.files[0]?.name, 'output-24.png', 'newest image output-24.png must lead the list')
+  assert.equal(imageBurstScan.files[1]?.name, 'output-23.png', 'second newest image output-23.png must rank second')
+
+  // Overflowing the bounded image scan (> 160 images) must flag partial: true.
+  for (let i = 25; i < 170; i += 1) {
+    const filePath = path.join(imageBurstRepo, `output-${String(i).padStart(3, '0')}.png`)
+    await writeFile(filePath, png)
+    const stamp = new Date((baseEpochSec + i * 2) * 1000)
+    await utimes(filePath, stamp, stamp)
+  }
+  const imageOverflowScan = await listWorkstreamReadableFilesWithMeta({
+    workstreamRoot: imageBurstRepo,
+    gitStatusTimeoutMs: 10_000,
+  })
+  assert.equal(imageOverflowScan.partial, true, 'exceeding the bounded image candidate cap must set partial: true')
+  assert.ok(imageOverflowScan.files.length > 0, 'bounded image overflow should still return usable image suggestions')
+
   // Timeout regression: a git process that ignores SIGTERM must still be SIGKILLed
   // while returning partial: true with any already-streamed usable suggestions.
   const stubBinDir = path.join(base, 'stub-bin')
@@ -245,6 +287,148 @@ setInterval(() => {}, 1000)
       try { process.kill(stubPid, 'SIGKILL') } catch { /* already dead */ }
     }
   }
+
+  // Workstream filename index & search tests (docs/WORKSTREAM_DOCUMENT_SEARCH.md).
+  const searchRepo = path.join(base, 'search-repo')
+  const outsideSearchFile = path.join(base, 'outside-secret-doc.md')
+  await writeFile(outsideSearchFile, '# Outside Secret\n')
+  await mkdir(path.join(searchRepo, 'api'), { recursive: true })
+  await mkdir(path.join(searchRepo, 'web'), { recursive: true })
+  await mkdir(path.join(searchRepo, 'reports'), { recursive: true })
+  await mkdir(path.join(searchRepo, 'ignored-dir'), { recursive: true })
+  execFileSync('git', ['init', '-q'], { cwd: searchRepo })
+  execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: searchRepo })
+  execFileSync('git', ['config', 'user.name', 'Test'], { cwd: searchRepo })
+  await writeFile(path.join(searchRepo, '.gitignore'), 'ignored-dir/\n*.ignored.md\n')
+  await writeFile(path.join(searchRepo, 'committed-spec.md'), '# Committed Spec\n')
+  await writeFile(path.join(searchRepo, 'api', 'README.md'), '# API Readme\n')
+  await writeFile(path.join(searchRepo, 'web', 'README.md'), '# Web Readme\n')
+  await writeFile(path.join(searchRepo, 'rename-me.md'), '# Rename Me\n')
+  await writeFile(path.join(searchRepo, 'delete-me.md'), '# Delete Me\n')
+  execFileSync('git', ['add', '.gitignore', 'committed-spec.md', 'api/README.md', 'web/README.md', 'rename-me.md', 'delete-me.md'], { cwd: searchRepo })
+  execFileSync('git', ['commit', '-q', '-m', 'seed docs'], { cwd: searchRepo })
+
+  // Ignored, sensitive, and out-of-scope symlink fixtures.
+  await writeFile(path.join(searchRepo, 'ignored-dir', 'hidden-ignored.md'), '# Ignored\n')
+  await writeFile(path.join(searchRepo, 'skip.ignored.md'), '# Ignored\n')
+  await writeFile(path.join(searchRepo, '.env'), 'API_KEY=secret\n')
+  await writeFile(path.join(searchRepo, 'cert.pem'), '-----BEGIN PRIVATE KEY-----\n')
+  await symlink(outsideSearchFile, path.join(searchRepo, 'escape-doc.md'))
+
+  // Create 30 untracked Markdown reports with increasing mtimes so report-00.md falls outside the 24 recent list.
+  const reportBaseSec = Math.floor(Date.now() / 1000) - 500
+  for (let i = 0; i < 30; i += 1) {
+    const reportPath = path.join(searchRepo, 'reports', `report-${String(i).padStart(2, '0')}.md`)
+    await writeFile(reportPath, `# Report ${i}\n`)
+    const stamp = new Date((reportBaseSec + i * 2) * 1000)
+    await utimes(reportPath, stamp, stamp)
+  }
+
+  // 1) Committed file with clean git status is found by exact filename.
+  const committedSearch = await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'committed-spec.md' })
+  assert.equal(committedSearch.files[0]?.displayPath, 'committed-spec.md', 'committed tracked file must be searchable')
+
+  // 2) Oldest of 30 reports (outside 24 recent cap) is found by exact filename.
+  const oldestReportSearch = await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'report-00.md' })
+  assert.equal(oldestReportSearch.files[0]?.displayPath, 'reports/report-00.md', 'oldest of 30 reports must match by exact filename')
+
+  // 3) Duplicate filenames distinguish relative paths; saved file breaks ties & deduplicates when also in recent/mentions.
+  const webReadmeAbs = path.join(searchRepo, 'web', 'README.md')
+  const dupSearch = await searchWorkstreamFiles({
+    workstreamRoot: searchRepo,
+    query: 'README.md',
+    savedPaths: [webReadmeAbs],
+    terminalMentions: [{ rawPath: 'web/README.md', cwd: searchRepo }],
+  })
+  const dupPaths = dupSearch.files.map((f) => f.displayPath)
+  assert.equal(dupPaths[0], 'web/README.md', 'saved README.md must break tie ahead of unsaved duplicate')
+  assert.ok(dupPaths.includes('api/README.md'), 'both duplicate READMEs must appear')
+  assert.equal(dupPaths.filter((p) => p === 'web/README.md').length, 1, 'saved + recent file must appear only once')
+  assert.equal(dupSearch.files[0]?.saved, true)
+
+  const exactPathSearch = await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'api/README.md' })
+  assert.equal(exactPathSearch.files[0]?.displayPath, 'api/README.md', 'exact relative path must rank first')
+
+  // 4) Gitignored, sensitive, and out-of-scope symlinks stay hidden (even if passed in savedPaths!).
+  assert.equal((await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'hidden-ignored.md' })).files.length, 0)
+  assert.equal((await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'skip.ignored.md' })).files.length, 0)
+  assert.equal((await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: '.env', savedPaths: [path.join(searchRepo, '.env')] })).files.length, 0)
+  assert.equal((await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'cert.pem' })).files.length, 0)
+  assert.equal((await searchWorkstreamFiles({
+    workstreamRoot: searchRepo,
+    query: 'escape-doc.md',
+    savedPaths: [path.join(searchRepo, 'escape-doc.md'), outsideSearchFile],
+  })).files.length, 0, 'out-of-scope symlinks and external saved paths must stay hidden')
+
+  // 5) Rename and deletion reflect immediately even when the index is warm.
+  await rename(path.join(searchRepo, 'rename-me.md'), path.join(searchRepo, 'renamed-target.md'))
+  await unlink(path.join(searchRepo, 'delete-me.md'))
+  assert.equal((await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'rename-me.md' })).files.length, 0, 'old name after rename must disappear')
+  assert.equal((await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'renamed-target.md' })).files[0]?.displayPath, 'renamed-target.md', 'new name after rename must appear')
+  assert.equal((await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'delete-me.md' })).files.length, 0, 'deleted file must disappear immediately')
+
+  // 6) Non-Git directory fallback walk + bounded partial flag.
+  const nonGitDir = path.join(base, 'non-git-search')
+  await mkdir(path.join(nonGitDir, 'notes'), { recursive: true })
+  await writeFile(path.join(nonGitDir, 'notes', 'standalone-guide.md'), '# Standalone\n')
+  const nonGitResult = await searchWorkstreamFiles({ workstreamRoot: nonGitDir, query: 'standalone-guide.md' })
+  assert.equal(nonGitResult.files[0]?.displayPath, 'notes/standalone-guide.md', 'non-Git fallback walk must find nested files')
+
+  clearWorkstreamFileIndexCache(searchRepo)
+  const partialIndexResult = await searchWorkstreamFiles({ workstreamRoot: searchRepo, query: 'report', maxIndexedFiles: 5 })
+  assert.equal(partialIndexResult.partial, true, 'exceeding maxIndexedFiles must flag partial: true')
+
+  // 7) Partial index fallback probe still finds a committed file pushed past maxIndexedFiles,
+  // while continuing to respect .gitignore (unsaved ignored files stay hidden; saved files stay visible).
+  const partialCommittedHit = await searchWorkstreamFiles({
+    workstreamRoot: searchRepo,
+    query: 'committed-spec.md',
+    maxIndexedFiles: 5,
+  })
+  assert.equal(partialCommittedHit.partial, true)
+  assert.equal(partialCommittedHit.files[0]?.displayPath, 'committed-spec.md', 'partial index must still find committed file via targeted probe')
+
+  const partialIgnoredRoot = await searchWorkstreamFiles({
+    workstreamRoot: searchRepo,
+    query: 'skip.ignored.md',
+    maxIndexedFiles: 5,
+  })
+  assert.equal(partialIgnoredRoot.files.length, 0, 'partial index must keep unsaved gitignored root file hidden')
+
+  const partialIgnoredDir = await searchWorkstreamFiles({
+    workstreamRoot: searchRepo,
+    query: 'ignored-dir/hidden-ignored.md',
+    maxIndexedFiles: 5,
+  })
+  assert.equal(partialIgnoredDir.files.length, 0, 'partial index must keep unsaved gitignored nested file hidden')
+
+  const partialSavedIgnored = await searchWorkstreamFiles({
+    workstreamRoot: searchRepo,
+    query: 'skip.ignored.md',
+    savedPaths: [path.join(searchRepo, 'skip.ignored.md')],
+    maxIndexedFiles: 5,
+  })
+  assert.equal(partialSavedIgnored.files[0]?.displayPath, 'skip.ignored.md', 'explicitly saved file must remain searchable in partial index')
+
+  // 8) 96 empty files named review-doc.md must not crowd out a readable copy in a deeper folder.
+  const crowdedRepo = path.join(base, 'crowded-empty-repo')
+  await mkdir(crowdedRepo, { recursive: true })
+  execFileSync('git', ['init', '-q'], { cwd: crowdedRepo })
+  for (let i = 0; i < 96; i += 1) {
+    const emptyDir = path.join(crowdedRepo, `a-empty-${String(i).padStart(2, '0')}`)
+    await mkdir(emptyDir, { recursive: true })
+    await writeFile(path.join(emptyDir, 'review-doc.md'), '')
+  }
+  const deepValidDir = path.join(crowdedRepo, 'zzz-deep', 'nested')
+  await mkdir(deepValidDir, { recursive: true })
+  await writeFile(path.join(deepValidDir, 'review-doc.md'), '# Readable review document\n')
+  const crowdedSearch = await searchWorkstreamFiles({ workstreamRoot: crowdedRepo, query: 'review-doc.md' })
+  assert.equal(
+    crowdedSearch.files[0]?.displayPath,
+    'zzz-deep/nested/review-doc.md',
+    '96 empty files must not crowd out the readable deeper copy',
+  )
+  clearWorkstreamFileIndexCache()
 
   process.stdout.write('Workstream file reader smoke passed.\n')
 } finally {

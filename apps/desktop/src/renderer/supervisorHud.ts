@@ -21,7 +21,7 @@ export interface SupervisorHudHostCallbacks {
   onStartInteractiveVerify: (kind: AgentHarnessKind) => Promise<void>
   onOpenDossier: (kind?: AgentHarnessKind) => Promise<void>
   onToggleAutoCheckRisky: (enabled: boolean) => void
-  onShortcut?: (shortcut: 'workstreams' | 'views' | 'notes' | 'help' | 'focus-terminal') => void
+  onShortcut?: (shortcut: 'workstreams' | 'views' | 'notes' | 'previous-workstream' | 'next-waiting' | 'help' | 'focus-terminal') => void
 }
 
 export interface SupervisorHudController {
@@ -1249,6 +1249,8 @@ export function buildHudSrcdoc(nonce: string, initialTheme: 'dark' | 'light'): s
       if (k === 'p') { e.preventDefault(); post('shortcut', { shortcut: 'workstreams' }); return; }
       if (k === 'l') { e.preventDefault(); post('shortcut', { shortcut: 'views' }); return; }
       if (k === 'n') { e.preventDefault(); post('shortcut', { shortcut: 'notes' }); return; }
+      if (k === 'b') { e.preventDefault(); post('shortcut', { shortcut: 'previous-workstream' }); return; }
+      if (k === 'j') { e.preventDefault(); post('shortcut', { shortcut: 'next-waiting' }); return; }
     }
     if (e.key === 'Escape' && !isTypingInField() && !document.querySelector(':popover-open')) {
       post('shortcut', { shortcut: 'focus-terminal' });
@@ -1541,7 +1543,15 @@ export function createSupervisorHudController(
     }
     if (action === 'shortcut') {
       const shortcut = data.shortcut
-      if (shortcut === 'workstreams' || shortcut === 'views' || shortcut === 'notes' || shortcut === 'help' || shortcut === 'focus-terminal') {
+      if (
+        shortcut === 'workstreams'
+        || shortcut === 'views'
+        || shortcut === 'notes'
+        || shortcut === 'previous-workstream'
+        || shortcut === 'next-waiting'
+        || shortcut === 'help'
+        || shortcut === 'focus-terminal'
+      ) {
         callbacks.onShortcut?.(shortcut)
       }
     }

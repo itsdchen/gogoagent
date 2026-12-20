@@ -3,7 +3,15 @@ import { constants as fsConstants } from 'node:fs'
 import { open, readdir, realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import type { WorkstreamImageFile, WorkstreamReadableFile, WorkstreamReadableFileSource, WorkstreamReaderFile, WorkstreamTextFile } from '@gogoagent/shared'
+import type {
+  WorkstreamFileSearchResponse,
+  WorkstreamFileSearchResult,
+  WorkstreamImageFile,
+  WorkstreamReadableFile,
+  WorkstreamReadableFileSource,
+  WorkstreamReaderFile,
+  WorkstreamTextFile,
+} from '@gogoagent/shared'
 
 export type WorkstreamRawReaderFile =
   | WorkstreamTextFile
@@ -12,7 +20,9 @@ export type WorkstreamRawReaderFile =
 const MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
 const MAX_IMAGE_BYTES = 12 * 1024 * 1024
 const MAX_GIT_DOC_CANDIDATES = 80
+const MAX_GIT_IMAGE_CANDIDATES = 160
 const MAX_GIT_OTHER_CANDIDATES = 80
+const MAX_STAT_CANDIDATES = 240
 const DEFAULT_GIT_STATUS_TIMEOUT_MS = 2500
 const MARKDOWN_EXT = /\.(?:md|markdown|mdown)$/i
 const HTML_EXT = /\.(?:html?)$/i
@@ -20,12 +30,14 @@ const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|ico|bmp|avif)$/i
 const BINARY_EXT = /\.(?:svgz|pdf|zip|tar|gz|tgz|bz2|xz|7z|rar|wasm|node|so|dylib|dll|exe|bin|dmg|pkg|deb|rpm|ttf|otf|woff2?|eot|mp3|mp4|mov|avi|mkv|wav|flac|ogg|pyc|pyo|class|o|a|sqlite|db)$/i
 const IGNORED_FILE_NAMES = new Set(['package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lockb', 'Cargo.lock', 'composer.lock'])
 const SOURCE_PRIORITY: Record<WorkstreamReadableFileSource, number> = {
-  agy_doc: 5,
+  agy_doc: 6,
+  saved: 5,
   git_untracked: 4,
   git_modified: 3,
   agent_written: 2,
   terminal_mention: 1,
   agent_read: 0,
+  indexed: -1,
 }
 
 function within(root: string, candidate: string) {
@@ -208,6 +220,7 @@ async function listGitWorkingTreeCandidates(
   return new Promise((resolve) => {
     let settled = false
     let partial = false
+    let priorityOverflow = false
     let skipNextToken = false
     let remainder: Buffer = Buffer.alloc(0)
     const docCandidates: Array<{ rawPath: string; source: WorkstreamReadableFileSource }> = []
@@ -244,11 +257,15 @@ async function listGitWorkingTreeCandidates(
         if (docCandidates.length < MAX_GIT_DOC_CANDIDATES) {
           seen.add(rawPath)
           docCandidates.push({ rawPath, source })
+        } else {
+          priorityOverflow = true
         }
       } else if (IMAGE_EXT.test(rawPath)) {
-        if (imageCandidates.length < 24) {
+        if (imageCandidates.length < MAX_GIT_IMAGE_CANDIDATES) {
           seen.add(rawPath)
           imageCandidates.push({ rawPath, source })
+        } else {
+          priorityOverflow = true
         }
       } else if (otherCandidates.length < MAX_GIT_OTHER_CANDIDATES) {
         seen.add(rawPath)
@@ -275,9 +292,10 @@ async function listGitWorkingTreeCandidates(
         resolve({ candidates: [], partial: false })
         return
       }
+      const otherRoom = Math.max(0, MAX_STAT_CANDIDATES - docCandidates.length - imageCandidates.length)
       resolve({
-        candidates: [...docCandidates, ...imageCandidates, ...otherCandidates].slice(0, MAX_GIT_DOC_CANDIDATES),
-        partial,
+        candidates: [...docCandidates, ...imageCandidates, ...otherCandidates.slice(0, otherRoom)],
+        partial: partial || priorityOverflow,
       })
     }
 
@@ -389,7 +407,14 @@ export async function listWorkstreamReadableFilesWithMeta(input: {
   const explicitExtraRoots = validRoots.filter((root) => root !== realWorkstreamRoot)
   const sensitiveRoots = await resolveSensitiveRoots()
   const resolvedMap = new Map<string, WorkstreamReadableFile>()
-  const entries = [...dedupedByInput.entries()].slice(0, 140)
+  const dedupedEntries = [...dedupedByInput.entries()]
+  // Prioritize documents and images ahead of plain code files before applying the stat cap.
+  dedupedEntries.sort(([leftPath], [rightPath]) => (
+    Number(readableFileKind(rightPath) !== 'text') - Number(readableFileKind(leftPath) !== 'text')
+  ))
+  const entries = dedupedEntries.slice(0, MAX_STAT_CANDIDATES)
+  const cappedPriority = dedupedEntries.length > MAX_STAT_CANDIDATES
+    && dedupedEntries.slice(MAX_STAT_CANDIDATES).some(([candidatePath]) => readableFileKind(candidatePath) !== 'text')
   for (let start = 0; start < entries.length; start += 24) {
     await Promise.all(entries.slice(start, start + 24).map(async ([candidatePath, source]) => {
       try {
@@ -432,7 +457,7 @@ export async function listWorkstreamReadableFilesWithMeta(input: {
       || left.displayPath.localeCompare(right.displayPath)
     ))
     .slice(0, limit)
-  return { files, partial: gitScan.partial }
+  return { files, partial: gitScan.partial || cappedPriority }
 }
 
 export async function listWorkstreamReadableFiles(input: {
@@ -609,4 +634,649 @@ export async function readWorkstreamFile(input: {
     return { ...metadata, base64: bytes.toString('base64') }
   }
   return file
+}
+
+// ---------- Lightweight workstream filename index & search ----------
+
+const MAX_INDEXED_FILES = 60_000
+const MAX_INDEX_CACHE_ROOTS = 32
+const DEFAULT_INDEX_TIMEOUT_MS = 4_000
+const INDEX_TTL_MS = 10_000
+const INDEX_MISS_REFRESH_MIN_AGE_MS = 1_000
+
+interface IndexedFileEntry {
+  absPath: string
+  displayPath: string
+  displayLower: string
+  name: string
+  nameLower: string
+}
+
+interface WorkstreamFileIndexCacheEntry {
+  builtAt: number
+  rootMtimeMs: number
+  gitStamp: string
+  isGitRepo: boolean
+  partial: boolean
+  entries: IndexedFileEntry[]
+}
+
+const workstreamFileIndexCache = new Map<string, WorkstreamFileIndexCacheEntry>()
+const workstreamFileIndexInFlight = new Map<string, Promise<WorkstreamFileIndexCacheEntry>>()
+
+export function clearWorkstreamFileIndexCache(workstreamRoot?: string) {
+  if (!workstreamRoot) {
+    workstreamFileIndexCache.clear()
+    workstreamFileIndexInFlight.clear()
+    return
+  }
+  const resolved = path.resolve(workstreamRoot)
+  workstreamFileIndexCache.delete(resolved)
+  workstreamFileIndexInFlight.delete(resolved)
+}
+
+function normalizePosixPath(value: string): string {
+  return value.replace(/\\/g, '/')
+}
+
+function isIndexableRelativePath(relPosix: string): boolean {
+  if (!relPosix || relPosix.includes('\0')) return false
+  const segments = relPosix.split('/').filter(Boolean)
+  if (!segments.length) return false
+  const lowerSegments = segments.map((segment) => segment.toLowerCase())
+  if (lowerSegments.some((segment) => SENSITIVE_DIR_SEGMENTS.has(segment))) return false
+  if (lowerSegments.includes('.git')) return false
+  const base = segments[segments.length - 1] ?? ''
+  if (!base || IGNORED_FILE_NAMES.has(base)) return false
+  if (BINARY_EXT.test(base)) return false
+  if (SENSITIVE_FILE_RE.test(base) && !SAFE_ENV_TEMPLATE_RE.test(base)) return false
+  if (SENSITIVE_EXT_RE.test(base)) return false
+  return true
+}
+
+function makeIndexedEntry(realWorkstreamRoot: string, relPosix: string): IndexedFileEntry {
+  const displayPath = normalizePosixPath(relPosix).replace(/^\.\//, '')
+  const name = path.posix.basename(displayPath) || displayPath
+  return {
+    absPath: path.join(realWorkstreamRoot, ...displayPath.split('/')),
+    displayPath,
+    displayLower: displayPath.toLowerCase(),
+    name,
+    nameLower: name.toLowerCase(),
+  }
+}
+
+async function readIndexFreshnessStamp(realWorkstreamRoot: string): Promise<{ rootMtimeMs: number; gitStamp: string }> {
+  const [rootStat, gitDirStat, gitIndexStat, gitHeadStat] = await Promise.all([
+    stat(realWorkstreamRoot).catch(() => null),
+    stat(path.join(realWorkstreamRoot, '.git')).catch(() => null),
+    stat(path.join(realWorkstreamRoot, '.git', 'index')).catch(() => null),
+    stat(path.join(realWorkstreamRoot, '.git', 'HEAD')).catch(() => null),
+  ])
+  const rootMtimeMs = rootStat?.mtimeMs ?? 0
+  const gitStamp = [
+    gitDirStat ? `${gitDirStat.mtimeMs}:${gitDirStat.size}` : '',
+    gitIndexStat ? `${gitIndexStat.mtimeMs}:${gitIndexStat.size}` : '',
+    gitHeadStat ? `${gitHeadStat.mtimeMs}:${gitHeadStat.size}` : '',
+  ].join('|')
+  return { rootMtimeMs, gitStamp }
+}
+
+function streamGitLsFilesIndex(
+  realWorkstreamRoot: string,
+  timeoutMs: number,
+  maxFiles: number,
+): Promise<{ ok: boolean; entries: IndexedFileEntry[]; partial: boolean }> {
+  return new Promise((resolve) => {
+    const entries: IndexedFileEntry[] = []
+    let partial = false
+    let settled = false
+    let killTimer: ReturnType<typeof setTimeout> | null = null
+    let trailing = ''
+
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = null
+      }
+    }
+    const finish = (ok: boolean) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeoutTimer)
+      if (!ok && partial) {
+        // Keep killTimer armed until child closes so a SIGTERM-ignoring child is still SIGKILLed.
+      }
+      resolve({ ok, entries, partial })
+    }
+
+    const child = spawn('git', ['-C', realWorkstreamRoot, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+
+    const terminateChild = () => {
+      partial = true
+      try { child.kill('SIGTERM') } catch { /* already exited */ }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          killTimer = null
+          try { child.kill('SIGKILL') } catch { /* already exited */ }
+        }, 500)
+        killTimer.unref()
+      }
+      finish(true)
+    }
+
+    const timeoutTimer = setTimeout(terminateChild, Math.max(200, timeoutMs))
+    timeoutTimer.unref()
+
+    const ingestRel = (rawRel: string) => {
+      const relPosix = normalizePosixPath(rawRel)
+      if (!isIndexableRelativePath(relPosix)) return
+      if (entries.length >= maxFiles) {
+        terminateChild()
+        return
+      }
+      entries.push(makeIndexedEntry(realWorkstreamRoot, relPosix))
+    }
+
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (settled) return
+      const text = trailing + chunk.toString('utf8')
+      const parts = text.split('\0')
+      trailing = parts.pop() ?? ''
+      for (const part of parts) {
+        if (settled) break
+        if (part) ingestRel(part)
+      }
+    })
+
+    child.once('error', () => {
+      clearKillTimer()
+      finish(false)
+    })
+
+    child.once('close', (code) => {
+      clearKillTimer()
+      if (!settled && trailing) ingestRel(trailing)
+      finish(code === 0)
+    })
+  })
+}
+
+async function walkWorkstreamIndexFallback(
+  realWorkstreamRoot: string,
+  timeoutMs: number,
+  maxFiles: number,
+): Promise<{ entries: IndexedFileEntry[]; partial: boolean }> {
+  const entries: IndexedFileEntry[] = []
+  let partial = false
+  const deadline = Date.now() + Math.max(200, timeoutMs)
+  const queue: Array<{ absDir: string; relPrefix: string }> = [{ absDir: realWorkstreamRoot, relPrefix: '' }]
+  let head = 0
+
+  while (head < queue.length) {
+    if (Date.now() >= deadline || entries.length >= maxFiles) {
+      partial = true
+      break
+    }
+    const { absDir, relPrefix } = queue[head++]
+    let dirEntries
+    try {
+      dirEntries = await readdir(absDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of dirEntries) {
+      if (Date.now() >= deadline || entries.length >= maxFiles) {
+        partial = true
+        break
+      }
+      const name = entry.name
+      if (!name || name === '.' || name === '..') continue
+      const lowerName = name.toLowerCase()
+      const relPosix = relPrefix ? `${relPrefix}/${name}` : name
+      if (entry.isDirectory()) {
+        if (IGNORED_SEARCH_DIRS.has(name) || SENSITIVE_DIR_SEGMENTS.has(lowerName) || AGENT_HOME_DIR_SEGMENTS.has(lowerName)) {
+          continue
+        }
+        queue.push({ absDir: path.join(absDir, name), relPrefix: relPosix })
+        continue
+      }
+      if (!entry.isFile() && !entry.isSymbolicLink()) continue
+      if (!isIndexableRelativePath(relPosix)) continue
+      entries.push(makeIndexedEntry(realWorkstreamRoot, relPosix))
+    }
+  }
+
+  return { entries, partial }
+}
+
+async function buildWorkstreamFileIndex(
+  realWorkstreamRoot: string,
+  options: { timeoutMs?: number; maxFiles?: number } = {},
+): Promise<WorkstreamFileIndexCacheEntry> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_INDEX_TIMEOUT_MS
+  const maxFiles = options.maxFiles ?? MAX_INDEXED_FILES
+  const stamp = await readIndexFreshnessStamp(realWorkstreamRoot)
+  const gitResult = await streamGitLsFilesIndex(realWorkstreamRoot, timeoutMs, maxFiles)
+  let entries: IndexedFileEntry[]
+  let partial: boolean
+  if (gitResult.ok) {
+    entries = gitResult.entries
+    partial = gitResult.partial
+  } else {
+    const walkResult = await walkWorkstreamIndexFallback(realWorkstreamRoot, timeoutMs, maxFiles)
+    entries = walkResult.entries
+    partial = walkResult.partial
+  }
+  const built: WorkstreamFileIndexCacheEntry = {
+    builtAt: Date.now(),
+    rootMtimeMs: stamp.rootMtimeMs,
+    gitStamp: stamp.gitStamp,
+    isGitRepo: gitResult.ok,
+    partial,
+    entries,
+  }
+  if (workstreamFileIndexCache.has(realWorkstreamRoot)) {
+    workstreamFileIndexCache.delete(realWorkstreamRoot)
+  }
+  workstreamFileIndexCache.set(realWorkstreamRoot, built)
+  if (workstreamFileIndexCache.size > MAX_INDEX_CACHE_ROOTS) {
+    const oldest = workstreamFileIndexCache.keys().next().value
+    if (oldest) workstreamFileIndexCache.delete(oldest)
+  }
+  return built
+}
+
+async function getOrBuildWorkstreamFileIndex(
+  realWorkstreamRoot: string,
+  options: { forceRefresh?: boolean; timeoutMs?: number; maxFiles?: number } = {},
+): Promise<WorkstreamFileIndexCacheEntry> {
+  if (!options.forceRefresh) {
+    const cached = workstreamFileIndexCache.get(realWorkstreamRoot)
+    if (cached && Date.now() - cached.builtAt <= INDEX_TTL_MS) {
+      const stamp = await readIndexFreshnessStamp(realWorkstreamRoot)
+      if (stamp.rootMtimeMs === cached.rootMtimeMs && stamp.gitStamp === cached.gitStamp) {
+        return cached
+      }
+    }
+  }
+  const existingInFlight = workstreamFileIndexInFlight.get(realWorkstreamRoot)
+  if (existingInFlight) return existingInFlight
+  const task = buildWorkstreamFileIndex(realWorkstreamRoot, options).finally(() => {
+    if (workstreamFileIndexInFlight.get(realWorkstreamRoot) === task) {
+      workstreamFileIndexInFlight.delete(realWorkstreamRoot)
+    }
+  })
+  workstreamFileIndexInFlight.set(realWorkstreamRoot, task)
+  return task
+}
+
+export function scoreFileSearchMatch(query: string, name: string, displayPath: string): number {
+  const normalizedQuery = normalizePosixPath(query.trim().toLowerCase()).replace(/^\.\//, '')
+  if (!normalizedQuery) return 0
+  const nameLower = name.toLowerCase()
+  const displayLower = normalizePosixPath(displayPath.toLowerCase())
+  const terms = normalizedQuery.split(/\s+/).filter(Boolean)
+  if (!terms.length) return 0
+  for (const term of terms) {
+    if (!displayLower.includes(term) && !nameLower.includes(term)) return 0
+  }
+  if (nameLower === normalizedQuery || displayLower === normalizedQuery) return 600
+  const stem = nameLower.replace(/\.[^.]+$/, '')
+  if (stem && stem === normalizedQuery) return 520
+  if (nameLower.startsWith(normalizedQuery)) return 440
+  if (displayLower.endsWith(`/${normalizedQuery}`)) return 380
+  if (terms.every((term) => nameLower.includes(term))) return 320
+  if (displayLower.startsWith(normalizedQuery)) return 240
+  if (displayLower.includes(normalizedQuery)) return 180
+  return 120
+}
+
+export async function searchWorkstreamFiles(input: {
+  workstreamRoot: string
+  query: string
+  agyBrainRoot?: string
+  agyBrainRoots?: string[]
+  transcriptFiles?: Array<{ path: string; evidence: 'touched' | 'inspected'; lastActivityAt?: string }>
+  terminalMentions?: Array<{ rawPath: string; cwd: string }>
+  savedPaths?: string[]
+  limit?: number
+  indexTimeoutMs?: number
+  maxIndexedFiles?: number
+}): Promise<WorkstreamFileSearchResponse> {
+  const query = input.query.trim()
+  const limit = Math.max(1, Math.min(input.limit ?? 30, 60))
+  if (!query) return { query: '', files: [] }
+
+  const scopedAgyRoots = input.agyBrainRoots ?? []
+  const roots = [input.workstreamRoot, input.agyBrainRoot, ...scopedAgyRoots].filter((root): root is string => Boolean(root))
+  const [realWorkstreamRoot, allowedRoots, agyCandidates, sensitiveRoots] = await Promise.all([
+    realpath(input.workstreamRoot).catch(() => path.resolve(input.workstreamRoot)),
+    Promise.all(roots.map(async (root) => realpath(root).catch(() => null))),
+    listAgyDocCandidates(scopedAgyRoots),
+    resolveSensitiveRoots(),
+  ])
+  const validRoots = allowedRoots.filter((root): root is string => Boolean(root))
+  if (!validRoots.length) return { query, files: [] }
+  const explicitExtraRoots = validRoots.filter((root) => root !== realWorkstreamRoot)
+
+  // Canonicalize saved reading-list paths so we can include & prioritize them even after restarts.
+  const savedRealPaths = new Set<string>()
+  const extraRawCandidates = new Map<string, { candidatePath: string; displayPath: string; name: string; source: WorkstreamReadableFileSource; saved?: boolean }>()
+
+  const registerExtraCandidate = (candidatePath: string, source: WorkstreamReadableFileSource, saved = false) => {
+    const resolvedInput = path.resolve(candidatePath)
+    const displayPath = within(realWorkstreamRoot, resolvedInput)
+      ? normalizePosixPath(path.relative(realWorkstreamRoot, resolvedInput) || path.basename(resolvedInput))
+      : path.basename(resolvedInput)
+    const name = path.basename(resolvedInput)
+    const existing = extraRawCandidates.get(resolvedInput)
+    if (!existing) {
+      extraRawCandidates.set(resolvedInput, { candidatePath: resolvedInput, displayPath, name, source, saved })
+    } else {
+      if (saved) existing.saved = true
+      if (SOURCE_PRIORITY[source] > SOURCE_PRIORITY[existing.source]) existing.source = source
+    }
+  }
+
+  for (const rawSaved of input.savedPaths ?? []) {
+    const expanded = expandUserPath(rawSaved)
+    if (!expanded || expanded.includes('\0')) continue
+    const abs = path.isAbsolute(expanded) ? expanded : path.resolve(realWorkstreamRoot, expanded)
+    const real = await realpath(abs).catch(() => null)
+    if (real) {
+      savedRealPaths.add(real)
+      registerExtraCandidate(real, 'saved', true)
+    }
+  }
+  for (const item of agyCandidates) registerExtraCandidate(item.rawPath, item.source)
+  for (const item of input.transcriptFiles ?? []) {
+    if (!item.path) continue
+    if (item.evidence === 'inspected' && !isDocumentPath(item.path) && !IMAGE_EXT.test(item.path)) continue
+    registerExtraCandidate(
+      path.resolve(realWorkstreamRoot, expandUserPath(item.path)),
+      item.evidence === 'touched' ? 'agent_written' : 'agent_read',
+    )
+  }
+  for (const mention of input.terminalMentions ?? []) {
+    const expanded = expandUserPath(mention.rawPath)
+    if (!expanded || expanded.includes('\0')) continue
+    registerExtraCandidate(path.resolve(mention.cwd || realWorkstreamRoot, expanded), 'terminal_mention')
+  }
+
+  let index = await getOrBuildWorkstreamFileIndex(realWorkstreamRoot, {
+    timeoutMs: input.indexTimeoutMs,
+    maxFiles: input.maxIndexedFiles,
+  })
+
+  const collectMatches = (targetIndex: WorkstreamFileIndexCacheEntry) => {
+    const byInputPath = new Map<string, {
+      candidatePath: string
+      displayPath: string
+      name: string
+      source: WorkstreamReadableFileSource
+      saved: boolean
+      score: number
+    }>()
+
+    for (const entry of targetIndex.entries) {
+      const score = scoreFileSearchMatch(query, entry.name, entry.displayPath)
+      if (score <= 0) continue
+      const saved = savedRealPaths.has(entry.absPath)
+      byInputPath.set(entry.absPath, {
+        candidatePath: entry.absPath,
+        displayPath: entry.displayPath,
+        name: entry.name,
+        source: saved ? 'saved' : 'indexed',
+        saved,
+        score,
+      })
+    }
+
+    for (const extra of extraRawCandidates.values()) {
+      const score = scoreFileSearchMatch(query, extra.name, extra.displayPath)
+      if (score <= 0) continue
+      const existing = byInputPath.get(extra.candidatePath)
+      if (!existing) {
+        byInputPath.set(extra.candidatePath, {
+          candidatePath: extra.candidatePath,
+          displayPath: extra.displayPath,
+          name: extra.name,
+          source: extra.source,
+          saved: Boolean(extra.saved || savedRealPaths.has(extra.candidatePath)),
+          score,
+        })
+      } else {
+        existing.saved = existing.saved || Boolean(extra.saved)
+        if (SOURCE_PRIORITY[extra.source] > SOURCE_PRIORITY[existing.source]) {
+          existing.source = extra.source
+        }
+        if (score > existing.score) existing.score = score
+      }
+    }
+
+    return [...byInputPath.values()].sort((a, b) => (
+      b.score - a.score
+      || Number(b.saved) - Number(a.saved)
+      || SOURCE_PRIORITY[b.source] - SOURCE_PRIORITY[a.source]
+      || a.displayPath.length - b.displayPath.length
+      || a.displayPath.localeCompare(b.displayPath)
+    ))
+  }
+
+function streamTargetedGitSearch(
+  realWorkstreamRoot: string,
+  rawQuery: string,
+  timeoutMs = 1500,
+  maxMatches = 120,
+): Promise<IndexedFileEntry[]> {
+  const normalized = normalizePosixPath(rawQuery.trim()).replace(/^\.\//, '')
+  if (!normalized || normalized.includes('\0') || normalized.startsWith('-')) return Promise.resolve([])
+  const escaped = normalized.replace(/[\\*?[\]]/g, (ch) => `\\${ch}`)
+  const pathspec = `:(icase)*${escaped}*`
+  return new Promise((resolve) => {
+    const entries: IndexedFileEntry[] = []
+    let settled = false
+    let trailing = ''
+    let killTimer: ReturnType<typeof setTimeout> | null = null
+    const clearKillTimer = () => {
+      if (killTimer) {
+        clearTimeout(killTimer)
+        killTimer = null
+      }
+    }
+    const finish = () => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeoutTimer)
+      resolve(entries)
+    }
+    const child = spawn('git', ['-C', realWorkstreamRoot, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', pathspec], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+    const terminate = () => {
+      try { child.kill('SIGTERM') } catch { /* exited */ }
+      if (!killTimer) {
+        killTimer = setTimeout(() => {
+          killTimer = null
+          try { child.kill('SIGKILL') } catch { /* exited */ }
+        }, 500)
+        killTimer.unref()
+      }
+      finish()
+    }
+    const timeoutTimer = setTimeout(terminate, Math.max(200, timeoutMs))
+    timeoutTimer.unref()
+    const ingest = (rawRel: string) => {
+      const relPosix = normalizePosixPath(rawRel)
+      if (!isIndexableRelativePath(relPosix)) return
+      if (entries.length >= maxMatches) {
+        terminate()
+        return
+      }
+      entries.push(makeIndexedEntry(realWorkstreamRoot, relPosix))
+    }
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (settled) return
+      const text = trailing + chunk.toString('utf8')
+      const parts = text.split('\0')
+      trailing = parts.pop() ?? ''
+      for (const part of parts) {
+        if (settled) break
+        if (part) ingest(part)
+      }
+    })
+    child.once('error', () => { clearKillTimer(); finish() })
+    child.once('close', () => {
+      clearKillTimer()
+      if (!settled && trailing) ingest(trailing)
+      finish()
+    })
+  })
+}
+
+  let rankedCandidates = collectMatches(index)
+  // If a cached index had zero matches and may predate a nested file creation or rename,
+  // refresh once on demand (immediately for modest repos; throttled for huge repos).
+  const missRefreshCooldownMs = index.partial || index.entries.length >= 5_000
+    ? INDEX_MISS_REFRESH_MIN_AGE_MS
+    : 0
+  if (rankedCandidates.length === 0 && Date.now() - index.builtAt >= missRefreshCooldownMs) {
+    index = await getOrBuildWorkstreamFileIndex(realWorkstreamRoot, {
+      forceRefresh: true,
+      timeoutMs: input.indexTimeoutMs,
+      maxFiles: input.maxIndexedFiles,
+    })
+    rankedCandidates = collectMatches(index)
+  }
+
+  // When a large directory caused a partial index, probe targeted git ls-files matches
+  // (respecting .gitignore) in Git repos, or direct relative paths in non-Git folders,
+  // so committed or nested files pushed past the index cap still appear with identical discovery rules.
+  if (index.partial) {
+    const normalizedQueryPath = normalizePosixPath(query).replace(/^\.\//, '')
+    const fallbackEntries: IndexedFileEntry[] = []
+    if (index.isGitRepo) {
+      const gitTargeted = await streamTargetedGitSearch(realWorkstreamRoot, query)
+      fallbackEntries.push(...gitTargeted)
+    } else if (normalizedQueryPath && !normalizedQueryPath.includes('\0') && !path.isAbsolute(normalizedQueryPath)) {
+      const directAbs = path.resolve(realWorkstreamRoot, normalizedQueryPath)
+      if (within(realWorkstreamRoot, directAbs)) {
+        fallbackEntries.push(makeIndexedEntry(realWorkstreamRoot, path.relative(realWorkstreamRoot, directAbs)))
+      }
+    }
+    if (fallbackEntries.length) {
+      const seenPaths = new Set(rankedCandidates.map((entry) => entry.candidatePath))
+      for (const entry of fallbackEntries) {
+        if (seenPaths.has(entry.absPath)) continue
+        const score = scoreFileSearchMatch(query, entry.name, entry.displayPath)
+        if (score <= 0) continue
+        seenPaths.add(entry.absPath)
+        const saved = savedRealPaths.has(entry.absPath)
+        rankedCandidates.push({
+          candidatePath: entry.absPath,
+          displayPath: entry.displayPath,
+          name: entry.name,
+          source: saved ? 'saved' : 'indexed',
+          saved,
+          score,
+        })
+      }
+      rankedCandidates.sort((a, b) => (
+        b.score - a.score
+        || Number(b.saved) - Number(a.saved)
+        || SOURCE_PRIORITY[b.source] - SOURCE_PRIORITY[a.source]
+        || a.displayPath.length - b.displayPath.length
+        || a.displayPath.localeCompare(b.displayPath)
+      ))
+    }
+  }
+
+  // Validate matched candidates in batches through Reader's realpath, root scope,
+  // sensitive-file, and size checks, continuing past skipped/empty files up to a safe cap.
+  const MAX_SEARCH_STAT_ATTEMPTS = 1_000
+  const maxStatCandidates = Math.min(rankedCandidates.length, Math.max(limit * 4, MAX_SEARCH_STAT_ATTEMPTS))
+  const resolvedByRealPath = new Map<string, { file: WorkstreamFileSearchResult; score: number }>()
+  let minResolvedScore = Number.POSITIVE_INFINITY
+  let statTruncated = false
+
+  for (let start = 0; start < maxStatCandidates; start += 24) {
+    const batch = rankedCandidates.slice(start, Math.min(start + 24, maxStatCandidates))
+    if (
+      resolvedByRealPath.size >= limit
+      && batch[0]
+      && batch[0].score < minResolvedScore
+    ) {
+      break
+    }
+    await Promise.all(batch.map(async (candidate) => {
+      try {
+        const resolved = await realpath(candidate.candidatePath)
+        if (!validRoots.some((root) => within(root, resolved))) return
+        const isSaved = candidate.saved || savedRealPaths.has(resolved)
+        if (!isSaved && isIgnoredReadableCandidate(resolved)) return
+        if (BINARY_EXT.test(resolved)) return
+        if (isSensitiveReadablePath(resolved, explicitExtraRoots, sensitiveRoots)) return
+        const info = await stat(resolved)
+        const kind = readableFileKind(resolved)
+        if (!info.isFile() || info.size <= 0 || info.size > (kind === 'image' ? MAX_IMAGE_BYTES : MAX_TEXT_FILE_BYTES)) return
+        const name = path.basename(resolved)
+        const displayPath = within(realWorkstreamRoot, resolved)
+          ? normalizePosixPath(path.relative(realWorkstreamRoot, resolved) || name)
+          : name
+        const score = Math.max(candidate.score, scoreFileSearchMatch(query, name, displayPath))
+        const result: WorkstreamFileSearchResult = {
+          path: resolved,
+          displayPath,
+          name,
+          kind,
+          source: isSaved && candidate.source === 'indexed' ? 'saved' : candidate.source,
+          size: info.size,
+          modifiedAt: info.mtime.toISOString(),
+          ...(isSaved ? { saved: true } : {}),
+        }
+        const existing = resolvedByRealPath.get(resolved)
+        if (!existing) {
+          resolvedByRealPath.set(resolved, { file: result, score })
+          if (score < minResolvedScore) minResolvedScore = score
+        } else {
+          const mergedSaved = Boolean(existing.file.saved || result.saved)
+          const betterSource = SOURCE_PRIORITY[result.source] > SOURCE_PRIORITY[existing.file.source]
+            ? result.source
+            : existing.file.source
+          resolvedByRealPath.set(resolved, {
+            file: {
+              ...existing.file,
+              source: betterSource,
+              ...(mergedSaved ? { saved: true } : {}),
+            },
+            score: Math.max(existing.score, score),
+          })
+        }
+      } catch {
+        // Ignore deleted, renamed-away, or inaccessible paths immediately.
+      }
+    }))
+    if (start + 24 >= maxStatCandidates && rankedCandidates.length > maxStatCandidates && resolvedByRealPath.size < limit) {
+      statTruncated = true
+    }
+  }
+
+  const files = [...resolvedByRealPath.values()]
+    .sort((left, right) => (
+      right.score - left.score
+      || Number(Boolean(right.file.saved)) - Number(Boolean(left.file.saved))
+      || Number(right.file.source !== 'indexed') - Number(left.file.source !== 'indexed')
+      || right.file.modifiedAt.localeCompare(left.file.modifiedAt)
+      || left.file.displayPath.length - right.file.displayPath.length
+      || left.file.displayPath.localeCompare(right.file.displayPath)
+    ))
+    .slice(0, limit)
+    .map((entry) => entry.file)
+
+  return (index.partial || statTruncated) ? { query, files, partial: true } : { query, files }
 }

@@ -26,7 +26,12 @@ import {
 } from './lib/parseTranscript.js'
 import { parseCodexTranscript, searchCodexTranscriptFile } from './lib/parseCodexTranscript.js'
 import { loadAgyConversationSessions, loadAgyWorkspaceResume } from './lib/agyConversations.js'
-import { extractTerminalReaderPaths, listWorkstreamReadableFilesWithMeta, readWorkstreamFileRaw } from './lib/workstreamFiles.js'
+import {
+  extractTerminalReaderPaths,
+  listWorkstreamReadableFilesWithMeta,
+  readWorkstreamFileRaw,
+  searchWorkstreamFiles,
+} from './lib/workstreamFiles.js'
 import { extractOverviewChangeDigest, extractOverviewSessionSummary } from './lib/overviewExcerpts.js'
 import { decisionPromptFromLog, decisionQuestion } from './lib/decisionPrompt.js'
 import { getAllAutoTitles } from './lib/autoTitleStore.js'
@@ -38,6 +43,7 @@ import { beginScan, endScan, getLastActivity, getState, recordActivity, recordEr
 import {
   addTerminalEventListener,
   closeTerminal,
+  availableTerminalAgents,
   createTerminal,
   hasTerminal,
   killTerminal,
@@ -1677,6 +1683,12 @@ const server = http.createServer(async (req, res) => {
     return
   }
 
+  if (url.pathname === '/terminals/available-agents' && req.method === 'GET') {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(await availableTerminalAgents()))
+    return
+  }
+
   if (url.pathname === '/terminals') {
     if (req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'application/json' })
@@ -2104,9 +2116,10 @@ const server = http.createServer(async (req, res) => {
   }
 
   const readableFilesMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/readable-files$/)
-  if (readableFilesMatch && req.method === 'GET') {
+  const searchFilesMatch = url.pathname.match(/^\/workstreams\/([^/]+)\/search-files$/)
+  if ((readableFilesMatch || searchFilesMatch) && req.method === 'GET') {
     try {
-      const workstreamId = decodeURIComponent(readableFilesMatch[1])
+      const workstreamId = decodeURIComponent((readableFilesMatch ?? searchFilesMatch)![1])
       const generation = await getGenerationForWorkstream(workstreamId)
       const project = generation.snapshot.workstreams.find((entry) => entry.id === workstreamId)
       if (!project) {
@@ -2158,18 +2171,40 @@ const server = http.createServer(async (req, res) => {
           // Ignore unreadable terminal logs.
         }
       }
-      const { files, partial } = await listWorkstreamReadableFilesWithMeta({
-        workstreamRoot: project.repoRoot,
-        agyBrainRoots: allExtraRoots,
-        transcriptFiles,
-        terminalMentions,
-      })
-      res.writeHead(200, { 'content-type': 'application/json' })
-      res.end(JSON.stringify(partial ? { files, partial: true } : { files }))
+      if (searchFilesMatch) {
+        const q = (url.searchParams.get('q') ?? '').trim().slice(0, 200)
+        const rawLimit = Number(url.searchParams.get('limit') ?? 30)
+        const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(Math.floor(rawLimit), 60)) : 30
+        const uiState = await getWorkspaceUiState()
+        const savedPaths = uiState.readingFilesByWorkstream[workstreamId] ?? []
+        const result = await searchWorkstreamFiles({
+          workstreamRoot: project.repoRoot,
+          agyBrainRoots: allExtraRoots,
+          transcriptFiles,
+          terminalMentions,
+          savedPaths,
+          query: q,
+          limit,
+        })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(result))
+      } else {
+        const { files, partial } = await listWorkstreamReadableFilesWithMeta({
+          workstreamRoot: project.repoRoot,
+          agyBrainRoots: allExtraRoots,
+          transcriptFiles,
+          terminalMentions,
+        })
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(partial ? { files, partial: true } : { files }))
+      }
     } catch (error) {
       if (error instanceof HttpRequestError || error instanceof URIError) throw error
       res.writeHead(500, { 'content-type': 'application/json' })
-      res.end(JSON.stringify({ error: 'Could not list workstream files', detail: error instanceof Error ? error.message : String(error) }))
+      res.end(JSON.stringify({
+        error: searchFilesMatch ? 'Could not search workstream files' : 'Could not list workstream files',
+        detail: error instanceof Error ? error.message : String(error),
+      }))
     }
     return
   }

@@ -22,6 +22,7 @@ import type {
   WorkstreamChatResponse,
   WorkstreamDocumentSections,
   WorkLocationRecord,
+  WorkstreamFileSearchResult,
   WorkstreamImageFile,
   WorkstreamOverviewExcerpts,
   WorkstreamReadableFile,
@@ -53,7 +54,20 @@ import {
   type SessionDigestSummary,
   type WorkstreamChangeDigest,
 } from './sessionCache.js'
-import { HealthPollTracker, WorkstreamViewWriter } from './desktopSync.js'
+import {
+  ArchiveUndoTracker,
+  HealthPollTracker,
+  WorkstreamDraftStore,
+  WorkstreamViewWriter,
+  WorkstreamVisitTracker,
+  buildQuickSwitchOrder,
+  findNextWaitingTarget,
+  scoreWorkstreamFileMatch,
+  type DocumentDraftReviewMeta,
+  type DocumentDraftSnapshot,
+  type DocumentDraftState,
+  type TextFieldSelection,
+} from './desktopSync.js'
 
 type TerminalKind = 'shell' | 'claude' | 'codex' | 'agy'
 type AgentTerminalKind = Exclude<TerminalKind, 'shell'>
@@ -197,7 +211,9 @@ const workstreamViewTabs = document.querySelector('#workstream-view-tabs') as HT
 const viewButtons = [...workstreamViewTabs.querySelectorAll<HTMLButtonElement>('.workstream-view-tab')]
 const workstreamActions = document.querySelector('.workstream-action-row') as HTMLElement
 const terminalLaunchControls = document.querySelector('#terminal-launch-controls') as HTMLElement
+const terminalEditorGroup = document.querySelector('#terminal-editor-group') as HTMLElement
 const terminalEditor = document.querySelector('#terminal-editor') as HTMLButtonElement
+const terminalEditorSwitch = document.querySelector('#terminal-editor-switch') as HTMLButtonElement
 const terminalEditorMenu = document.querySelector('#terminal-editor-menu') as HTMLElement
 const workstreamsToggle = document.querySelector('#workstreams-toggle') as HTMLButtonElement
 const workstreamsToggleCount = document.querySelector('#workstreams-toggle-count') as HTMLElement
@@ -517,7 +533,21 @@ let stateEditing = false
 let currentWorkstreamDocument: WorkstreamDocument | null = null
 let pendingWorkstreamDocument: WorkstreamDocument | null = null
 let documentEditing = false
+let documentDraftBaseRevision: number | null = null
+let documentDraftBaseSections: WorkstreamDocumentSections | null = null
+let documentDraftReview: DocumentDraftReviewMeta | undefined
+let documentDraftActiveField: keyof WorkstreamDocumentSections = 'overview'
+let documentDraftConflictRevision: number | undefined
+let documentDraftConflictSections: Partial<Record<keyof WorkstreamDocumentSections, string>> | undefined
+let documentDraftSuspendedManual: DocumentDraftSnapshot | undefined
+const documentDraftVersionByWorkstream = new Map<string, number>()
+let documentDraftVersionCounter = 0
+const documentSavesInFlight = new Map<string, { submittedVersion: number; baseRevision: number }>()
 let documentBusyWorkstreamId: string | null = null
+function isDocumentBusy(workstreamId?: string | null): boolean {
+  return Boolean(workstreamId && (documentBusyWorkstreamId === workstreamId || documentSavesInFlight.has(workstreamId)))
+}
+const MAX_OVERVIEW_CHAT_CHARS = 2000
 let autoDocumentSettings: AutoDocumentSettings | null = null
 let autoDocumentToggleBusy = false
 let currentHostSession: HostSessionInfo | null = null
@@ -528,12 +558,41 @@ let changeSessionCount = 0
 let changeSessionLoad: 'loading' | 'loaded' | 'error' = 'loading'
 type OverviewChatTurn = { role: 'user' | 'assistant'; text: string; response?: WorkstreamChatResponse }
 const overviewChatByWorkstream = new Map<string, OverviewChatTurn[]>()
-let overviewChatBusy = false
+const overviewChatBusyWorkstreams = new Set<string>()
+const workstreamVisitTracker = new WorkstreamVisitTracker()
+const workstreamDrafts = new WorkstreamDraftStore()
+const askDraftGenerationByWorkstream = new Map<string, number>()
+let askDraftGenerationCounter = 0
+let switcherFrozenOrder: string[] | null = null
+const SWITCHER_FILE_SEARCH_DEBOUNCE_MS = 80
+let switcherUserMovedSelection = false
+let switcherPendingEnter: {
+  openGeneration: number
+  searchGeneration: number
+  workstreamId: string
+  query: string
+} | null = null
+let switcherFileSearchGeneration = 0
+let switcherFileSearchTimer: number | null = null
+let switcherFileSearchFlush: (() => void) | null = null
+let switcherFileSearchWorkstreamId: string | null = null
+let switcherFileSearchCompletedQuery = ''
+let switcherFileSearchLoading = false
+let switcherFileSearchPartial = false
+let switcherFileSearchFallbackLocal = false
+let switcherFileSearchResults: WorkstreamFileSearchResult[] = []
+const DRAFT_HOST_KEY = window.gogoagent.system.remote
+  ? `remote:${document.title || 'host'}`
+  : 'local'
+function currentDraftHostKey(): string {
+  return DRAFT_HOST_KEY
+}
 let investigations: LinkedInvestigation[] = []
 let investigationParentLink: LinkedInvestigation | undefined
 let investigationParentName = ''
 let investigationBusy = false
 let investigationStartPending: { id: string; kind: AgentTerminalKind } | null = null
+let availableAgents: Set<AgentTerminalKind> | null = null
 
 const GLOBAL_CWD_STORAGE_KEY = 'gogoagent.globalCwd'
 const GLOBAL_CWD_RECENTS_STORAGE_KEY = 'gogoagent.recentCwds.v1'
@@ -654,6 +713,14 @@ let workspaceUiPatchesInFlight = 0
 let workspaceUiMutationGeneration = 0
 let switcherOpenGeneration = 0
 const readerLastOpenByWorkstream = new Map<string, { path: string; terminalId: string | null }>()
+interface ReaderImageViewState {
+  path: string
+  actualSize: boolean
+  scrollLeft: number
+  scrollTop: number
+}
+const readerImageViewByWorkstream = new Map<string, ReaderImageViewState>()
+const MAX_READER_IMAGE_VIEW_STATES = 64
 let readerWorkstreamId: string | null = null
 let readerTerminalId: string | null = null
 type ReaderImage = Omit<WorkstreamImageFile, 'base64'> & { image: HTMLImageElement; objectUrl?: string }
@@ -802,8 +869,6 @@ interface ContinuationReview {
   supportsDraft: boolean
   cwd: string
   targetKind: AgentTerminalKind
-  resumeSessionId?: string
-  resumeSessionTitle?: string
   context?: string
   repository: RepositoryState
 }
@@ -1039,14 +1104,64 @@ function rememberDirectory(directory: string) {
   localStorage.setItem(GLOBAL_CWD_RECENTS_STORAGE_KEY, JSON.stringify(recent))
 }
 
+function canLaunch(kind: TerminalKind) {
+  return kind === 'shell' || availableAgents === null || availableAgents.has(kind)
+}
+
+function firstAvailableAgent() {
+  return (['claude', 'codex', 'agy'] as const).find(canLaunch)
+}
+
+function missingCommandHint(kind: TerminalKind) {
+  const host = window.gogoagent.system.remote ? 'the remote machine' : 'this machine'
+  return `The “${kind}” command wasn’t detected on ${host}.`
+}
+
+function updateAgentSelect(select: HTMLSelectElement) {
+  select.querySelector('option[value=""]')?.remove()
+  for (const option of select.options) {
+    const kind = option.value as AgentTerminalKind
+    option.disabled = !canLaunch(kind)
+    option.title = option.disabled ? missingCommandHint(kind) : ''
+  }
+  select.disabled = availableAgents?.size === 0
+  if (select.disabled) select.add(new Option('No agents detected', '', false, true))
+  else if (!canLaunch(select.value as AgentTerminalKind)) select.value = firstAvailableAgent() ?? ''
+}
+
+async function refreshAgentAvailability() {
+  // Older sidecars and unsupported shells leave the manual launch choices usable.
+  const agents = await window.gogoagent.terminals.availableAgents().catch(() => null)
+  availableAgents = Array.isArray(agents) ? new Set(agents) : null
+  const kind = selectedGlobalLaunchKind()
+  // Never redirect a task the user has already typed to another agent.
+  if (!canLaunch(kind) && !globalTask.value.trim() && !globalLaunchInFlight) {
+    setGlobalLaunchKind(firstAvailableAgent() ?? 'shell', false)
+  } else {
+    updateGlobalLaunchControls()
+  }
+  const branch = document.querySelector<HTMLButtonElement>('#project-branch')!
+  branch.disabled = availableAgents?.size === 0
+  branch.title = branch.disabled ? 'A handoff needs an installed agent.' : ''
+  if (readerActionDialog.open) renderReaderActionDialogMode()
+  if (investigations.length) renderInvestigations()
+  resumeListKey = ''
+  renderWorkstreamLaunchLabels(currentDetail)
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.timeline-resume-button')) {
+    const agent = button.dataset.agentKind as AgentTerminalKind
+    button.disabled = !canLaunch(agent)
+    button.title = button.disabled ? missingCommandHint(agent) : `Resume this ${terminalLabel(agent)} conversation.`
+  }
+}
+
 function selectedGlobalLaunchKind(): TerminalKind {
   const selected = globalLaunchKindInputs.find((input) => input.checked)?.value
   return selected === 'codex' || selected === 'agy' || selected === 'shell' ? selected : 'claude'
 }
 
-function setGlobalLaunchKind(kind: TerminalKind) {
+function setGlobalLaunchKind(kind: TerminalKind, remember = true) {
   for (const input of globalLaunchKindInputs) input.checked = input.value === kind
-  localStorage.setItem(GLOBAL_LAUNCH_KIND_STORAGE_KEY, kind)
+  if (remember) localStorage.setItem(GLOBAL_LAUNCH_KIND_STORAGE_KEY, kind)
   const label = terminalLabel(kind)
   newWorkstreamButton.innerHTML = buttonContent(terminalKindIcon(kind), `Start ${label}`)
   newWorkstreamButton.title = `Start ${label} in this directory.`
@@ -1399,17 +1514,58 @@ function openReaderInKnowledgeDesk(context: ReaderPassageContext) {
   setKnowledgeOpen(true)
   overviewChatMode.value = 'answer'
   renderOverviewChat()
-  if (context.batchNotes) {
-    const clipped = context.excerpt.length > 1200 ? `${context.excerpt.slice(0, 1199).trim()}…` : context.excerpt
-    overviewChatQuestion.value = `Questions from my reading notes:\n\n${clipped}\n\n`
-  } else {
-    const header = `Regarding ${context.displayPath}${context.heading ? ` (§ ${context.heading})` : ''}:`
-    const clipped = context.excerpt.length > 700 ? `${context.excerpt.slice(0, 699).trim()}…` : context.excerpt
-    const quoted = clipped.split('\n').map((line) => `> ${line}`).join('\n')
-    overviewChatQuestion.value = `${header}\n${quoted}\n\n`
+  const existing = overviewChatQuestion.value
+  const existingTrimmed = existing.replace(/\s+$/, '')
+  const separator = existingTrimmed ? '\n\n' : ''
+  const remainingBudget = MAX_OVERVIEW_CHAT_CHARS - existingTrimmed.length - separator.length
+  const prefix = context.batchNotes
+    ? 'Questions from my reading notes:\n\n'
+    : `Regarding ${context.displayPath}${context.heading ? ` (§ ${context.heading})` : ''}:\n`
+  const suffix = '\n\n'
+  const maxBodyBudget = remainingBudget - prefix.length - suffix.length
+  if (maxBodyBudget < 24) {
+    const remainingRaw = Math.max(0, MAX_OVERVIEW_CHAT_CHARS - existing.length)
+    overviewChatQuestion.focus()
+    overviewChatQuestion.setSelectionRange(existing.length, existing.length)
+    overviewChatStatus.textContent = `Not enough space to insert notes (${remainingRaw} of ${MAX_OVERVIEW_CHAT_CHARS} characters remaining). Shorten or send your current question first.`
+    renderOverviewChat()
+    return
   }
+  const desiredMax = context.batchNotes ? 1200 : 700
+  const effectiveMax = Math.min(desiredMax, maxBodyBudget)
+  let body = context.excerpt
+  let clippedByLimit = false
+  if (context.batchNotes) {
+    if (body.length > effectiveMax) {
+      body = `${body.slice(0, Math.max(1, effectiveMax - 1)).trim()}…`
+      clippedByLimit = effectiveMax < Math.min(desiredMax, context.excerpt.length)
+    }
+  } else {
+    const rawClipped = body.length > effectiveMax ? `${body.slice(0, Math.max(1, effectiveMax - 1)).trim()}…` : body
+    let quoted = rawClipped.split('\n').map((line) => `> ${line}`).join('\n')
+    if (quoted.length > maxBodyBudget) {
+      quoted = `${quoted.slice(0, Math.max(1, maxBodyBudget - 1)).trim()}…`
+      clippedByLimit = true
+    } else if (effectiveMax < Math.min(desiredMax, context.excerpt.length)) {
+      clippedByLimit = true
+    }
+    body = quoted
+  }
+  const insertion = `${prefix}${body}${suffix}`
+  overviewChatQuestion.value = existingTrimmed
+    ? `${existingTrimmed}${separator}${insertion}`
+    : insertion
   overviewChatQuestion.focus()
   overviewChatQuestion.setSelectionRange(overviewChatQuestion.value.length, overviewChatQuestion.value.length)
+  noteAskDraftEdited()
+  const finalLen = overviewChatQuestion.value.length
+  const left = Math.max(0, MAX_OVERVIEW_CHAT_CHARS - finalLen)
+  if (clippedByLimit) {
+    overviewChatStatus.textContent = `Inserted trimmed notes to fit (${finalLen} / ${MAX_OVERVIEW_CHAT_CHARS} characters, ${left} remaining).`
+  } else if (left <= 400) {
+    overviewChatStatus.textContent = `${left} characters remaining (${finalLen} / ${MAX_OVERVIEW_CHAT_CHARS}).`
+  }
+  renderOverviewChat()
 }
 
 function selectedReaderActionMode(): 'branch' | 'send' {
@@ -1432,6 +1588,8 @@ function renderReaderActionDialogMode() {
     : (isBatch ? 'Spawn linked agent with grouped feedback' : 'Spawn linked agent')
   readerActionTitleRow.classList.toggle('hidden', isSend)
   readerActionAgentRow.classList.toggle('hidden', isSend)
+  updateAgentSelect(readerActionAgent)
+  readerActionSubmit.disabled = readerActionBusy || (!isSend && readerActionAgent.disabled)
   readerActionQueue.classList.toggle('hidden', isSend)
   readerActionSaveNote.classList.toggle('hidden', isBatch)
   readerActionSubmit.textContent = isSend ? 'Paste into terminal' : 'Start linked agent'
@@ -1511,6 +1669,7 @@ async function submitReaderAction(queueOnly = false) {
 
   const title = (readerActionStreamTitle.value.trim() || context.heading || context.displayPath).slice(0, 120)
   const kindValue = readerActionAgent.value
+  if (!queueOnly && !canLaunch(kindValue as AgentTerminalKind)) return
   const kind: AgentTerminalKind = kindValue === 'codex' || kindValue === 'agy' ? kindValue : 'claude'
   readerActionBusy = true
   readerActionSubmit.disabled = true
@@ -1533,17 +1692,19 @@ async function submitReaderAction(queueOnly = false) {
     readerActionStatus.textContent = `Failed: ${(error as Error).message}`
   } finally {
     readerActionBusy = false
-    readerActionSubmit.disabled = false
+    readerActionSubmit.disabled = readerActionAgent.disabled
     readerActionQueue.disabled = false
   }
 }
 
 function readableFileSourceLabel(source: WorkstreamReadableFile['source']) {
   if (source === 'agy_doc') return 'AGY doc'
+  if (source === 'saved') return 'Saved'
   if (source === 'git_untracked') return 'New'
   if (source === 'git_modified') return 'Modified'
   if (source === 'agent_written') return 'Written'
   if (source === 'terminal_mention') return 'Terminal'
+  if (source === 'indexed') return ''
   return 'Read'
 }
 
@@ -1586,10 +1747,10 @@ function renderRecentReadableFiles() {
     renderQuickReadButton()
     return
   }
-  readerRecentList.innerHTML = partialNotice + files.map((file, index) => {
+  readerRecentList.innerHTML = partialNotice + files.map((file) => {
     const active = readerFile?.path === file.path ? ' active' : ''
     const showSubpath = file.displayPath !== file.name
-    return `<button class="secondary-button reader-recent-item${active}" type="button" data-recent-file-index="${index}" title="${esc(file.path)}">
+    return `<button class="secondary-button reader-recent-item${active}" type="button" data-recent-file-path="${esc(file.path)}" title="${esc(file.path)}">
       <span class="reader-recent-copy">
         <span class="reader-recent-name">${esc(file.name)}</span>
         ${showSubpath ? `<span class="reader-recent-path">${esc(file.displayPath)}</span>` : ''}
@@ -1873,7 +2034,7 @@ function disposeReaderFile(file: WorkstreamTextFile | ReaderImage | null) {
 function resetReaderViewState(workstreamId: string | null = null, lastReader?: { path: string; terminalId: string | null }) {
   readerRequestVersion += 1
   readerWorkstreamId = workstreamId
-  readerTerminalId = lastReader?.terminalId ?? null
+  readerTerminalId = workstreamId ? (resolveWorkstreamTerminalId(workstreamId, lastReader?.terminalId) ?? null) : null
   disposeReaderFile(readerFile)
   readerFile = null
   readerRestorePending = Boolean(lastReader)
@@ -1955,28 +2116,79 @@ async function prepareReaderImage(input: PreloadReaderImage): Promise<ReaderImag
   }
 }
 
-function renderReaderImage(image: HTMLImageElement) {
+function saveReaderImageViewState(workstreamId: string | null, state: ReaderImageViewState) {
+  if (!workstreamId) return
+  if (readerImageViewByWorkstream.has(workstreamId)) readerImageViewByWorkstream.delete(workstreamId)
+  readerImageViewByWorkstream.set(workstreamId, state)
+  if (readerImageViewByWorkstream.size > MAX_READER_IMAGE_VIEW_STATES) {
+    const oldestKey = readerImageViewByWorkstream.keys().next().value
+    if (oldestKey) readerImageViewByWorkstream.delete(oldestKey)
+  }
+}
+
+function renderReaderImage(image: HTMLImageElement, workstreamId: string | null, filePath: string) {
   const viewport = document.createElement('div')
   viewport.className = 'reader-image'
   image.style.setProperty('--image-ratio', String(image.naturalWidth / image.naturalHeight))
-  const toggle = (x = 0.5, y = 0.5) => {
-    const actual = viewport.classList.toggle('actual-size')
+  const existing = workstreamId ? readerImageViewByWorkstream.get(workstreamId) : undefined
+  const saved = existing?.path === filePath ? existing : undefined
+  if (workstreamId && existing && existing.path !== filePath) {
+    readerImageViewByWorkstream.delete(workstreamId)
+  }
+  const initialActual = Boolean(saved?.actualSize)
+  let restoringScroll = initialActual
+  const persist = () => {
+    const actualSize = viewport.classList.contains('actual-size')
+    saveReaderImageViewState(workstreamId, {
+      path: filePath,
+      actualSize,
+      scrollLeft: actualSize ? Math.max(0, Math.round(viewport.scrollLeft)) : 0,
+      scrollTop: actualSize ? Math.max(0, Math.round(viewport.scrollTop)) : 0,
+    })
+  }
+  const applyMode = (actual: boolean) => {
+    viewport.classList.toggle('actual-size', actual)
     viewport.tabIndex = actual ? 0 : -1
     fileReaderImageSize.textContent = actual ? 'Fit to window' : 'Actual size'
     image.title = fileReaderImageSize.textContent
-    // Zoom around the clicked point, or the center for keyboard and toolbar use.
-    viewport.scrollLeft = actual ? image.clientWidth * x - viewport.clientWidth / 2 : 0
-    viewport.scrollTop = actual ? image.clientHeight * y - viewport.clientHeight / 2 : 0
   }
-  fileReaderImageSize.textContent = image.title = 'Actual size'
+  const toggle = (x = 0.5, y = 0.5) => {
+    restoringScroll = false
+    const actual = !viewport.classList.contains('actual-size')
+    applyMode(actual)
+    // Zoom around the clicked point, or the center for keyboard and toolbar use.
+    viewport.scrollLeft = actual ? Math.max(0, image.clientWidth * x - viewport.clientWidth / 2) : 0
+    viewport.scrollTop = actual ? Math.max(0, image.clientHeight * y - viewport.clientHeight / 2) : 0
+    persist()
+  }
+  applyMode(initialActual)
   fileReaderImageSize.onclick = () => toggle()
   image.onclick = event => {
     const x = image.clientWidth > 0 ? event.offsetX / image.clientWidth : 0.5
     const y = image.clientHeight > 0 ? event.offsetY / image.clientHeight : 0.5
     toggle(x, y)
   }
+  viewport.addEventListener('scroll', () => {
+    if (restoringScroll) return
+    persist()
+  }, { passive: true })
   viewport.append(image)
   fileReaderContent.replaceChildren(viewport)
+  if (initialActual && saved) {
+    const restoreScroll = () => {
+      if (!viewport.isConnected || !restoringScroll) return
+      viewport.scrollLeft = saved.scrollLeft
+      viewport.scrollTop = saved.scrollTop
+    }
+    restoreScroll()
+    requestAnimationFrame(() => {
+      fitReaderImage()
+      restoreScroll()
+      restoringScroll = false
+    })
+  } else {
+    persist()
+  }
 }
 
 function fitReaderImage() {
@@ -2000,7 +2212,7 @@ function renderCurrentReaderFile() {
   }
   if (file.kind === 'image') {
     fileReaderContent.classList.remove('html-preview')
-    renderReaderImage(file.image)
+    renderReaderImage(file.image, readerWorkstreamId, file.path)
   } else if (isReaderHtmlFile(file) && readerHtmlViewMode === 'preview') {
     const previewVersion = ++readerHtmlPreviewVersion
     fileReaderContent.classList.add('html-preview')
@@ -2074,16 +2286,29 @@ async function readReaderPath(restoring = false, fallbackPath?: string) {
     return
   }
   try {
+    const resolvedTerminalId = resolveWorkstreamTerminalId(workstreamId, readerTerminalId)
+    readerTerminalId = resolvedTerminalId ?? null
+    const readWithTerminalFallback = async (targetPath: string) => {
+      try {
+        return await window.gogoagent.workstreams.readFile(workstreamId, targetPath, readerTerminalId ?? undefined)
+      } catch (error) {
+        if (readerTerminalId && /terminal not found in this workstream/i.test((error as Error).message)) {
+          readerTerminalId = null
+          return await window.gogoagent.workstreams.readFile(workstreamId, targetPath, undefined)
+        }
+        throw error
+      }
+    }
     let result: Awaited<ReturnType<typeof window.gogoagent.workstreams.readFile>>
     try {
-      result = await window.gogoagent.workstreams.readFile(workstreamId, filePath, readerTerminalId ?? undefined)
+      result = await readWithTerminalFallback(filePath)
     } catch (error) {
       if (
         fallbackPath
         && fallbackPath !== filePath
         && /file not found/i.test((error as Error).message)
       ) {
-        result = await window.gogoagent.workstreams.readFile(workstreamId, fallbackPath, readerTerminalId ?? undefined)
+        result = await readWithTerminalFallback(fallbackPath)
       } else {
         throw error
       }
@@ -2097,6 +2322,9 @@ async function readReaderPath(restoring = false, fallbackPath?: string) {
     if (previousFile?.path !== file.path) {
       readerHtmlViewMode = 'preview'
       readerHtmlAllowScripts = false
+    }
+    if (file.kind !== 'image') {
+      readerImageViewByWorkstream.delete(workstreamId)
     }
     disposeReaderFile(previousFile)
     readerFile = file
@@ -2138,7 +2366,7 @@ async function openFileReader(filePath: string, workstreamId: string | null, ter
   readerWorkstreamId = workstreamId
   readerRestorePending = false
   if (filePath.trim()) {
-    readerTerminalId = terminalId
+    readerTerminalId = resolveWorkstreamTerminalId(workstreamId, terminalId) ?? null
     fileReaderPath.value = filePath
   }
   setWorkstreamView('reader')
@@ -2951,7 +3179,8 @@ async function setAutoDocumentEnabledSetting(enabled: boolean) {
 function renderWorkstreamDocument() {
   const detail = currentDetail
   const document = currentWorkstreamDocument
-  const busy = documentBusyWorkstreamId === detail?.project.id
+  const archivePending = Boolean(detail && pendingArchives.has(detail.project.id))
+  const busy = isDocumentBusy(detail?.project.id) || archivePending
   documentDraftButton.disabled = busy || !document || !detail
   documentEditButton.disabled = busy || !document || !detail
   documentSaveButton.disabled = busy
@@ -3025,8 +3254,389 @@ function renderWorkstreamDocument() {
   `
 }
 
+function captureTextFieldSelection(field: HTMLTextAreaElement): TextFieldSelection {
+  return {
+    start: field.selectionStart ?? field.value.length,
+    end: field.selectionEnd ?? field.value.length,
+    scrollTop: field.scrollTop,
+  }
+}
+
+function restoreTextFieldSelection(field: HTMLTextAreaElement, selection?: TextFieldSelection) {
+  if (!selection) return
+  const max = field.value.length
+  const start = Math.max(0, Math.min(selection.start, max))
+  const end = Math.max(start, Math.min(selection.end, max))
+  try {
+    field.setSelectionRange(start, end)
+  } catch {
+    // Ignore selection errors on hidden/disconnected textareas.
+  }
+  field.scrollTop = selection.scrollTop
+}
+
+function captureCurrentAskDraft(workstreamId: string | null = selectedProjectId) {
+  if (!workstreamId) return
+  const hostKey = currentDraftHostKey()
+  const text = overviewChatQuestion.value
+  const drawerOpen = detailRoot.classList.contains('knowledge-open')
+  const mode = overviewChatMode.value === 'rewrite' ? 'rewrite' : 'answer'
+  const section = (overviewChatSection.value || 'overview') as keyof WorkstreamDocumentSections
+  if (!text.length && !drawerOpen) {
+    workstreamDrafts.clearAsk(hostKey, workstreamId)
+    return
+  }
+  const generation = askDraftGenerationByWorkstream.get(workstreamId) ?? 0
+  workstreamDrafts.setAsk(hostKey, workstreamId, {
+    text,
+    mode,
+    section,
+    drawerOpen,
+    selection: captureTextFieldSelection(overviewChatQuestion),
+    generation,
+  })
+}
+
+function noteAskDraftEdited(workstreamId: string | null = selectedProjectId) {
+  if (!workstreamId) return
+  askDraftGenerationCounter += 1
+  askDraftGenerationByWorkstream.set(workstreamId, askDraftGenerationCounter)
+  captureCurrentAskDraft(workstreamId)
+  renderOverviewChatLengthGuard()
+}
+
+function renderOverviewChatLengthGuard() {
+  const workstreamId = currentDetail?.project.id ?? selectedProjectId
+  const busy = Boolean(workstreamId && overviewChatBusyWorkstreams.has(workstreamId))
+  const len = overviewChatQuestion.value.length
+  const overBy = len - MAX_OVERVIEW_CHAT_CHARS
+  overviewChatSend.disabled = busy || !currentDetail || overBy > 0
+  if (overBy > 0) {
+    overviewChatStatus.textContent = `Question is too long (${len} / ${MAX_OVERVIEW_CHAT_CHARS} characters). Remove ${overBy} character${overBy === 1 ? '' : 's'} to send.`
+  } else if (/too long|characters remaining|Not enough space/i.test(overviewChatStatus.textContent ?? '')) {
+    const remaining = MAX_OVERVIEW_CHAT_CHARS - len
+    overviewChatStatus.textContent = remaining <= 400
+      ? `${remaining} characters remaining (${len} / ${MAX_OVERVIEW_CHAT_CHARS}).`
+      : ''
+  }
+}
+
+function buildDocumentDraftSnapshot(workstreamId: string): DocumentDraftSnapshot | undefined {
+  if (!documentEditing || !pendingWorkstreamDocument) return undefined
+  const sections = { ...pendingWorkstreamDocument.sections }
+  const selections: Partial<Record<keyof WorkstreamDocumentSections, TextFieldSelection>> = {}
+  for (const { key } of documentSections) {
+    const field = documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${key}`)
+    if (!field) continue
+    sections[key] = field.value
+    selections[key] = captureTextFieldSelection(field)
+  }
+  return {
+    document: { ...pendingWorkstreamDocument, sections },
+    baseRevision: documentDraftBaseRevision ?? pendingWorkstreamDocument.revision,
+    baseSections: documentDraftBaseSections
+      ? { ...documentDraftBaseSections }
+      : { ...(currentWorkstreamDocument?.sections ?? pendingWorkstreamDocument.sections) },
+    draftVersion: documentDraftVersionByWorkstream.get(workstreamId) ?? 0,
+    review: documentDraftReview ? { ...documentDraftReview } : undefined,
+    sections,
+    activeField: documentDraftActiveField,
+    selections,
+    pageScrollTop: viewScroller().scrollTop,
+    conflictRevision: documentDraftConflictRevision,
+    conflictSections: documentDraftConflictSections ? { ...documentDraftConflictSections } : undefined,
+  }
+}
+
+function rebaseManualDraftOntoDocument(
+  manual: DocumentDraftSnapshot,
+  latest: WorkstreamDocument,
+  acceptedReviewSection?: keyof WorkstreamDocumentSections,
+): { rebased: DocumentDraftState; conflictedFields: Array<keyof WorkstreamDocumentSections> } {
+  const nextSections: WorkstreamDocumentSections = { ...manual.sections }
+  const nextBaseSections: WorkstreamDocumentSections = { ...latest.sections }
+  const conflictSections: Partial<Record<keyof WorkstreamDocumentSections, string>> = {}
+  const conflictedFields: Array<keyof WorkstreamDocumentSections> = []
+  const base = manual.baseSections ?? manual.document.sections
+  const existingConflicts = manual.conflictSections ?? {}
+  for (const { key } of documentSections) {
+    const baseVal = base[key]
+    const localVal = manual.sections[key]
+    const serverVal = latest.sections[key]
+    const hadUnresolvedConflict = existingConflicts[key] !== undefined
+    const localChanged = localVal !== baseVal
+    const serverChanged = serverVal !== baseVal
+    if (acceptedReviewSection === key) {
+      nextSections[key] = serverVal
+      nextBaseSections[key] = serverVal
+    } else if (hadUnresolvedConflict) {
+      if (localVal === serverVal) {
+        nextSections[key] = localVal
+        nextBaseSections[key] = serverVal
+      } else {
+        // Keep unresolved conflict comparisons visible across unrelated external updates
+        // until the user explicitly resolves them or both versions agree.
+        nextSections[key] = localVal
+        nextBaseSections[key] = baseVal
+        conflictSections[key] = serverVal
+        conflictedFields.push(key)
+      }
+    } else if (!localChanged) {
+      nextSections[key] = serverVal
+      nextBaseSections[key] = serverVal
+    } else if (!serverChanged || localVal === serverVal) {
+      nextSections[key] = localVal
+      nextBaseSections[key] = serverVal
+    } else {
+      nextSections[key] = localVal
+      nextBaseSections[key] = baseVal
+      conflictSections[key] = serverVal
+      conflictedFields.push(key)
+    }
+  }
+  const rebased: DocumentDraftState = {
+    ...manual,
+    document: { ...latest, sections: nextSections },
+    sections: nextSections,
+    baseRevision: latest.revision,
+    baseSections: nextBaseSections,
+    conflictRevision: conflictedFields.length ? latest.revision : undefined,
+    conflictSections: conflictedFields.length ? conflictSections : undefined,
+  }
+  return { rebased, conflictedFields }
+}
+
+function applyManualDocumentRebase(
+  workstreamId: string,
+  latest: WorkstreamDocument,
+  reason: 'external' | 'conflict-save',
+): boolean {
+  const snapshot = buildDocumentDraftSnapshot(workstreamId)
+  if (!snapshot) return false
+  const { rebased, conflictedFields } = rebaseManualDraftOntoDocument(snapshot, latest)
+  documentDraftBaseRevision = rebased.baseRevision
+  documentDraftBaseSections = { ...rebased.baseSections }
+  documentDraftConflictRevision = latest.revision
+  documentDraftConflictSections = rebased.conflictSections
+  if (pendingWorkstreamDocument) {
+    pendingWorkstreamDocument = rebased.document
+  }
+  // Update untouched textareas with the latest server text while preserving locally edited fields.
+  for (const { key } of documentSections) {
+    const field = documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${key}`)
+    if (field && field.value !== rebased.sections[key]) {
+      field.value = rebased.sections[key]
+    }
+  }
+  renderManualConflictPanels(documentDraftConflictSections)
+  if (conflictedFields.length) {
+    documentStatus.textContent = reason === 'conflict-save'
+      ? 'This document changed elsewhere while you were editing. Compare the latest saved sections with your draft and click Save article again to overwrite, or Cancel to discard.'
+      : 'This document changed elsewhere while you were away. Compare the latest saved sections with your draft and click Save article again to overwrite, or Cancel to discard.'
+  } else {
+    documentStatus.textContent = reason === 'conflict-save'
+      ? 'Loaded external updates to other sections while keeping your edits. Review and click Save article again to save, or Cancel to discard.'
+      : 'This document changed elsewhere while you were away. Review your draft and click Save article again to overwrite, or Cancel to discard.'
+  }
+  captureCurrentDocumentDraft(workstreamId)
+  return conflictedFields.length > 0
+}
+
+function renderManualConflictPanels(conflictSections?: Partial<Record<keyof WorkstreamDocumentSections, string>>) {
+  for (const existing of documentForm.querySelectorAll('.document-conflict-compare')) {
+    existing.remove()
+  }
+  if (!conflictSections) return
+  for (const { key, label } of documentSections) {
+    const serverVal = conflictSections[key]
+    if (serverVal === undefined) continue
+    const field = documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${key}`)
+    const container = field?.closest('label')
+    if (!container) continue
+    const box = document.createElement('div')
+    box.className = 'document-conflict-compare document-review-before'
+    box.innerHTML = `<p class="label">Latest saved ${esc(label)}</p><p>${serverVal ? esc(serverVal) : 'This section is empty.'}</p>`
+    container.before(box)
+  }
+}
+
+function captureCurrentDocumentDraft(workstreamId: string | null = selectedProjectId) {
+  if (!workstreamId || !documentEditing || !pendingWorkstreamDocument) return
+  const snapshot = buildDocumentDraftSnapshot(workstreamId)
+  if (!snapshot) return
+  workstreamDrafts.setDocument(currentDraftHostKey(), workstreamId, {
+    ...snapshot,
+    suspendedManualDraft: documentDraftSuspendedManual,
+  })
+}
+
+function noteDocumentDraftEdited(workstreamId: string | null = selectedProjectId) {
+  if (!workstreamId || !documentEditing) return
+  documentDraftVersionCounter += 1
+  documentDraftVersionByWorkstream.set(workstreamId, documentDraftVersionCounter)
+  captureCurrentDocumentDraft(workstreamId)
+}
+
+function preserveManualDraftBeforeReview(workstreamId: string): DocumentDraftSnapshot | undefined {
+  if (selectedProjectId === workstreamId && documentEditing) {
+    captureCurrentDocumentDraft(workstreamId)
+  }
+  const existing = workstreamDrafts.getDocument(currentDraftHostKey(), workstreamId)
+  if (!existing) return undefined
+  if (!existing.review) {
+    const { suspendedManualDraft: _ignored, ...manualSnapshot } = existing
+    return manualSnapshot
+  }
+  return existing.suspendedManualDraft
+}
+
+function updateReviewComparisonText(latestOriginal: string) {
+  const beforePara = documentForm.querySelector<HTMLParagraphElement>('.document-review-before p:last-of-type')
+  if (beforePara) {
+    beforePara.textContent = latestOriginal ? latestOriginal : 'This section is empty.'
+  }
+}
+
+function reconcileExternalDocumentUpdate(workstreamId: string, latest: WorkstreamDocument) {
+  if (!documentEditing || selectedProjectId !== workstreamId) return
+  // Never flag our own in-flight save as an external edit; saveWorkstreamDocument reconciles on settle.
+  if (documentSavesInFlight.has(workstreamId)) return
+  if (documentDraftReview) {
+    const section = documentDraftReview.section
+    const latestSectionText = latest.sections[section]
+    if (latestSectionText !== documentDraftReview.original) {
+      documentDraftReview = { ...documentDraftReview, original: latestSectionText }
+      updateReviewComparisonText(latestSectionText)
+      documentDraftConflictRevision = latest.revision
+      documentStatus.textContent = 'This section changed elsewhere while you were reviewing. Compare the updated current text with your proposal, then click Save article again to overwrite or Cancel to discard.'
+      captureCurrentDocumentDraft(workstreamId)
+    } else if (documentDraftBaseRevision !== null && latest.revision !== documentDraftBaseRevision) {
+      // Only untouched sections changed externally; keep latest server revision & sections cleanly.
+      documentDraftBaseRevision = latest.revision
+      documentDraftBaseSections = { ...latest.sections }
+      documentDraftConflictRevision = undefined
+      if (pendingWorkstreamDocument) {
+        pendingWorkstreamDocument = {
+          ...pendingWorkstreamDocument,
+          revision: latest.revision,
+          sections: {
+            ...latest.sections,
+            [section]: documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${section}`)?.value
+              ?? pendingWorkstreamDocument.sections[section],
+          },
+        }
+      }
+      captureCurrentDocumentDraft(workstreamId)
+    }
+    return
+  }
+  if (documentDraftBaseRevision !== null && latest.revision !== documentDraftBaseRevision) {
+    applyManualDocumentRebase(workstreamId, latest, 'external')
+  } else if (documentDraftConflictSections && Object.keys(documentDraftConflictSections).length > 0) {
+    renderManualConflictPanels(documentDraftConflictSections)
+    if (!documentStatus.textContent) {
+      documentStatus.textContent = 'This document changed elsewhere while you were away. Compare the latest saved sections with your draft and click Save article again to overwrite, or Cancel to discard.'
+    }
+  }
+}
+
+function captureCurrentPlaceSnapshot(workstreamId: string | null = selectedProjectId) {
+  if (!workstreamId) return
+  const active = document.activeElement
+  const askDrawerOpen = detailRoot.classList.contains('knowledge-open')
+  let focusTarget: 'ask' | 'document' | 'terminal' | 'reader' | 'view-tab' | 'none' = 'none'
+  if (askDrawerOpen && (active === overviewChatQuestion || (active instanceof Node && overviewChatCard.contains(active)))) {
+    focusTarget = 'ask'
+  } else if (documentEditing && active instanceof Node && documentForm.contains(active)) {
+    focusTarget = 'document'
+  } else if (currentWorkstreamView === 'terminal') {
+    focusTarget = 'terminal'
+  } else if (currentWorkstreamView === 'reader') {
+    focusTarget = 'reader'
+  } else {
+    focusTarget = 'view-tab'
+  }
+  workstreamDrafts.setPlace(currentDraftHostKey(), workstreamId, {
+    view: currentWorkstreamView,
+    focusTarget,
+    documentField: documentDraftActiveField,
+    terminalId: activeTerminalId,
+    askDrawerOpen,
+  })
+}
+
+function restoreWorkstreamPlaceFocus(projectId: string, options: { fallbackToView?: boolean } = {}) {
+  if (selectedProjectId !== projectId) return
+  const hostKey = currentDraftHostKey()
+  const place = workstreamDrafts.getPlace(hostKey, projectId)
+  const askDraft = workstreamDrafts.getAsk(hostKey, projectId)
+  const docDraft = workstreamDrafts.getDocument(hostKey, projectId)
+
+  if (currentWorkstreamView === 'overview') {
+    if ((place?.focusTarget === 'ask' || askDraft?.drawerOpen) && askDraft) {
+      setKnowledgeOpen(true, { focus: false, persist: false })
+      overviewChatQuestion.focus({ preventScroll: true })
+      restoreTextFieldSelection(overviewChatQuestion, askDraft.selection)
+      return
+    }
+    if ((place?.focusTarget === 'document' || docDraft) && documentEditing) {
+      const targetKey = place?.documentField ?? docDraft?.activeField ?? 'overview'
+      const field = documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${targetKey}`)
+        ?? documentForm.querySelector<HTMLTextAreaElement>('textarea')
+      if (field) {
+        field.focus({ preventScroll: true })
+        restoreTextFieldSelection(field, docDraft?.selections[targetKey])
+      }
+      if (docDraft && Number.isFinite(docDraft.pageScrollTop)) {
+        viewScroller().scrollTop = docDraft.pageScrollTop
+      }
+      return
+    }
+    if (options.fallbackToView) {
+      workstreamViewTabs.querySelector<HTMLButtonElement>('[data-view="overview"]')?.focus({ preventScroll: true })
+    }
+    return
+  }
+
+  if (currentWorkstreamView === 'terminal') {
+    const preferredTerminalId = place?.terminalId ?? lastViewedTerminalIdsByWorkstream.get(projectId) ?? activeTerminalId
+    const preferredView = preferredTerminalId ? terminalViews.get(preferredTerminalId) : undefined
+    if (preferredView && preferredView.record.workstreamId === projectId) {
+      selectTerminal(preferredView.record.id)
+      return
+    }
+    const remaining = currentWorkstreamTerminals()
+    if (remaining.length) {
+      const fallbackView = remaining.find((view) => view.record.id === activeTerminalId) ?? remaining[remaining.length - 1]
+      selectTerminal(fallbackView.record.id)
+      return
+    }
+    renderTerminalTabs()
+    if (options.fallbackToView) {
+      const resumeOrTab = !terminalResume.classList.contains('hidden')
+        ? terminalResume
+        : workstreamViewTabs.querySelector<HTMLButtonElement>('[data-view="terminal"]')
+      resumeOrTab?.focus({ preventScroll: true })
+    }
+    return
+  }
+
+  if (currentWorkstreamView === 'reader') {
+    if (options.fallbackToView) {
+      ;(fileReaderForm.classList.contains('hidden') ? fileReaderContent : fileReaderPath).focus({ preventScroll: true })
+    }
+    return
+  }
+
+  if (options.fallbackToView) {
+    workstreamViewTabs.querySelector<HTMLButtonElement>(`[data-view="${currentWorkstreamView}"]`)?.focus({ preventScroll: true })
+  }
+}
+
 function renderOverviewChat() {
-  const turns = currentDetail ? overviewChatByWorkstream.get(currentDetail.project.id) ?? [] : []
+  const workstreamId = currentDetail?.project.id ?? selectedProjectId
+  const turns = workstreamId ? overviewChatByWorkstream.get(workstreamId) ?? [] : []
+  const busy = Boolean(workstreamId && overviewChatBusyWorkstreams.has(workstreamId))
   overviewChatHistory.innerHTML = turns
     .map((turn, index) => `<div class="overview-chat-turn ${turn.role}">
         <p class="overview-chat-role">${turn.role === 'user' ? 'You' : 'Knowledge desk'}</p>
@@ -3039,28 +3649,39 @@ function renderOverviewChat() {
         ${turn.role === 'assistant' && !turn.response?.replacement ? `<button type="button" class="secondary-button" data-queue-turn="${index}">Queue this question</button>` : ''}
         ${turn.role === 'assistant' && !currentDetail?.project.archivedAt ? `<button type="button" class="secondary-button" data-share-turn="${index}">Share a finding…</button>` : ''}
       </div>`).join('')
-  overviewChatSend.disabled = overviewChatBusy || !currentDetail
-  overviewChatSend.textContent = overviewChatBusy ? 'Thinking…' : overviewChatMode.value === 'rewrite' ? 'Propose edit' : 'Ask'
+  overviewChatSend.disabled = busy || !currentDetail || overviewChatQuestion.value.length > MAX_OVERVIEW_CHAT_CHARS
+  overviewChatSend.textContent = busy ? 'Thinking…' : overviewChatMode.value === 'rewrite' ? 'Propose edit' : 'Ask'
   const rewrite = overviewChatMode.value === 'rewrite'
   overviewChatQuestion.placeholder = rewrite ? 'What should change?' : 'What’s still unresolved?'
   overviewChatSection.classList.toggle('hidden', !rewrite)
   overviewChatSectionLabel.classList.toggle('hidden', !rewrite)
   overviewChatHistory.scrollTop = overviewChatHistory.scrollHeight
+  renderOverviewChatLengthGuard()
 }
 
-function setKnowledgeOpen(open: boolean) {
+function setKnowledgeOpen(open: boolean, options: { focus?: boolean; persist?: boolean } = {}) {
+  const { focus = true, persist = true } = options
   if (open && readerNotesOpen) setReaderNotesOpen(false)
   detailRoot.classList.toggle('knowledge-open', open)
   overviewChatToggle.setAttribute('aria-expanded', open ? 'true' : 'false')
   if (open) {
     overviewChatHistory.scrollTop = overviewChatHistory.scrollHeight
-    overviewChatQuestion.focus()
+    if (focus) {
+      overviewChatQuestion.focus()
+      const saved = selectedProjectId ? workstreamDrafts.getAsk(currentDraftHostKey(), selectedProjectId) : undefined
+      if (saved && saved.text === overviewChatQuestion.value) {
+        restoreTextFieldSelection(overviewChatQuestion, saved.selection)
+      }
+    }
   } else if (
-    document.activeElement === overviewChatBackdrop
-    || (document.activeElement instanceof Node && overviewChatCard.contains(document.activeElement))
+    focus && (
+      document.activeElement === overviewChatBackdrop
+      || (document.activeElement instanceof Node && overviewChatCard.contains(document.activeElement))
+    )
   ) {
     overviewChatToggle.focus()
   }
+  if (persist) captureCurrentAskDraft()
 }
 
 function setWorkstreamListOpen(open: boolean) {
@@ -3076,43 +3697,96 @@ function setWorkstreamListOpen(open: boolean) {
 }
 
 async function sendOverviewChat() {
-  if (!currentDetail || overviewChatBusy) return
-  const question = overviewChatQuestion.value.trim()
-  if (!question) { overviewChatQuestion.focus(); return }
+  if (!currentDetail) return
   const workstreamId = currentDetail.project.id
+  if (overviewChatBusyWorkstreams.has(workstreamId)) return
+  const rawText = overviewChatQuestion.value
+  const question = rawText.trim()
+  if (!question) { overviewChatQuestion.focus(); return }
+  if (rawText.length > MAX_OVERVIEW_CHAT_CHARS) {
+    renderOverviewChatLengthGuard()
+    overviewChatQuestion.focus()
+    return
+  }
+  const sentGeneration = askDraftGenerationByWorkstream.get(workstreamId) ?? 0
+  const hostKey = currentDraftHostKey()
   const mode = overviewChatMode.value === 'rewrite' ? 'rewrite' : 'answer'
   const section = mode === 'rewrite' ? overviewChatSection.value as keyof WorkstreamDocumentSections : undefined
   const turns = overviewChatByWorkstream.get(workstreamId) ?? []
   const history = turns.slice(-6).map(({ role, text }) => ({ role, text }))
-  overviewChatBusy = true
+  overviewChatBusyWorkstreams.add(workstreamId)
   overviewChatStatus.textContent = mode === 'rewrite' ? 'Preparing a proposed edit…' : 'Reading workstream evidence…'
   renderOverviewChat()
   try {
     const response = await window.gogoagent.workstreams.askOverview(workstreamId, { question, mode, section, history })
     turns.push({ role: 'user', text: question }, { role: 'assistant', text: response.answer, response })
     overviewChatByWorkstream.set(workstreamId, turns)
+    const latestGeneration = askDraftGenerationByWorkstream.get(workstreamId) ?? 0
+    const unchangedSinceSend = latestGeneration === sentGeneration
     if (currentDetail?.project.id === workstreamId) {
-      overviewChatQuestion.value = ''
+      if (unchangedSinceSend && overviewChatQuestion.value === rawText) {
+        overviewChatQuestion.value = ''
+        captureCurrentAskDraft(workstreamId)
+      }
       overviewChatStatus.textContent = response.replacement ? 'Edit ready for review.' : ''
+    } else if (unchangedSinceSend) {
+      const saved = workstreamDrafts.getAsk(hostKey, workstreamId)
+      if (saved && saved.text === rawText) {
+        if (saved.drawerOpen) {
+          workstreamDrafts.setAsk(hostKey, workstreamId, {
+            ...saved,
+            text: '',
+            selection: { start: 0, end: 0, scrollTop: 0 },
+          })
+        } else {
+          workstreamDrafts.clearAsk(hostKey, workstreamId)
+        }
+      }
     }
   } catch (error) {
     if (currentDetail?.project.id === workstreamId) overviewChatStatus.textContent = `Could not answer: ${(error as Error).message}`
   } finally {
-    overviewChatBusy = false
+    overviewChatBusyWorkstreams.delete(workstreamId)
     renderOverviewChat()
   }
 }
 
 function reviewOverviewEdit(index: number) {
-  if (!currentDetail || !currentWorkstreamDocument) return
-  const response = overviewChatByWorkstream.get(currentDetail.project.id)?.[index]?.response
+  if (!currentDetail || !currentWorkstreamDocument || isWorkstreamArchivePending(currentDetail.project.id)) return
+  const workstreamId = currentDetail.project.id
+  const response = overviewChatByWorkstream.get(workstreamId)?.[index]?.response
   if (!response?.section || !response.replacement) return
+  const sourceKey = `ask:${workstreamId}:${index}:${response.section}`
+  if (documentEditing && documentDraftReview?.sourceKey === sourceKey) {
+    setKnowledgeOpen(false)
+    const field = documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${response.section}`)
+    field?.focus()
+    documentForm.scrollIntoView({ block: 'start', behavior: 'smooth' })
+    return
+  }
+  if (documentEditing && documentDraftReview && documentDraftReview.sourceKey !== sourceKey) {
+    const activeField = documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${documentDraftReview.section}`)
+    const currentProposalText = activeField?.value ?? pendingWorkstreamDocument?.sections[documentDraftReview.section] ?? ''
+    if (
+      documentDraftReview.initialProposal !== undefined
+      && currentProposalText !== documentDraftReview.initialProposal
+    ) {
+      overviewChatStatus.textContent = 'You have unsaved edits in an open proposal review. Save or cancel it before opening another suggestion.'
+      return
+    }
+  }
+  const suspendedManualDraft = preserveManualDraftBeforeReview(workstreamId)
   showDocumentEditor({
     ...currentWorkstreamDocument,
     sections: { ...currentWorkstreamDocument.sections, [response.section]: response.replacement },
     sourceSessionIds: response.sourceSessionIds,
     evidenceThrough: response.evidenceThrough,
-  }, { section: response.section, original: currentWorkstreamDocument.sections[response.section] })
+  }, {
+    section: response.section,
+    original: currentWorkstreamDocument.sections[response.section],
+    sourceKey,
+    initialProposal: response.replacement,
+  }, { suspendedManualDraft })
   setKnowledgeOpen(false)
   documentStatus.textContent = 'Review the proposed change before saving.'
   documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${response.section}`)?.focus()
@@ -3132,9 +3806,12 @@ function renderInvestigations() {
           : `<h4>${esc(item.title)}</h4><p>${esc(item.question)}</p>`}</div>
         <div class="button-row">${item.childWorkstreamId
           ? `<button type="button" class="secondary-button" data-open-child="${esc(item.childWorkstreamId)}">Open workstream</button>`
-          : `<select aria-label="Agent for ${esc(item.title)}"><option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">AGY</option></select><button type="button" class="secondary-button" data-start-id="${esc(item.id)}" ${investigationBusy ? 'disabled' : ''}>Start</button><button type="button" class="secondary-button" data-remove-id="${esc(item.id)}" ${investigationBusy ? 'disabled' : ''}>Remove</button>`}
+          : `<select aria-label="Agent for ${esc(item.title)}"><option value="claude">Claude</option><option value="codex">Codex</option><option value="agy">AGY</option></select>
+             <button type="button" class="secondary-button" data-start-id="${esc(item.id)}" ${investigationBusy || availableAgents?.size === 0 ? 'disabled' : ''}>Start</button>
+             <button type="button" class="secondary-button" data-remove-id="${esc(item.id)}" ${investigationBusy ? 'disabled' : ''}>Remove</button>`}
         </div>
       </div>`).join('')
+  for (const select of investigationList.querySelectorAll('select')) updateAgentSelect(select)
   investigationAdd.disabled = investigationBusy || !currentDetail
 }
 
@@ -3188,7 +3865,7 @@ async function addInvestigation() {
 }
 
 async function startInvestigation(id: string, kind: AgentTerminalKind) {
-  if (!currentDetail || investigationBusy) return
+  if (!currentDetail || investigationBusy || !canLaunch(kind)) return
   const workstreamId = currentDetail.project.id
   investigationBusy = true
   investigationStatus.textContent = 'Starting linked workstream…'
@@ -3624,6 +4301,8 @@ function setupSupervisorHud() {
       if (shortcut === 'workstreams') openSwitcher('workstreams')
       else if (shortcut === 'views') openSwitcher('current')
       else if (shortcut === 'notes') setReaderNotesOpen(readerNotesPanel.classList.contains('hidden'), true)
+      else if (shortcut === 'previous-workstream') void switchToPreviousWorkstream()
+      else if (shortcut === 'next-waiting') void jumpToNextWaitingTerminal()
       else if (shortcut === 'help') openKeyboardHelp()
       else if (shortcut === 'focus-terminal') {
         const view = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
@@ -3727,12 +4406,13 @@ async function proposeParentArticleUpdate() {
     const addition = `From linked investigation “${title}” [[workstream:${childId}]]:\n${sourceText}`
     await selectProject(parentId)
     if (selectedProjectId !== parentId) return
+    const suspendedManualDraft = preserveManualDraftBeforeReview(parentId)
     currentWorkstreamDocument = parentDocument
     const previous = parentDocument.sections.findings.trim()
     showDocumentEditor({
       ...parentDocument,
       sections: { ...parentDocument.sections, findings: previous ? `${previous}\n\n${addition}` : addition },
-    }, { section: 'findings', original: parentDocument.sections.findings })
+    }, { section: 'findings', original: parentDocument.sections.findings }, { suspendedManualDraft })
     documentStatus.textContent = 'Review the linked investigation finding before saving it to the parent article.'
     setWorkstreamView('overview')
     documentForm.querySelector<HTMLTextAreaElement>('#document-section-input-findings')?.focus()
@@ -3741,33 +4421,76 @@ async function proposeParentArticleUpdate() {
   }
 }
 
-function showDocumentEditor(document: WorkstreamDocument, review?: { section: keyof WorkstreamDocumentSections; original: string }) {
+function showDocumentEditor(
+  document: WorkstreamDocument,
+  review?: DocumentDraftReviewMeta,
+  options: { restoreDraft?: DocumentDraftState; suspendedManualDraft?: DocumentDraftSnapshot; focus?: boolean } = {},
+) {
+  if (isWorkstreamArchivePending()) return
+  const { restoreDraft, suspendedManualDraft, focus = true } = options
   pendingWorkstreamDocument = document
   documentEditing = true
-  const fields = review ? documentSections.filter(({ key }) => key === review.section) : documentSections
-  documentForm.innerHTML = review
+  documentDraftBaseRevision = restoreDraft ? restoreDraft.baseRevision : (currentWorkstreamDocument?.revision ?? document.revision)
+  documentDraftBaseSections = restoreDraft
+    ? { ...restoreDraft.baseSections }
+    : { ...(currentWorkstreamDocument?.sections ?? document.sections) }
+  documentDraftReview = restoreDraft ? (restoreDraft.review ? { ...restoreDraft.review } : undefined) : (review ? { ...review } : undefined)
+  documentDraftConflictRevision = restoreDraft?.conflictRevision
+  documentDraftConflictSections = restoreDraft?.conflictSections ? { ...restoreDraft.conflictSections } : undefined
+  documentDraftSuspendedManual = restoreDraft ? restoreDraft.suspendedManualDraft : suspendedManualDraft
+  if (selectedProjectId) {
+    if (restoreDraft) {
+      documentDraftVersionByWorkstream.set(selectedProjectId, restoreDraft.draftVersion)
+    } else {
+      documentDraftVersionCounter += 1
+      documentDraftVersionByWorkstream.set(selectedProjectId, documentDraftVersionCounter)
+    }
+  }
+  const effectiveReview = documentDraftReview
+  const fields = effectiveReview ? documentSections.filter(({ key }) => key === effectiveReview.section) : documentSections
+  documentDraftActiveField = restoreDraft?.activeField ?? fields[0].key
+  documentForm.innerHTML = effectiveReview
     ? `<div class="document-review-grid">
-        <div class="document-review-before"><p class="label">Current ${esc(fields[0].label)}</p><p>${review.original ? esc(review.original) : 'This section is empty.'}</p></div>
-        <div class="document-review-after"><p class="label">Proposed ${esc(fields[0].label)}</p><label>Review and edit<textarea id="document-section-input-${review.section}" maxlength="12000"></textarea></label></div>
+        <div class="document-review-before"><p class="label">Current ${esc(fields[0].label)}</p><p>${effectiveReview.original ? esc(effectiveReview.original) : 'This section is empty.'}</p></div>
+        <div class="document-review-after"><p class="label">Proposed ${esc(fields[0].label)}</p><label>Review and edit<textarea id="document-section-input-${effectiveReview.section}" maxlength="12000"></textarea></label></div>
       </div><p class="meta">Only this section changes when you save.</p>`
     : fields.map(({ key, label }) => `
       <label>${esc(label)}<textarea id="document-section-input-${key}" maxlength="12000"></textarea></label>
     `).join('')
   for (const { key } of fields) {
     const field = documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${key}`)
-    if (field) field.value = document.sections[key]
+    if (!field) continue
+    field.value = restoreDraft ? restoreDraft.sections[key] : document.sections[key]
+    if (restoreDraft?.selections[key]) {
+      restoreTextFieldSelection(field, restoreDraft.selections[key])
+    }
+  }
+  if (!effectiveReview) {
+    renderManualConflictPanels(documentDraftConflictSections)
   }
   renderWorkstreamDocument()
-  documentForm.querySelector<HTMLTextAreaElement>('textarea')?.focus()
+  if (focus) {
+    const targetField = documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${documentDraftActiveField}`)
+      ?? documentForm.querySelector<HTMLTextAreaElement>('textarea')
+    targetField?.focus()
+    if (targetField && restoreDraft?.selections[documentDraftActiveField]) {
+      restoreTextFieldSelection(targetField, restoreDraft.selections[documentDraftActiveField])
+    }
+  }
+  if (!restoreDraft) captureCurrentDocumentDraft()
 }
 
 async function loadWorkstreamDocument(workstreamId: string, selectionVersion: number, quiet = false) {
   try {
     const document = await window.gogoagent.workstreams.getDocument(workstreamId)
-    if (selectionVersion !== projectSelectionVersion || selectedProjectId !== workstreamId || documentEditing) return
+    if (selectionVersion !== projectSelectionVersion || selectedProjectId !== workstreamId) return
     setCachedValue(projectDocumentCache, workstreamId, document)
     const changed = JSON.stringify(document) !== JSON.stringify(currentWorkstreamDocument)
     currentWorkstreamDocument = document
+    if (documentEditing) {
+      reconcileExternalDocumentUpdate(workstreamId, document)
+      return
+    }
     if (!quiet && changed) documentStatus.textContent = ''
     // Detail and document load concurrently. renderDetail draws both if the document arrives first.
     if (!currentDetail) return
@@ -3803,7 +4526,7 @@ async function loadWorkstreamDocument(workstreamId: string, selectionVersion: nu
 }
 
 async function applyPendingAutoDraft() {
-  if (!currentDetail || !currentWorkstreamDocument?.pendingAutoDraft || documentBusyWorkstreamId === currentDetail.project.id) return
+  if (!currentDetail || !currentWorkstreamDocument?.pendingAutoDraft || documentBusyWorkstreamId === currentDetail.project.id || isWorkstreamArchivePending(currentDetail.project.id)) return
   const workstreamId = currentDetail.project.id
   const selectionVersion = projectSelectionVersion
   const pending = currentWorkstreamDocument.pendingAutoDraft
@@ -3839,7 +4562,7 @@ async function applyPendingAutoDraft() {
 }
 
 function reviewPendingAutoDraft() {
-  if (!currentWorkstreamDocument?.pendingAutoDraft) return
+  if (!currentWorkstreamDocument?.pendingAutoDraft || isWorkstreamArchivePending()) return
   const pending = currentWorkstreamDocument.pendingAutoDraft
   documentStatus.textContent = 'Review the auto-drafted highlights before saving.'
   showDocumentEditor({
@@ -3851,7 +4574,7 @@ function reviewPendingAutoDraft() {
 }
 
 async function dismissPendingAutoDraftInUi() {
-  if (!currentDetail || !currentWorkstreamDocument?.pendingAutoDraft || documentBusyWorkstreamId === currentDetail.project.id) return
+  if (!currentDetail || !currentWorkstreamDocument?.pendingAutoDraft || documentBusyWorkstreamId === currentDetail.project.id || isWorkstreamArchivePending(currentDetail.project.id)) return
   const workstreamId = currentDetail.project.id
   const selectionVersion = projectSelectionVersion
   documentBusyWorkstreamId = workstreamId
@@ -3873,7 +4596,7 @@ async function dismissPendingAutoDraftInUi() {
 }
 
 async function draftWorkstreamDocument() {
-  if (!currentDetail || !currentWorkstreamDocument || documentBusyWorkstreamId === currentDetail.project.id) return
+  if (!currentDetail || !currentWorkstreamDocument || documentBusyWorkstreamId === currentDetail.project.id || isWorkstreamArchivePending(currentDetail.project.id)) return
   const workstreamId = currentDetail.project.id
   const selectionVersion = projectSelectionVersion
   documentBusyWorkstreamId = workstreamId
@@ -3895,30 +4618,146 @@ async function draftWorkstreamDocument() {
 }
 
 async function saveWorkstreamDocument() {
-  if (!currentDetail || !currentWorkstreamDocument || !pendingWorkstreamDocument || documentBusyWorkstreamId === currentDetail.project.id) return
+  if (!currentDetail || !currentWorkstreamDocument || !pendingWorkstreamDocument || isDocumentBusy(currentDetail.project.id)) return
   const pending = pendingWorkstreamDocument
   const workstreamId = currentDetail.project.id
-  const selectionVersion = projectSelectionVersion
-  const sections = Object.fromEntries(documentSections.map(({ key }) => [
-    key, documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${key}`)?.value ?? pending.sections[key],
-  ])) as unknown as WorkstreamDocumentSections
-  documentBusyWorkstreamId = workstreamId
+  const hostKey = currentDraftHostKey()
+  const review = documentDraftReview ? { ...documentDraftReview } : undefined
+  const baseRevision = documentDraftBaseRevision ?? pending.revision
+
+  if (review) {
+    const latestSectionText = currentWorkstreamDocument.sections[review.section]
+    if (latestSectionText !== review.original && documentDraftConflictRevision !== currentWorkstreamDocument.revision) {
+      documentDraftReview = { ...review, original: latestSectionText }
+      updateReviewComparisonText(latestSectionText)
+      documentDraftConflictRevision = currentWorkstreamDocument.revision
+      documentStatus.textContent = 'This section changed elsewhere while you were reviewing. Compare the updated current text with your proposal, then click Save article again to overwrite or Cancel to discard.'
+      captureCurrentDocumentDraft(workstreamId)
+      return
+    }
+  } else if (
+    (currentWorkstreamDocument.revision !== baseRevision && documentDraftConflictRevision !== currentWorkstreamDocument.revision)
+    || (documentDraftConflictSections && Object.keys(documentDraftConflictSections).length > 0 && documentDraftConflictRevision !== currentWorkstreamDocument.revision)
+  ) {
+    reconcileExternalDocumentUpdate(workstreamId, currentWorkstreamDocument)
+    return
+  }
+
+  captureCurrentDocumentDraft(workstreamId)
+  const submittedVersion = documentDraftVersionByWorkstream.get(workstreamId) ?? 0
+  const sections: WorkstreamDocumentSections = review
+    ? {
+        ...currentWorkstreamDocument.sections,
+        [review.section]:
+          documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${review.section}`)?.value
+          ?? pending.sections[review.section],
+      }
+    : Object.fromEntries(documentSections.map(({ key }) => [
+        key,
+        documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${key}`)?.value ?? pending.sections[key],
+      ])) as unknown as WorkstreamDocumentSections
+
+  // Single-section reviews always merge onto the latest server document; full edits submit confirmed revision or baseRevision.
+  const submitRevision = review
+    ? currentWorkstreamDocument.revision
+    : (documentDraftConflictRevision === currentWorkstreamDocument.revision
+        ? currentWorkstreamDocument.revision
+        : baseRevision)
+
+  documentSavesInFlight.set(workstreamId, { submittedVersion, baseRevision })
   documentStatus.textContent = 'Saving working document…'
   renderWorkstreamDocument()
   try {
     const saved = await window.gogoagent.workstreams.saveDocument(workstreamId, {
       ...pending,
-      revision: currentWorkstreamDocument.revision,
+      revision: submitRevision,
       sections,
     })
-    if (selectionVersion !== projectSelectionVersion || currentDetail?.project.id !== workstreamId) return
-    currentWorkstreamDocument = saved
     setCachedValue(projectDocumentCache, workstreamId, saved)
-    pendingWorkstreamDocument = null
-    documentEditing = false
-    // The heading shows the save time unless the document was cleared.
-    documentStatus.textContent = documentSections.some(({ key }) => saved.sections[key].trim()) ? '' : 'Working document saved.'
-    if (currentDetail) {
+    const isVisibleNow = selectedProjectId === workstreamId && currentDetail?.project.id === workstreamId
+    if (isVisibleNow) {
+      currentWorkstreamDocument = saved
+    }
+
+    const latestVersion = documentDraftVersionByWorkstream.get(workstreamId) ?? 0
+    const hasNewerTyping = latestVersion > submittedVersion
+    const storedDraft = workstreamDrafts.getDocument(hostKey, workstreamId)
+    const suspendedManual = isVisibleNow ? documentDraftSuspendedManual : storedDraft?.suspendedManualDraft
+
+    if (hasNewerTyping) {
+      if (isVisibleNow && documentEditing) {
+        documentDraftBaseRevision = saved.revision
+        documentDraftBaseSections = { ...saved.sections }
+        documentDraftConflictRevision = undefined
+        documentDraftConflictSections = undefined
+        if (documentDraftReview) {
+          const sec = documentDraftReview.section
+          documentDraftReview = { ...documentDraftReview, original: saved.sections[sec] }
+          updateReviewComparisonText(saved.sections[sec])
+        }
+        if (pendingWorkstreamDocument) {
+          pendingWorkstreamDocument = { ...saved, sections: { ...pendingWorkstreamDocument.sections } }
+        }
+        if (documentDraftSuspendedManual) {
+          const { rebased } = rebaseManualDraftOntoDocument(documentDraftSuspendedManual, saved, review?.section)
+          documentDraftSuspendedManual = rebased
+        }
+        captureCurrentDocumentDraft(workstreamId)
+        documentStatus.textContent = 'Earlier save completed. Your newer edits remain in the editor.'
+      } else if (storedDraft) {
+        const updatedReview = storedDraft.review
+          ? { ...storedDraft.review, original: saved.sections[storedDraft.review.section] }
+          : undefined
+        const updatedManual = storedDraft.suspendedManualDraft
+          ? rebaseManualDraftOntoDocument(storedDraft.suspendedManualDraft, saved, review?.section).rebased
+          : undefined
+        workstreamDrafts.setDocument(hostKey, workstreamId, {
+          ...storedDraft,
+          document: { ...saved, sections: storedDraft.sections },
+          baseRevision: saved.revision,
+          baseSections: { ...saved.sections },
+          review: updatedReview,
+          conflictRevision: undefined,
+          conflictSections: undefined,
+          suspendedManualDraft: updatedManual,
+        })
+      }
+      if (isVisibleNow && currentDetail) {
+        renderWorkstreamChanges(currentDetail)
+        markWorkstreamViewedIfNeeded(workstreamId, activeTerminalId, {
+          project: currentDetail.project,
+          documentUpdatedAt: saved.updatedAt,
+        })
+      }
+      return
+    }
+
+    if (review && suspendedManual) {
+      const { rebased: restoredManual, conflictedFields } = rebaseManualDraftOntoDocument(suspendedManual, saved, review.section)
+      workstreamDrafts.setDocument(hostKey, workstreamId, restoredManual)
+      if (isVisibleNow) {
+        const sectionLabel = documentSections.find(({ key }) => key === review.section)?.label ?? review.section
+        showDocumentEditor(restoredManual.document, undefined, { restoreDraft: restoredManual, focus: true })
+        documentStatus.textContent = conflictedFields.length
+          ? `Saved ${sectionLabel}. Some other edited sections also changed elsewhere — compare before saving.`
+          : `Saved ${sectionLabel}. Your unfinished edits to other sections are preserved.`
+      }
+    } else {
+      workstreamDrafts.clearDocument(hostKey, workstreamId)
+      if (isVisibleNow) {
+        pendingWorkstreamDocument = null
+        documentEditing = false
+        documentDraftBaseRevision = null
+        documentDraftBaseSections = null
+        documentDraftReview = undefined
+        documentDraftConflictRevision = undefined
+        documentDraftConflictSections = undefined
+        documentDraftSuspendedManual = undefined
+        documentStatus.textContent = documentSections.some(({ key }) => saved.sections[key].trim()) ? '' : 'Working document saved.'
+      }
+    }
+
+    if (isVisibleNow && currentDetail) {
       renderWorkstreamChanges(currentDetail)
       markWorkstreamViewedIfNeeded(workstreamId, activeTerminalId, {
         project: currentDetail.project,
@@ -3926,12 +4765,93 @@ async function saveWorkstreamDocument() {
       })
     }
   } catch (error) {
-    if (selectionVersion === projectSelectionVersion && currentDetail?.project.id === workstreamId) {
-      documentStatus.textContent = `Save failed: ${(error as Error).message}`
+    const isVisibleNow = selectedProjectId === workstreamId && currentDetail?.project.id === workstreamId
+    const message = (error as Error).message
+    if (/\b409\b|conflict|revision/i.test(message)) {
+      let mergedInUi = false
+      let latestLoaded: WorkstreamDocument | null = null
+      try {
+        latestLoaded = await window.gogoagent.workstreams.getDocument(workstreamId)
+        setCachedValue(projectDocumentCache, workstreamId, latestLoaded)
+      } catch {
+        // Keep existing local draft intact even if reload fails.
+      }
+      const activeSave = documentSavesInFlight.get(workstreamId)
+      if (activeSave?.submittedVersion === submittedVersion) {
+        documentSavesInFlight.delete(workstreamId)
+      }
+      const visibleNow = selectedProjectId === workstreamId && currentDetail?.project.id === workstreamId
+      if (latestLoaded) {
+        if (visibleNow) {
+          currentWorkstreamDocument = latestLoaded
+          if (documentEditing) {
+            if (documentDraftReview) {
+              const sec = documentDraftReview.section
+              documentDraftReview = { ...documentDraftReview, original: latestLoaded.sections[sec] }
+              updateReviewComparisonText(latestLoaded.sections[sec])
+              documentDraftBaseRevision = latestLoaded.revision
+              documentDraftBaseSections = { ...latestLoaded.sections }
+              documentDraftConflictRevision = latestLoaded.revision
+              if (pendingWorkstreamDocument) {
+                pendingWorkstreamDocument = {
+                  ...latestLoaded,
+                  sections: {
+                    ...latestLoaded.sections,
+                    [sec]: documentForm.querySelector<HTMLTextAreaElement>(`#document-section-input-${sec}`)?.value
+                      ?? pendingWorkstreamDocument.sections[sec],
+                  },
+                }
+              }
+              captureCurrentDocumentDraft(workstreamId)
+              mergedInUi = true
+              documentStatus.textContent = 'This section changed elsewhere while you were reviewing. Compare the updated current text with your proposal, then click Save article again to overwrite or Cancel to discard.'
+            } else {
+              applyManualDocumentRebase(workstreamId, latestLoaded, 'conflict-save')
+              mergedInUi = true
+            }
+          }
+        } else {
+          const storedDraft = workstreamDrafts.getDocument(hostKey, workstreamId)
+          if (storedDraft) {
+            if (storedDraft.review) {
+              const sec = storedDraft.review.section
+              workstreamDrafts.setDocument(hostKey, workstreamId, {
+                ...storedDraft,
+                document: {
+                  ...latestLoaded,
+                  sections: { ...latestLoaded.sections, [sec]: storedDraft.sections[sec] },
+                },
+                baseRevision: latestLoaded.revision,
+                baseSections: { ...latestLoaded.sections },
+                review: { ...storedDraft.review, original: latestLoaded.sections[sec] },
+                conflictRevision: latestLoaded.revision,
+              })
+            } else {
+              const { rebased } = rebaseManualDraftOntoDocument(storedDraft, latestLoaded)
+              workstreamDrafts.setDocument(hostKey, workstreamId, {
+                ...rebased,
+                conflictRevision: latestLoaded.revision,
+              })
+            }
+          }
+        }
+      }
+      if (visibleNow && !mergedInUi) {
+        documentStatus.textContent = review
+          ? 'This section changed elsewhere while you were reviewing. Compare the updated current text with your proposal, then click Save article again to overwrite or Cancel to discard.'
+          : 'This document changed elsewhere while you were editing. Your draft is preserved — review and click Save article again to overwrite, or Cancel to discard.'
+      }
+    } else if (isVisibleNow) {
+      documentStatus.textContent = `Save failed: ${message}`
     }
   } finally {
-    if (documentBusyWorkstreamId === workstreamId) documentBusyWorkstreamId = null
-    if (selectionVersion === projectSelectionVersion && currentDetail?.project.id === workstreamId) renderWorkstreamDocument()
+    const activeSave = documentSavesInFlight.get(workstreamId)
+    if (activeSave?.submittedVersion === submittedVersion) {
+      documentSavesInFlight.delete(workstreamId)
+    }
+    if (currentDetail?.project.id === workstreamId) {
+      renderWorkstreamDocument()
+    }
   }
 }
 
@@ -4015,7 +4935,7 @@ function setStateEditing(editing: boolean) {
 }
 
 function editWorkstreamState() {
-  if (!currentDetail) return
+  if (!currentDetail || isWorkstreamArchivePending(currentDetail.project.id)) return
   workstreamHandoff.open = true
   stateGoalInput.value = currentDetail.project.state?.goal ?? ''
   stateCurrentInput.value = currentDetail.project.state?.currentState ?? ''
@@ -4151,13 +5071,17 @@ function savedConversations(detail: ProjectDetail) {
   return choices.sort((a, b) => b.session.updatedAt.localeCompare(a.session.updatedAt))
 }
 
+function resumeAttributes(kind: AgentTerminalKind, hint: string) {
+  return canLaunch(kind) ? `title="${esc(hint)}"` : `disabled title="${esc(missingCommandHint(kind))}"`
+}
+
 function resumeRow({ kind, session }: ResumeChoice, compact = false) {
   const title = session.title.trim() || compactPath(session.cwd)
   const hint = [title, compactPath(session.cwd), new Date(session.updatedAt).toLocaleString()].join(' · ')
   const label = 'Resume ' + terminalLabel(kind)
   const content = compact ? label : `<span class="resume-description"><span>${label}</span><small>${esc(title)}</small></span>
     <time datetime="${esc(session.updatedAt)}">${fmtRelative(session.updatedAt)}</time>${iconMarkup('chevron-right')}`
-  return `<button type="button" class="secondary-button resume-conversation" data-agent-kind="${kind}" data-session-id="${esc(session.id)}" title="${esc(hint)}">
+  return `<button type="button" class="secondary-button resume-conversation" data-agent-kind="${kind}" data-session-id="${esc(session.id)}" ${resumeAttributes(kind, hint)}>
     ${iconMarkup(terminalKindIcon(kind))}${content}</button>`
 }
 
@@ -4293,6 +5217,11 @@ function placeLaunchButtons(primary?: AgentTerminalKind) {
   if (quick) workstreamActions.prepend(quick)
 }
 
+function updateLaunchButton(button: HTMLButtonElement, kind: AgentTerminalKind, running = false) {
+  button.disabled = !running && !canLaunch(kind)
+  if (button.disabled) button.title = missingCommandHint(kind)
+}
+
 function renderWorkstreamLaunchLabels(detail: ProjectDetail | null) {
   renderTerminalHudToggle()
   const choices = detail ? savedConversations(detail) : []
@@ -4314,6 +5243,9 @@ function renderWorkstreamLaunchLabels(detail: ProjectDetail | null) {
     newClaudeButton.title = 'Start Claude Code from this directory.'
     newCodexButton.title = 'Start Codex from this directory.'
     newAgyButton.title = 'Start Antigravity CLI from this directory.'
+    updateLaunchButton(newClaudeButton, 'claude')
+    updateLaunchButton(newCodexButton, 'codex')
+    updateLaunchButton(newAgyButton, 'agy')
     return
   }
 
@@ -4328,7 +5260,7 @@ function renderWorkstreamLaunchLabels(detail: ProjectDetail | null) {
     .filter((view): view is TerminalView => Boolean(view))
     .sort((a, b) => Number(terminalNeedsInput(b)) - Number(terminalNeedsInput(a))
       || (b.record.lastActivityAt ?? '').localeCompare(a.record.lastActivityAt ?? ''))[0]
-  const quickKind = quickRunning?.record.kind ?? choices[0]?.kind
+  const quickKind = quickRunning?.record.kind ?? choices.find(choice => canLaunch(choice.kind))?.kind
   placeLaunchButtons(quickKind === 'shell' ? undefined : quickKind)
   const claudeVerb = runningClaude ? 'Show' : claudeResumeSession ? 'Resume' : 'Start'
   const codexVerb = runningCodex ? 'Show' : codexResumeSession ? 'Resume' : 'Start'
@@ -4353,7 +5285,7 @@ function renderWorkstreamLaunchLabels(detail: ProjectDetail | null) {
     : claudeResumeSession
     ? 'Resume the latest Claude Code conversation with native claude --resume and attach the terminal here.'
     : 'No native Claude conversation is available to resume. Start Claude Code in this workstream and review the prepared context when available.'
-  if (!runningClaude) newClaudeButton.title += claudeCodexBridge
+  if (!runningClaude && !claudeResumeSession) newClaudeButton.title += claudeCodexBridge
   newCodexButton.title = runningCodex
     ? 'Show the running Codex terminal attached to this workstream.'
     : codexResumeSession
@@ -4368,6 +5300,9 @@ function renderWorkstreamLaunchLabels(detail: ProjectDetail | null) {
     : agyResumeSession
       ? 'Resume the latest discovered Antigravity CLI conversation with agy --conversation.'
       : 'Start Antigravity CLI from this workstream repo. App conversations can be imported from its /resume picker.'
+  updateLaunchButton(newClaudeButton, 'claude', !!runningClaude)
+  updateLaunchButton(newCodexButton, 'codex', !!runningCodex)
+  updateLaunchButton(newAgyButton, 'agy', !!runningAgy)
 }
 
 function showLaunchFolderName() {
@@ -4420,7 +5355,7 @@ function launchHere(directory: string, parent?: Project) {
   launchHandoff.value = parent
     ? ['From ' + parent.name, state?.goal, state?.currentState, state?.lastVerification, state?.nextAction].filter(Boolean).join('\n').slice(0, 1200)
     : ''
-  if (selectedGlobalLaunchKind() === 'shell') setGlobalLaunchKind('claude')
+  if (selectedGlobalLaunchKind() === 'shell') setGlobalLaunchKind(firstAvailableAgent() ?? 'shell')
   setLauncherOpen(true)
   sidebar.scrollTop = 0
   globalTask.focus({ preventScroll: true })
@@ -4449,11 +5384,17 @@ function updateGlobalLaunchControls() {
   globalTask.disabled = launchHandoff.disabled = globalLaunchInFlight
   globalBrowseButton.disabled = globalLaunchInFlight || !!branchParent || window.gogoagent.system.remote
   globalUseCurrentButton.disabled = globalLaunchInFlight || !!branchParent || !currentDetail
-  newWorkstreamButton.disabled = globalLaunchInFlight || (!!branchParent && !globalTask.value.trim())
   const kind = selectedGlobalLaunchKind()
+  newWorkstreamButton.disabled = globalLaunchInFlight || !canLaunch(kind) ||
+    (!!branchParent && (kind === 'shell' || !globalTask.value.trim()))
   const sending = kind !== 'shell' && !!globalTask.value.trim()
   newWorkstreamButton.querySelector('.button-label')!.textContent = `Start ${terminalLabel(kind)}${sending ? ' and send task' : ''}`
-  for (const input of globalLaunchKindInputs) input.disabled = globalLaunchInFlight
+  for (const input of globalLaunchKindInputs) {
+    const tool = input.value as TerminalKind
+    input.disabled = globalLaunchInFlight || !canLaunch(tool)
+    const label = input.nextElementSibling as HTMLElement
+    label.title = !canLaunch(tool) ? missingCommandHint(tool) : tool === 'agy' ? 'Antigravity CLI' : ''
+  }
 }
 
 function renderLabelControls() {
@@ -4616,7 +5557,15 @@ function scrollTerminalToBottom(view: TerminalView, options: { settle?: boolean 
   return generation
 }
 
+function releaseHudIframeFocus() {
+  if (document.activeElement === terminalHudFrame) {
+    terminalHudFrame.blur()
+    window.focus()
+  }
+}
+
 function focusTerminalWithoutPageScroll(view: TerminalView) {
+  releaseHudIframeFocus()
   const input = view.element.querySelector<HTMLTextAreaElement>('.xterm-helper-textarea')
   if (input) {
     input.focus({ preventScroll: true })
@@ -4641,19 +5590,27 @@ function settleTerminalAtBottom(
 ) {
   if (!view) return
   const generation = scrollTerminalToBottom(view, { settle: true })
-  const isCurrent = () =>
+  const isActiveVisibleTerminal = () =>
     terminalViews.get(view.record.id) === view &&
-    view.scrollGeneration === generation &&
     view.record.id === activeTerminalId &&
-    !view.element.classList.contains('hidden')
+    currentWorkstreamView === 'terminal' &&
+    !view.element.classList.contains('hidden') &&
+    !document.querySelector('dialog[open]')
+  const isCurrentScroll = () => isActiveVisibleTerminal() && view.scrollGeneration === generation
+  if (options.focus && isActiveVisibleTerminal()) {
+    focusTerminalWithoutPageScroll(view)
+  }
   window.requestAnimationFrame(() => {
-    if (!isCurrent()) return
-    if (options.focus) focusTerminalWithoutPageScroll(view)
-    if (options.reveal) revealTerminalBottom(view)
+    if (options.focus && isActiveVisibleTerminal()) {
+      focusTerminalWithoutPageScroll(view)
+    }
+    if (options.reveal && isCurrentScroll()) {
+      revealTerminalBottom(view)
+    }
   })
   if (options.reveal) {
     window.setTimeout(() => {
-      if (!isCurrent()) return
+      if (!isCurrentScroll()) return
       revealTerminalBottom(view)
     }, TERMINAL_SCROLL_SETTLE_DELAYS_MS[TERMINAL_SCROLL_SETTLE_DELAYS_MS.length - 1])
   }
@@ -4961,7 +5918,7 @@ function ensureTerminalView(record: TerminalSessionRecord, options: { freshlyCre
     const modifier = event.ctrlKey || event.metaKey
     const view = terminalViews.get(record.id)
     if (!modifier || !view) return true
-    if (event.shiftKey && (key === 'n' || key === 'p' || key === 'l')) {
+    if (event.shiftKey && (key === 'n' || key === 'p' || key === 'l' || key === 'b' || key === 'j')) {
       return false
     }
     // Prevent accidental Ctrl+S (XOFF) from freezing PTY output via legacy flow control.
@@ -5113,8 +6070,7 @@ function renderTerminalLogStatus(view: TerminalView) {
   if (terminalStatus.textContent !== status) terminalStatus.textContent = status
   const noLog = !logPath || !logBytes
   terminalCopyLogButton.classList.toggle('hidden', noLog)
-  const canPaste = currentDetail && view.record.status === 'running' &&
-    (view.record.kind === 'claude' || view.record.kind === 'codex') &&
+  const canPaste = currentDetail && view.record.status === 'running' && view.record.kind !== 'shell' &&
     !view.record.needsInput && view.record.bracketedPasteMode !== false
   terminalPasteContextButton.classList.toggle('hidden', !canPaste)
 }
@@ -5246,13 +6202,11 @@ function reviewContinuation(
     return Promise.resolve({ decision: 'cancel' })
   }
   const label = terminalLabel(review.targetKind)
-  const verb = review.resumeSessionId ? 'Resume' : 'Start'
   const repositoryMessage = continuationRepositoryMessage(review)
-  continuationTitle.textContent = mode === 'paste' ? `Review context for ${label}` : `${verb} ${label}`
+  continuationTitle.textContent = mode === 'paste' ? `Review context for ${label}` : `Start ${label}`
   continuationMeta.textContent = [
     review.detail.project.name,
     compactPath(review.cwd),
-    review.resumeSessionTitle,
   ].filter(Boolean).join(' · ')
   continuationRepositoryState.textContent = repositoryMessage.text
   continuationRepositoryState.classList.toggle('hidden', !repositoryMessage.text)
@@ -5260,12 +6214,12 @@ function reviewContinuation(
   continuationContext.value = review.context ?? ''
   continuationContextLabel.classList.toggle('hidden', !review.context)
   continuationSecondaryButton.classList.toggle('hidden', !review.context || (mode === 'paste' && !review.supportsDraft))
-  continuationSecondaryButton.textContent = mode === 'paste' ? 'Copy instead' : `${verb} without context`
+  continuationSecondaryButton.textContent = mode === 'paste' ? 'Copy instead' : 'Start without context'
   continuationPrimaryButton.textContent = mode === 'paste'
     ? `Paste into ${label}`
-    : review.context ? `${verb} ${label} and paste context` : `${verb} ${label}`
+    : review.context ? `Start ${label} and paste context` : `Start ${label}`
   if (review.context && !review.supportsDraft) {
-    continuationPrimaryButton.textContent = mode === 'paste' ? 'Copy context' : `Copy context and ${verb.toLowerCase()} ${label}`
+    continuationPrimaryButton.textContent = mode === 'paste' ? 'Copy context' : `Copy context and start ${label}`
   }
 
   return new Promise((resolve) => {
@@ -5293,10 +6247,8 @@ function reviewContinuation(
 async function prepareContinuation(
   detail: ProjectDetail,
   targetKind: AgentTerminalKind,
-  resumeSessionId: string | undefined,
   contextKind: 'resume' | 'bridge' | null,
-  resumeSessionTitle?: string,
-  cwd = detail.sessions.find(session => session.id === resumeSessionId)?.cwd ?? detail.project.repoRoot,
+  cwd = detail.project.repoRoot,
 ) {
   const scoped = cwd === detail.project.repoRoot && detail.sessions.every(session => session.cwd === cwd)
     ? detail : { ...detail, project: { ...detail.project, repoRoot: cwd }, sessions: detail.sessions.filter(session => session.cwd === cwd) }
@@ -5310,10 +6262,13 @@ async function prepareContinuation(
         : Promise.resolve(undefined),
   ])
   const context = [directory?.prompt, workstreamContext].filter(Boolean).join('\n\n') || undefined
-  return { detail, targetKind, resumeSessionId, resumeSessionTitle, context, repository, cwd, supportsDraft: !!directory } satisfies ContinuationReview
+  return { detail, targetKind, context, repository, cwd, supportsDraft: !!directory } satisfies ContinuationReview
 }
 
+const pendingNativeResumes = new Set<string>()
+
 async function createTerminal(kind: TerminalKind, selectedNativeSessionId?: string) {
+  if (!canLaunch(kind)) return null
   const label = terminalLabel(kind)
   if (selectedNativeSessionId && !currentDetail) return null
   if (!currentDetail) {
@@ -5339,6 +6294,7 @@ async function createTerminal(kind: TerminalKind, selectedNativeSessionId?: stri
     }
   }
 
+  let pendingResumeId: string | undefined
   try {
     const detailAtLaunch = currentDetail
     const resumeSession = kind === 'shell' ? undefined : selectedNativeSessionId
@@ -5358,24 +6314,19 @@ async function createTerminal(kind: TerminalKind, selectedNativeSessionId?: stri
       await openTerminalWorkstream(alreadyRunning.record)
       return alreadyRunning.record
     }
-    const primaryAgent = primaryWorkstreamAgent(detailAtLaunch)
-    const newerClaudeSession = kind === 'codex' && resumeSession && detailAtLaunch.sessions.some((session) => (
-      sessionAgentKind(session) === 'claude' && session.updatedAt > resumeSession.updatedAt
-    ))
-    const launchContextKind: 'resume' | 'bridge' | null =
-      ((kind === 'codex' && primaryAgent === 'codex') || (kind === 'claude' && primaryAgent === 'claude')) && !resumeSessionId
-        ? 'resume'
-        : (kind === 'claude' || (kind === 'codex' && (!resumeSessionId || newerClaudeSession)))
-          && hasAllowedCrossAgentContext(detailAtLaunch, kind)
-          ? 'bridge'
-          : null
     let reviewedContext: string | undefined
     let repository: RepositoryState | undefined
-    if (kind !== 'shell') {
+    if (resumeSessionId) {
+      // Native resume restores its own history. Extra context is opt-in via Paste context.
+      if (pendingNativeResumes.has(resumeSessionId)) return null
+      pendingNativeResumes.add(resumeSessionId)
+      pendingResumeId = resumeSessionId
+    } else if (kind !== 'shell') {
+      const launchContextKind = kind !== 'agy' && primaryWorkstreamAgent(detailAtLaunch) === kind
+        ? 'resume'
+        : hasAllowedCrossAgentContext(detailAtLaunch, kind) ? 'bridge' : null
       terminalStatus.textContent = 'Preparing continuation review...'
-      const review = await prepareContinuation(
-        detailAtLaunch, kind, resumeSessionId, launchContextKind, resumeSession?.title,
-      )
+      const review = await prepareContinuation(detailAtLaunch, kind, launchContextKind)
       if (selectedProjectId !== detailAtLaunch.project.id) return null
       repository = review.repository
       if (review.repository.isRepository || review.context) {
@@ -5412,6 +6363,8 @@ async function createTerminal(kind: TerminalKind, selectedNativeSessionId?: stri
   } catch (error) {
     terminalStatus.textContent = `Launch failed: ${(error as Error).message}`
     return null
+  } finally {
+    if (pendingResumeId) pendingNativeResumes.delete(pendingResumeId)
   }
 }
 
@@ -5452,6 +6405,7 @@ function showDraftWorkstream(view?: TerminalView) {
     : `${cwd ? compactPath(cwd) : 'Default directory'} · not saved yet`
   detailMeta.title = view?.record.cwd ?? cwd
   hudController?.updateState(null)
+  updateTerminalEditorVisibility(null)
   renderWorkstreamLaunchLabels(null)
   renderTerminalFocusButton(null)
   refineStatus.textContent = ''
@@ -5614,7 +6568,7 @@ async function browseForGlobalDirectory() {
 }
 
 async function startGlobalWorkstream() {
-  if (globalLaunchInFlight) return
+  if (globalLaunchInFlight || newWorkstreamButton.disabled) return
   const kind = selectedGlobalLaunchKind()
   const label = terminalLabel(kind)
   globalLaunchInFlight = true
@@ -5782,10 +6736,10 @@ async function pasteResumeContextIntoActiveTerminal() {
   const detail = currentDetail
   const terminalId = activeTerminalId
   const view = terminalViews.get(terminalId)
-  if (!view || (view.record.kind !== 'claude' && view.record.kind !== 'codex')) return
+  if (!view || view.record.kind === 'shell') return
   const targetKind = view.record.kind
   try {
-    const review = await prepareContinuation(detail, targetKind, undefined, 'resume', undefined, view.record.cwd)
+    const review = await prepareContinuation(detail, targetKind, 'resume', view.record.cwd)
     const result = await reviewContinuation(review, 'paste')
     if (result.decision === 'copy' && result.context) {
       rememberContinuationRepository(detail, review.repository)
@@ -5982,6 +6936,7 @@ async function checkHealth() {
       ? `${activity.label} · ${fmtRelative(activity.at)}`
       : ''
     if (outcome === 'recover') {
+      void refreshAgentAvailability()
       void loadExistingTerminals()
       void loadAllProjects({ preserveActiveDetail: true })
       return true
@@ -6234,8 +7189,17 @@ async function refreshWaitingQuestions() {
 }
 
 function editingAnyProject(ids: string[]) {
-  return selectedProjectId && ids.includes(selectedProjectId) &&
-    (stateEditing || documentEditing || !renameInput.classList.contains('hidden'))
+  const activeEdit = Boolean(
+    selectedProjectId
+    && ids.includes(selectedProjectId)
+    && (stateEditing || documentEditing || !renameInput.classList.contains('hidden')),
+  )
+  if (activeEdit) return true
+  const hostKey = currentDraftHostKey()
+  return ids.some((id) =>
+    workstreamDrafts.hasDocumentDraft(hostKey, id)
+    || workstreamDrafts.hasAskDraftText(hostKey, id),
+  )
 }
 
 const projectMoves = setupProjectMoves({
@@ -6251,6 +7215,7 @@ const projectMoves = setupProjectMoves({
     } else {
       if (editingAnyProject(ids)) setAppNotice('Editing the local copy. Changes made here stay on this machine.', { tone: 'info' })
       renderProjectsList()
+      updateTerminalEditorVisibility(currentDetail?.project ?? (selectedProjectId ? projects.find(p => p.id === selectedProjectId) ?? null : null))
     }
   },
   save: async ids => {
@@ -6265,43 +7230,105 @@ const projectMoves = setupProjectMoves({
   compact: compactPath,
 })
 
-let localEditorsAvailable = false
+type LocalEditorName = Awaited<ReturnType<typeof window.gogoagent.projects.listEditors>>[number]['name']
+const PREFERRED_EDITOR_STORAGE_KEY = 'gogoagent.preferredEditor.v1'
+let editorMenuReady = false
+let availableEditors: LocalEditorName[] = []
+let preferredEditor: LocalEditorName | null = null
+
+function readPreferredEditor(): LocalEditorName | null {
+  try {
+    const value = localStorage.getItem(PREFERRED_EDITOR_STORAGE_KEY)?.trim()
+    return (value || null) as LocalEditorName | null
+  } catch {
+    return null
+  }
+}
+
+function savePreferredEditor(editor: LocalEditorName | null) {
+  try {
+    if (editor) localStorage.setItem(PREFERRED_EDITOR_STORAGE_KEY, editor)
+    else localStorage.removeItem(PREFERRED_EDITOR_STORAGE_KEY)
+  } catch {
+    // Ignore storage failures in restricted contexts.
+  }
+}
 
 function updateTerminalEditorVisibility(project: Project | null) {
-  const hidden = !localEditorsAvailable || !project || Boolean(projectMoves.label(project.id))
-  terminalEditor.classList.toggle('hidden', hidden)
+  const hidden = !editorMenuReady || !project || Boolean(projectMoves.label(project.id))
+  terminalEditorGroup.classList.toggle('hidden', hidden)
   if (hidden) terminalEditorMenu.hidePopover()
+}
+
+function renderTerminalEditorControls() {
+  const labelSpan = terminalEditor.querySelector<HTMLElement>('.button-label')
+  const activePreferred = preferredEditor && availableEditors.includes(preferredEditor) ? preferredEditor : null
+  if (preferredEditor && !activePreferred) {
+    preferredEditor = null
+    savePreferredEditor(null)
+  }
+  const directEditor = availableEditors.length === 1 ? availableEditors[0] : activePreferred
+  terminalEditorSwitch.classList.toggle('hidden', !directEditor)
+  if (directEditor) {
+    terminalEditor.popoverTargetElement = null
+    const label = `Open in ${directEditor}`
+    terminalEditor.title = label
+    terminalEditor.setAttribute('aria-label', label)
+    if (labelSpan) labelSpan.textContent = availableEditors.length > 1 ? directEditor : 'IDE'
+    terminalEditor.onclick = () => {
+      if (selectedProjectId) void openProjectInEditor(selectedProjectId, directEditor)
+    }
+  } else {
+    terminalEditor.popoverTargetElement = terminalEditorMenu
+    terminalEditor.title = 'Open workstream folder in an IDE'
+    terminalEditor.setAttribute('aria-label', 'Open in IDE')
+    if (labelSpan) labelSpan.textContent = 'IDE'
+    terminalEditor.onclick = null
+  }
+  for (const button of terminalEditorMenu.querySelectorAll<HTMLButtonElement>('button[data-editor]')) {
+    if (button.dataset.editor === activePreferred) button.setAttribute('aria-current', 'true')
+    else button.removeAttribute('aria-current')
+  }
+}
+
+async function openProjectInEditor(id: string, editor: LocalEditorName) {
+  if (window.gogoagent.system.remote || projectMoves.label(id) || !availableEditors.includes(editor)) return
+  try {
+    await window.gogoagent.projects.openInEditor(id, editor)
+    preferredEditor = editor
+    savePreferredEditor(editor)
+    renderTerminalEditorControls()
+  } catch (error) {
+    setAppNotice(`Could not open in ${editor}. ${(error as Error).message}`)
+  }
 }
 
 async function setupEditorActions() {
   if (window.gogoagent.system.remote) return
   const editors = await window.gogoagent.projects.listEditors()
-  if (!editors.length) return
-  localEditorsAvailable = true
-  const chooseEditor = editors.length > 1
-  if (chooseEditor) terminalEditor.popoverTargetElement = terminalEditorMenu
-  for (const editor of editors) {
-    const label = `Open in ${editor}`
-    const open = (id: string) => {
-      void window.gogoagent.projects.openInEditor(id, editor).catch(error => {
-        setAppNotice(`Could not open in ${editor}. ${error.message}`)
-      })
-    }
-    projectMoves.addEditorAction(label, open)
-    const button = chooseEditor ? document.createElement('button') : terminalEditor
-    if (chooseEditor) {
-      button.type = 'button'
-      button.textContent = editor
-      terminalEditorMenu.append(button)
-    } else {
-      button.title = label
-      button.setAttribute('aria-label', label)
-    }
+  availableEditors = editors.filter(editor => editor.available).map(editor => editor.name)
+  editorMenuReady = true
+  preferredEditor = readPreferredEditor()
+  terminalEditorMenu.replaceChildren()
+  for (const { name: editor, available } of editors) {
+    const contextButton = projectMoves.addEditorAction(`Open in ${editor}`, (id) => {
+      void openProjectInEditor(id, editor)
+    })
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.dataset.editor = editor
+    button.textContent = editor
     button.onclick = () => {
-      if (chooseEditor) terminalEditorMenu.hidePopover()
-      if (selectedProjectId) open(selectedProjectId)
+      terminalEditorMenu.hidePopover()
+      if (selectedProjectId) void openProjectInEditor(selectedProjectId, editor)
     }
+    if (!available) {
+      button.disabled = contextButton.disabled = true
+      button.title = contextButton.title = `${editor} wasn’t detected on this machine.`
+    }
+    terminalEditorMenu.append(button)
   }
+  renderTerminalEditorControls()
   updateTerminalEditorVisibility(currentDetail?.project ?? (selectedProjectId ? projects.find(p => p.id === selectedProjectId) ?? null : null))
 }
 void setupEditorActions().catch(error => console.warn('Could not detect editors', error))
@@ -6638,6 +7665,7 @@ function showEmptyDetail(message = 'Select a workstream.') {
   detailMeta.title = ''
   workstreamDigest.innerHTML = ''
   hudController?.updateState(null)
+  updateTerminalEditorVisibility(null)
   renderTerminalHudToggle()
   renderTerminalFocusButton(null)
   renderProjectsList()
@@ -6646,17 +7674,35 @@ function showEmptyDetail(message = 'Select a workstream.') {
 }
 
 // ---------- Project detail ----------
-async function selectProject(projectId: string, initialView?: WorkstreamView) {
+async function selectProject(
+  projectId: string,
+  initialView?: WorkstreamView,
+  options: { recordVisit?: boolean; restoreFocus?: boolean } = {},
+) {
   const selectionVersion = ++projectSelectionVersion
-  const switchedWorkstreams = selectedProjectId !== projectId
+  const previousProjectId = selectedProjectId
+  const switchedWorkstreams = previousProjectId !== projectId
   const fromSidebar = appShell.classList.contains('sidebar-open')
-  if (switchedWorkstreams) rememberViewScroll()
+  if (switchedWorkstreams && previousProjectId) {
+    rememberViewScroll()
+    captureCurrentAskDraft(previousProjectId)
+    captureCurrentDocumentDraft(previousProjectId)
+    captureCurrentPlaceSnapshot(previousProjectId)
+    releaseHudIframeFocus()
+  }
   appShell.classList.add('detail-selected')
   appShell.classList.remove('sidebar-open', 'terminal-focused')
   workstreamsToggle.setAttribute('aria-expanded', 'false')
-  setKnowledgeOpen(false)
+  setKnowledgeOpen(false, { focus: false, persist: false })
   detailActions.hidePopover()
+  const hostKey = currentDraftHostKey()
+  const restoredAskDraft = switchedWorkstreams ? workstreamDrafts.getAsk(hostKey, projectId) : undefined
+  const restoredDocumentDraft = switchedWorkstreams ? workstreamDrafts.getDocument(hostKey, projectId) : undefined
   if (switchedWorkstreams) {
+    resetSwitcherFileSearch()
+    if (options.recordVisit !== false) {
+      workstreamVisitTracker.recordVisit(projectId)
+    }
     closeTerminalMenus()
     const lastReader = readerLastOpenByWorkstream.get(projectId)
     resetReaderViewState(projectId, lastReader)
@@ -6674,8 +7720,16 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     currentWorkstreamDocument = getCachedValue(projectDocumentCache, projectId, PROJECT_DETAIL_CACHE_MS) ?? null
     pendingWorkstreamDocument = null
     documentEditing = false
+    documentDraftBaseRevision = null
+    documentDraftBaseSections = null
+    documentDraftReview = undefined
+    documentDraftConflictRevision = undefined
+    documentDraftConflictSections = undefined
+    documentDraftSuspendedManual = undefined
     documentStatus.textContent = ''
-    overviewChatQuestion.value = ''
+    overviewChatQuestion.value = restoredAskDraft?.text ?? ''
+    overviewChatMode.value = restoredAskDraft?.mode ?? 'answer'
+    overviewChatSection.value = restoredAskDraft?.section ?? 'overview'
     overviewChatStatus.textContent = ''
     overviewChatHistory.innerHTML = '<p class="meta">Loading workstream knowledge…</p>'
     investigations = []
@@ -6689,8 +7743,8 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     investigationParent.classList.add('hidden')
     hudController?.updateState(hudStateByWorkstream.get(projectId) ?? null)
   }
-  if (switchedWorkstreams && selectedProjectId) {
-    markWorkstreamViewedIfNeeded(selectedProjectId, activeTerminalId)
+  if (switchedWorkstreams && previousProjectId) {
+    markWorkstreamViewedIfNeeded(previousProjectId, activeTerminalId)
   }
   const cachedDetail = !switchedWorkstreams && currentDetail
     ? currentDetail
@@ -6741,11 +7795,33 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     renderEmpty(detailPaths, 'Loading…')
   }
 
+  if (switchedWorkstreams && restoredDocumentDraft) {
+    showDocumentEditor(restoredDocumentDraft.document, restoredDocumentDraft.review, {
+      restoreDraft: restoredDocumentDraft,
+      focus: false,
+    })
+    if (currentWorkstreamDocument) {
+      reconcileExternalDocumentUpdate(projectId, currentWorkstreamDocument)
+    } else if (restoredDocumentDraft.conflictRevision !== undefined) {
+      documentDraftConflictRevision = restoredDocumentDraft.conflictRevision
+      documentStatus.textContent = restoredDocumentDraft.review
+        ? 'This section changed elsewhere while you were reviewing. Compare the updated current text with your proposal, then click Save article again to overwrite or Cancel to discard.'
+        : 'This document changed elsewhere while you were away. Review your draft and click Save article again to overwrite, or Cancel to discard.'
+    }
+  }
+  if (switchedWorkstreams && currentWorkstreamView === 'overview' && restoredAskDraft?.drawerOpen) {
+    setKnowledgeOpen(true, { focus: false, persist: false })
+    renderOverviewChat()
+  }
+
   refineStatus.textContent = ''
   updateTimelineControls()
   updateGlobalLaunchControls()
 
   if (switchedWorkstreams || fromSidebar) restoreViewScroll()
+  if (switchedWorkstreams && (options.restoreFocus || restoredAskDraft?.drawerOpen || restoredDocumentDraft)) {
+    restoreWorkstreamPlaceFocus(projectId, { fallbackToView: Boolean(options.restoreFocus) })
+  }
   const terminalBeforeFetch = activeTerminalId
   void loadWorkstreamDocument(projectId, selectionVersion)
   try {
@@ -6770,6 +7846,15 @@ async function selectProject(projectId: string, initialView?: WorkstreamView) {
     renderDetail(currentDetail, switchedWorkstreams ? cachedDetail : null)
     renderOverviewChat()
     finishViewScroll()
+    if (
+      switchedWorkstreams
+      && options.restoreFocus
+      && !cachedDetail
+      && document.activeElement !== overviewChatQuestion
+      && !(documentEditing && documentForm.contains(document.activeElement))
+    ) {
+      restoreWorkstreamPlaceFocus(projectId, { fallbackToView: true })
+    }
     void loadWorkstreamOverviewExcerpts(currentDetail, selectionVersion)
     void loadInvestigations(projectId, selectionVersion)
     updateGlobalLaunchControls()
@@ -6821,7 +7906,10 @@ function renderTerminalFocusButton(project: Project | null) {
 }
 
 function renderViewTabs() {
-  if (currentWorkstreamView !== 'terminal') closeTerminalMenus()
+  if (currentWorkstreamView !== 'terminal') {
+    closeTerminalMenus()
+    releaseHudIframeFocus()
+  }
   detailRoot.dataset.view = currentWorkstreamView
   for (const button of viewButtons) {
     button.setAttribute('aria-pressed', String(button.dataset.view === currentWorkstreamView))
@@ -6894,6 +7982,237 @@ function setWorkstreamView(view: WorkstreamView) {
   }
 }
 
+async function switchToPreviousWorkstream() {
+  if (document.querySelector('dialog[open]')) return
+  const targetId = workstreamVisitTracker.previousTarget(selectedProjectId, (id) => {
+    const project = projects.find((entry) => entry.id === id)
+    if (!project) return false
+    if (project.archivedAt) return false
+    if (projectMoves.label(id)) return false
+    return true
+  })
+  if (!targetId) return
+  const savedPlace = workstreamDrafts.getPlace(currentDraftHostKey(), targetId)
+  await selectProject(targetId, savedPlace?.view, { restoreFocus: true })
+}
+
+async function jumpToNextWaitingTerminal() {
+  if (document.querySelector('dialog[open]')) return
+  const activeProjects = sortProjectsByActivity(
+    projects.filter((project) => !project.archivedAt && !projectMoves.label(project.id)),
+  )
+  const entries = activeProjects.map((project) => {
+    const tabs = [...terminalViews.values()]
+      .filter((view) => view.record.workstreamId === project.id)
+      .sort((a, b) => a.record.startedAt.localeCompare(b.record.startedAt))
+    const terminalIds = tabs.map((view) => view.record.id)
+    const waitingInTabOrder = tabs
+      .filter((view) => view.record.status === 'running' && terminalNeedsInput(view))
+      .map((view) => view.record.id)
+    for (const id of projectNeedsInputTerminalIds(project)) {
+      if (!waitingInTabOrder.includes(id)) waitingInTabOrder.push(id)
+    }
+    return {
+      workstreamId: project.id,
+      terminalIds: terminalIds.length ? terminalIds : waitingInTabOrder,
+      waitingTerminalIds: waitingInTabOrder,
+    }
+  })
+  const target = findNextWaitingTarget({
+    entries,
+    currentWorkstreamId: selectedProjectId,
+    currentTerminalId: activeTerminalId,
+    currentViewIsTerminal: currentWorkstreamView === 'terminal',
+  })
+  if (!target) return
+  await jumpToNeedsInputTerminal(target.workstreamId, target.terminalId)
+}
+
+function orderedWorkstreamsForSwitcher(): Project[] {
+  const byId = new Map(projects.map((project) => [project.id, project]))
+  const order = switcherFrozenOrder ?? buildQuickSwitchOrder({
+    sidebarProjectIds: projects.map((project) => project.id),
+    recentProjectIds: workstreamVisitTracker.recentIds(selectedProjectId),
+    currentProjectId: selectedProjectId,
+    limit: projects.length,
+  })
+  const ordered: Project[] = []
+  const seen = new Set<string>()
+  for (const id of order) {
+    const project = byId.get(id)
+    if (!project || seen.has(id)) continue
+    seen.add(id)
+    ordered.push(project)
+  }
+  for (const project of projects) {
+    if (seen.has(project.id)) continue
+    seen.add(project.id)
+    ordered.push(project)
+  }
+  return ordered
+}
+
+function resetSwitcherFileSearch() {
+  switcherFileSearchGeneration += 1
+  if (switcherFileSearchTimer !== null) {
+    window.clearTimeout(switcherFileSearchTimer)
+    switcherFileSearchTimer = null
+  }
+  switcherFileSearchFlush = null
+  switcherPendingEnter = null
+  switcherFileSearchWorkstreamId = null
+  switcherFileSearchCompletedQuery = ''
+  switcherFileSearchLoading = false
+  switcherFileSearchPartial = false
+  switcherFileSearchFallbackLocal = false
+  switcherFileSearchResults = []
+}
+
+function maybeCompletePendingSwitcherEnter(
+  openGeneration: number,
+  searchGeneration: number,
+  workstreamId: string,
+  query: string,
+) {
+  const pending = switcherPendingEnter
+  if (!pending) return
+  if (
+    pending.openGeneration !== openGeneration
+    || pending.searchGeneration !== searchGeneration
+    || pending.workstreamId !== workstreamId
+    || pending.query !== query
+    || !switcherDialog.open
+    || switcherScope !== 'current'
+    || selectedProjectId !== workstreamId
+    || switcherQuery.value.trim() !== query
+    || switcherUserMovedSelection
+  ) {
+    return
+  }
+  switcherPendingEnter = null
+  if (switcherItems.length > 0) {
+    void chooseSwitcherTarget(switcherIndex)
+  }
+}
+
+function scheduleSwitcherFileSearch(rawQuery: string) {
+  if (!switcherDialog.open || switcherScope !== 'current' || !selectedProjectId) {
+    resetSwitcherFileSearch()
+    return
+  }
+  const query = rawQuery.trim()
+  if (!query) {
+    resetSwitcherFileSearch()
+    renderSwitcher(false)
+    return
+  }
+  const workstreamId = selectedProjectId
+  const openGeneration = switcherOpenGeneration
+  const searchGeneration = ++switcherFileSearchGeneration
+  if (switcherFileSearchTimer !== null) {
+    window.clearTimeout(switcherFileSearchTimer)
+    switcherFileSearchTimer = null
+  }
+  switcherFileSearchFlush = null
+  switcherPendingEnter = null
+  if (switcherFileSearchWorkstreamId !== workstreamId) {
+    switcherFileSearchResults = []
+    switcherFileSearchFallbackLocal = false
+  }
+  switcherFileSearchWorkstreamId = workstreamId
+  switcherFileSearchCompletedQuery = ''
+  switcherFileSearchLoading = true
+  switcherFileSearchPartial = false
+  renderSwitcher(switcherUserMovedSelection)
+
+  let executed = false
+  const executeSearch = () => {
+    if (executed) return
+    executed = true
+    switcherFileSearchFlush = null
+    if (
+      searchGeneration !== switcherFileSearchGeneration
+      || openGeneration !== switcherOpenGeneration
+      || !switcherDialog.open
+      || switcherScope !== 'current'
+      || selectedProjectId !== workstreamId
+      || switcherQuery.value.trim() !== query
+    ) {
+      return
+    }
+    const runSearch = window.gogoagent.workstreams.searchFiles
+    if (typeof runSearch !== 'function') {
+      switcherFileSearchLoading = false
+      switcherFileSearchFallbackLocal = true
+      renderSwitcher(switcherUserMovedSelection)
+      maybeCompletePendingSwitcherEnter(openGeneration, searchGeneration, workstreamId, query)
+      return
+    }
+    void runSearch(workstreamId, query, 30)
+      .then((response) => {
+        if (
+          searchGeneration !== switcherFileSearchGeneration
+          || openGeneration !== switcherOpenGeneration
+          || !switcherDialog.open
+          || switcherScope !== 'current'
+          || selectedProjectId !== workstreamId
+          || switcherQuery.value.trim() !== query
+        ) {
+          return
+        }
+        switcherFileSearchResults = response.files ?? []
+        switcherFileSearchPartial = Boolean(response.partial)
+        switcherFileSearchCompletedQuery = query
+        switcherFileSearchLoading = false
+        switcherFileSearchFallbackLocal = false
+        // Drop any stale deleted recent suggestions that matched this query yet vanished on disk.
+        if (!switcherFileSearchPartial && switcherFileSearchResults.length < 30 && selectedProjectId === workstreamId) {
+          const validReturnedPaths = new Set(switcherFileSearchResults.map((file) => file.path))
+          const beforeCount = readerSuggestedFiles.length
+          readerSuggestedFiles = readerSuggestedFiles.filter((file) => (
+            scoreWorkstreamFileMatch(query, file.name, file.displayPath) <= 0
+            || validReturnedPaths.has(file.path)
+          ))
+          if (readerSuggestedFiles.length !== beforeCount) {
+            renderRecentReadableFiles()
+          }
+        }
+        renderSwitcher(switcherUserMovedSelection)
+        maybeCompletePendingSwitcherEnter(openGeneration, searchGeneration, workstreamId, query)
+      })
+      .catch((error) => {
+        if (
+          searchGeneration !== switcherFileSearchGeneration
+          || openGeneration !== switcherOpenGeneration
+          || !switcherDialog.open
+          || switcherScope !== 'current'
+          || selectedProjectId !== workstreamId
+        ) {
+          return
+        }
+        switcherFileSearchLoading = false
+        if (/ -> 404\b/.test((error as Error).message)) {
+          switcherFileSearchFallbackLocal = true
+        }
+        renderSwitcher(switcherUserMovedSelection)
+        maybeCompletePendingSwitcherEnter(openGeneration, searchGeneration, workstreamId, query)
+      })
+  }
+
+  switcherFileSearchFlush = () => {
+    if (switcherFileSearchTimer !== null) {
+      window.clearTimeout(switcherFileSearchTimer)
+      switcherFileSearchTimer = null
+    }
+    executeSearch()
+  }
+
+  switcherFileSearchTimer = window.setTimeout(() => {
+    switcherFileSearchTimer = null
+    executeSearch()
+  }, SWITCHER_FILE_SEARCH_DEBOUNCE_MS)
+}
+
 function switcherTargets(query: string): SwitcherTarget[] {
   const workstream = currentDetail?.project
   const views: SwitcherTarget[] = switcherScope === 'current' && workstream
@@ -6915,40 +8234,163 @@ function switcherTargets(query: string): SwitcherTarget[] {
       const searchText = `${record.title} ${record.kind} ${record.status === 'running' ? 'running' : 'ended'}`
       return { kind: 'terminal', title, detail: status, id: record.id, searchText }
     })
-  const hasQuery = Boolean(query.trim())
+  const trimmedQuery = query.trim()
+  const hasQuery = Boolean(trimmedQuery)
   const rawDocs = switcherScope === 'current' && workstream ? readerSuggestedFiles : []
-  const docs: SwitcherTarget[] = (hasQuery
-    ? rawDocs
-    : rawDocs.filter(isReaderDocumentFile).slice(0, 8)
-  ).map((file) => ({
-    kind: 'doc',
-    title: file.name,
-    detail: `${readableFileSourceLabel(file.source)} · ${file.displayPath} · ${fmtRelative(file.modifiedAt)}`,
-    path: file.path,
-  }))
-  const currentTargets = [...views]
-  currentTargets.push(...terminals.filter((target) => target.kind === 'terminal' && isRunningAgent(target.id)))
-  currentTargets.push(...docs)
-  currentTargets.push(...terminals.filter((target) => target.kind === 'terminal' && !isRunningAgent(target.id)))
-  const workstreams: SwitcherTarget[] = (switcherScope === 'workstreams' ? projects : [])
-    .map((project) => {
-      const status = projectStatus(project)
-      return {
-        kind: 'workstream',
-        title: project.name,
-        detail: [pinnedWorkstreamIds.has(project.id) && 'Pinned', projectMoves.label(project.id), status, compactPath(project.repoRoot), project.archivedAt && 'Archived'].filter(Boolean).join(' · '),
-        id: project.id,
+  const savedSet = new Set(workstream ? (readingFilesByWorkstream[workstream.id] ?? []) : [])
+
+  let docs: SwitcherTarget[]
+  if (!hasQuery) {
+    docs = rawDocs.filter(isReaderDocumentFile).slice(0, 8).map((file) => ({
+      kind: 'doc',
+      title: file.name,
+      detail: [savedSet.has(file.path) && 'Saved', readableFileSourceLabel(file.source), file.displayPath, fmtRelative(file.modifiedAt)].filter(Boolean).join(' · '),
+      path: file.path,
+    }))
+  } else if (switcherScope === 'current' && workstream) {
+    const byPath = new Map<string, {
+      path: string
+      name: string
+      displayPath: string
+      source: WorkstreamReadableFile['source']
+      modifiedAt?: string
+      saved: boolean
+      recent: boolean
+      score: number
+    }>()
+    const mergeCandidate = (entry: {
+      path: string
+      name: string
+      displayPath: string
+      source: WorkstreamReadableFile['source']
+      modifiedAt?: string
+      saved: boolean
+      recent: boolean
+    }) => {
+      const score = scoreWorkstreamFileMatch(trimmedQuery, entry.name, entry.displayPath)
+      if (score <= 0) return
+      const existing = byPath.get(entry.path)
+      if (!existing) {
+        byPath.set(entry.path, { ...entry, score })
+      } else {
+        existing.saved = existing.saved || entry.saved
+        existing.recent = existing.recent || entry.recent
+        if (entry.source !== 'indexed' && existing.source === 'indexed') existing.source = entry.source
+        if (!existing.modifiedAt && entry.modifiedAt) existing.modifiedAt = entry.modifiedAt
+        if (score > existing.score) existing.score = score
       }
-    })
-  const terms = query.toLocaleLowerCase().split(/\s+/).filter(Boolean)
+    }
+
+    const authoritativeSidecar = switcherFileSearchWorkstreamId === workstream.id
+      && !switcherFileSearchLoading
+      && !switcherFileSearchFallbackLocal
+      && switcherFileSearchCompletedQuery === trimmedQuery
+
+    if (switcherFileSearchWorkstreamId === workstream.id) {
+      for (const file of switcherFileSearchResults) {
+        mergeCandidate({
+          path: file.path,
+          name: file.name,
+          displayPath: file.displayPath,
+          source: file.source,
+          modifiedAt: file.modifiedAt,
+          saved: Boolean(file.saved || savedSet.has(file.path)),
+          recent: file.source !== 'indexed' && file.source !== 'saved',
+        })
+      }
+    }
+    // Merge local recent suggestions only while sidecar search is still running (or on 404 fallback),
+    // so deleted recent files never linger after an authoritative sidecar response.
+    if (!authoritativeSidecar) {
+      for (const file of rawDocs) {
+        mergeCandidate({
+          path: file.path,
+          name: file.name,
+          displayPath: file.displayPath,
+          source: file.source,
+          modifiedAt: file.modifiedAt,
+          saved: savedSet.has(file.path),
+          recent: true,
+        })
+      }
+    }
+    if (switcherFileSearchFallbackLocal) {
+      const rootPrefix = workstream.repoRoot.replace(/[\\/]+$/, '') + '/'
+      for (const savedPath of savedSet) {
+        const normalized = savedPath.replace(/\\/g, '/')
+        const name = normalized.split('/').pop() || normalized
+        const displayPath = normalized.startsWith(rootPrefix.replace(/\\/g, '/'))
+          ? normalized.slice(rootPrefix.length)
+          : name
+        mergeCandidate({
+          path: savedPath,
+          name,
+          displayPath,
+          source: 'saved',
+          saved: true,
+          recent: false,
+        })
+      }
+    }
+
+    docs = [...byPath.values()]
+      .sort((a, b) => (
+        b.score - a.score
+        || Number(b.saved) - Number(a.saved)
+        || Number(b.recent) - Number(a.recent)
+        || (b.modifiedAt ?? '').localeCompare(a.modifiedAt ?? '')
+        || a.displayPath.length - b.displayPath.length
+        || a.displayPath.localeCompare(b.displayPath)
+      ))
+      .slice(0, 30)
+      .map((entry) => {
+        const sourceLabel = entry.source === 'saved' ? '' : readableFileSourceLabel(entry.source)
+        const detail = [
+          entry.saved && 'Saved',
+          sourceLabel,
+          entry.displayPath,
+          entry.modifiedAt && fmtRelative(entry.modifiedAt),
+        ].filter(Boolean).join(' · ')
+        return { kind: 'doc', title: entry.name, detail, path: entry.path }
+      })
+  } else {
+    docs = []
+  }
+
+  const terms = trimmedQuery.toLocaleLowerCase().split(/\s+/).filter(Boolean)
   const matches = (target: SwitcherTarget) => {
     const extra = target.kind === 'terminal' ? target.searchText : ''
     const text = `${target.kind} ${target.title} ${target.detail} ${extra}`.toLocaleLowerCase()
     return terms.every(term => text.includes(term))
   }
-  const targets = switcherScope === 'workstreams' ? workstreams : currentTargets
-  if (terms.length) return targets.filter(matches).slice(0, 40)
-  return switcherScope === 'workstreams' ? targets.slice(0, 20) : targets
+
+  if (switcherScope === 'workstreams') {
+    const workstreams: SwitcherTarget[] = orderedWorkstreamsForSwitcher()
+      .map((project) => {
+        const status = projectStatus(project)
+        return {
+          kind: 'workstream',
+          title: project.name,
+          detail: [pinnedWorkstreamIds.has(project.id) && 'Pinned', projectMoves.label(project.id), status, compactPath(project.repoRoot), project.archivedAt && 'Archived'].filter(Boolean).join(' · '),
+          id: project.id,
+        }
+      })
+    if (terms.length) return workstreams.filter(matches).slice(0, 40)
+    return workstreams.slice(0, 20)
+  }
+
+  if (!terms.length) {
+    return [
+      ...views,
+      ...terminals.filter((target) => target.kind === 'terminal' && isRunningAgent(target.id)),
+      ...docs,
+      ...terminals.filter((target) => target.kind === 'terminal' && !isRunningAgent(target.id)),
+    ]
+  }
+
+  const matchedViews = views.filter(matches)
+  const matchedTerminals = terminals.filter(matches)
+  return [...docs, ...matchedViews, ...matchedTerminals].slice(0, 40)
 }
 
 function switcherTargetKey(target: SwitcherTarget | undefined) {
@@ -6958,30 +8400,50 @@ function switcherTargetKey(target: SwitcherTarget | undefined) {
   return `${target.kind}:${target.id}`
 }
 
-function renderSwitcher(preserveSelection = false) {
-  const previousKey = preserveSelection ? switcherTargetKey(switcherItems[switcherIndex]) : ''
-  switcherItems = switcherTargets(switcherQuery.value.trim())
-  if (previousKey) {
+function renderSwitcher(preserveSelection: boolean | 'index' = false) {
+  const previousKey = preserveSelection === true ? switcherTargetKey(switcherItems[switcherIndex]) : ''
+  const query = switcherQuery.value.trim()
+  switcherItems = switcherTargets(query)
+  if (preserveSelection === true && previousKey) {
     const preservedIndex = switcherItems.findIndex((item) => switcherTargetKey(item) === previousKey)
     if (preservedIndex >= 0) switcherIndex = preservedIndex
+    else switcherIndex = 0
+  } else if (preserveSelection === false) {
+    switcherIndex = 0
   }
   switcherIndex = Math.min(switcherIndex, Math.max(0, switcherItems.length - 1))
   if (!switcherItems.length) {
-    renderEmpty(switcherResults, switcherScope === 'workstreams' ? 'No matching workstreams.' : 'No matching views, terminals, or docs.')
+    const emptyMessage = switcherScope === 'workstreams'
+      ? 'No matching workstreams.'
+      : (query && switcherFileSearchLoading
+          ? 'Searching workstream files…'
+          : (query && switcherFileSearchPartial
+              ? 'No matches in the scanned portion of this large folder (partial scan). Try a relative path or open by path in Reader.'
+              : 'No matching views, terminals, or docs.'))
+    renderEmpty(switcherResults, emptyMessage)
     return
   }
+  const statusNote = switcherScope === 'current' && query
+    ? (switcherFileSearchLoading
+        ? '<p class="meta switcher-search-status" role="status">Searching workstream files…</p>'
+        : switcherFileSearchPartial
+          ? '<p class="meta switcher-search-status" role="status">Showing partial matches from a large folder.</p>'
+          : '')
+    : ''
   switcherResults.innerHTML = switcherItems.map((target, index) => `
     <button class="switcher-row${index === switcherIndex ? ' active' : ''}" type="button" data-switcher-index="${index}" ${index === switcherIndex ? 'aria-current="true"' : ''}>
       <span class="switcher-kind">${esc(target.kind)}</span>
       <span class="switcher-copy"><span class="switcher-name">${esc(target.title)}</span><span class="switcher-detail">${esc(target.detail)}</span></span>
     </button>
-  `).join('')
+  `).join('') + statusNote
 }
 
 function openSwitcher(scope: 'workstreams' | 'current') {
   if (!switcherDialog.open && document.querySelector('dialog[open]')) return
   if (!switcherDialog.open) switcherReturnFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null
   const openGeneration = ++switcherOpenGeneration
+  switcherUserMovedSelection = false
+  resetSwitcherFileSearch()
   switcherScope = scope === 'current' && !currentDetail && !currentWorkstreamTerminals().length ? 'workstreams' : scope
   switcherDialog.dataset.scope = switcherScope
   switcherTitle.textContent = switcherScope === 'workstreams' ? 'Switch workstream' : `Switch within ${currentDetail?.project.name ?? 'this workstream'}`
@@ -6991,6 +8453,14 @@ function openSwitcher(scope: 'workstreams' | 'current') {
     : '↑↓ choose · Enter open · Esc close · Ctrl/Cmd+Shift+P for workstreams'
   switcherQuery.value = ''
   switcherIndex = 0
+  switcherFrozenOrder = switcherScope === 'workstreams'
+    ? buildQuickSwitchOrder({
+        sidebarProjectIds: projects.map((project) => project.id),
+        recentProjectIds: workstreamVisitTracker.recentIds(selectedProjectId),
+        currentProjectId: selectedProjectId,
+        limit: projects.length,
+      })
+    : null
   renderSwitcher()
   if (switcherScope === 'current' && selectedProjectId) {
     const targetWorkstreamId = selectedProjectId
@@ -7001,7 +8471,7 @@ function openSwitcher(scope: 'workstreams' | 'current') {
         && switcherScope === 'current'
         && selectedProjectId === targetWorkstreamId
       ) {
-        renderSwitcher(true)
+        renderSwitcher(switcherQuery.value.trim() ? switcherUserMovedSelection : true)
       }
     })
   }
@@ -7013,7 +8483,7 @@ function openSwitcher(scope: 'workstreams' | 'current') {
     })
     if (activeAgent >= 0) {
       switcherIndex = activeAgent
-      renderSwitcher()
+      renderSwitcher('index')
     }
   }
   if (!switcherDialog.open) switcherDialog.showModal()
@@ -7047,17 +8517,10 @@ async function chooseSwitcherTarget(index: number) {
       await openFileReader(target.path, selectedProjectId, activeTerminalId)
     } else if (target.kind === 'workstream') {
       if (projectMoves.route(target.id)) return
-      if (selectedProjectId !== target.id) await selectProject(target.id)
+      const savedPlace = workstreamDrafts.getPlace(currentDraftHostKey(), target.id)
+      if (selectedProjectId !== target.id) await selectProject(target.id, savedPlace?.view, { restoreFocus: true })
       if (selectedProjectId !== target.id) return
-      if (currentWorkstreamView === 'terminal') {
-        const view = activeTerminalId ? terminalViews.get(activeTerminalId) : undefined
-        if (view && !view.element.classList.contains('hidden')) focusTerminalWithoutPageScroll(view)
-        else workstreamViewTabs.querySelector<HTMLButtonElement>('[data-view="terminal"]')?.focus()
-      } else if (currentWorkstreamView === 'reader') {
-        (fileReaderForm.classList.contains('hidden') ? fileReaderContent : fileReaderPath).focus({ preventScroll: true })
-      } else {
-        workstreamViewTabs.querySelector<HTMLButtonElement>(`[data-view="${currentWorkstreamView}"]`)?.focus({ preventScroll: true })
-      }
+      restoreWorkstreamPlaceFocus(target.id, { fallbackToView: true })
     } else if (target.view === 'terminal' && activeTerminalId && terminalViews.has(activeTerminalId)) {
       selectTerminal(activeTerminalId)
     } else {
@@ -7104,12 +8567,16 @@ function renderDetail(detail: ProjectDetail, previous?: ProjectDetail | null) {
   renderViewTabs()
   detailTitle.textContent = project.name
   detailSubtitle.textContent = project.archivedAt ? 'Archived workstream' : project.draft ? 'Draft workstream' : ''
-  detailTitle.toggleAttribute('disabled', false)
-  detailTitle.title = project.name + ' · Click to rename'
+  const archivePending = pendingArchives.has(project.id)
+  detailTitle.toggleAttribute('disabled', archivePending)
+  detailTitle.title = archivePending ? 'Archiving workstream…' : project.name + ' · Click to rename'
+  renameWorkstreamButton.disabled = archivePending
+  suggestTitleButton.disabled = archivePending
+  stateEditButton.disabled = archivePending
   renderDetailMeta(project)
   applyTerminalFocus(project)
   archiveWorkstreamButton.innerHTML = project.archivedAt ? buttonContent('archive-restore', 'Restore') : buttonContent('archive', 'Archive')
-  archiveWorkstreamButton.disabled = pendingArchives.has(project.id)
+  archiveWorkstreamButton.disabled = archivePending
   archiveWorkstreamButton.title = project.archivedAt
     ? 'Restore this workstream to the active list.'
     : 'Archive this workstream and hide it from the default list.'
@@ -7333,7 +8800,7 @@ function renderSessionResumeButton(session: SessionRecord) {
   const kind = nativeResumeKind(session)
   if (!kind) return ''
   const label = terminalLabel(kind)
-  return `<button class="small-button timeline-resume-button" type="button" data-session-id="${esc(session.id)}" data-agent-kind="${kind}" title="Resume this ${label} conversation.">${buttonContent(terminalKindIcon(kind), 'Resume ' + label)}</button>`
+  return `<button class="small-button timeline-resume-button" type="button" data-session-id="${esc(session.id)}" data-agent-kind="${kind}" ${resumeAttributes(kind, 'Resume this ' + label + ' conversation.')}>${buttonContent(terminalKindIcon(kind), 'Resume ' + label)}</button>`
 }
 
 function renderTimelineHeader(session: SessionRecord, index: number, extra = '') {
@@ -7924,7 +9391,7 @@ function setRenameEditing(editing: boolean) {
 }
 
 function startInlineRename() {
-  if (!currentDetail) return
+  if (!currentDetail || isWorkstreamArchivePending(currentDetail.project.id)) return
   renameInput.value = currentDetail.project.name
   renameStatus.textContent = ''
   renameSaveButton.disabled = false
@@ -7990,18 +9457,49 @@ async function saveWorkstreamName() {
 }
 
 let archiveUndoTimer: number | undefined
+const archiveUndoTracker = new ArchiveUndoTracker()
 
-function showArchiveUndo(project?: Project) {
+function isWorkstreamArchivePending(projectId = currentDetail?.project.id): boolean {
+  return Boolean(projectId && pendingArchives.has(projectId))
+}
+
+function syncPendingArchiveControls(projectId = currentDetail?.project.id) {
+  if (!projectId || currentDetail?.project.id !== projectId) return
+  const pending = pendingArchives.has(projectId)
+  archiveWorkstreamButton.disabled = pending
+  detailTitle.toggleAttribute('disabled', pending)
+  detailTitle.title = pending ? 'Archiving workstream…' : currentDetail.project.name + ' · Click to rename'
+  renameWorkstreamButton.disabled = pending
+  suggestTitleButton.disabled = pending
+  stateEditButton.disabled = pending
+  renderWorkstreamDocument()
+}
+
+function showArchiveUndo(project?: Project | null) {
   window.clearTimeout(archiveUndoTimer)
   footerStats.classList.toggle('hidden', !!project)
   undoArchiveButton.classList.toggle('hidden', !project)
   undoArchiveButton.onclick = null
+  undoArchiveButton.disabled = false
   undoArchiveButton.dataset.projectId = project?.id ?? ''
   if (!project) return
+  const prefix = document.createElement('span')
+  prefix.className = 'undo-archive-prefix'
+  prefix.textContent = 'Archived '
+  const nameSpan = document.createElement('span')
+  nameSpan.className = 'undo-archive-name'
+  nameSpan.textContent = project.name
+  const actionSpan = document.createElement('span')
+  actionSpan.className = 'undo-archive-action'
+  actionSpan.textContent = ' · Undo'
+  undoArchiveButton.replaceChildren(prefix, nameSpan, actionSpan)
   undoArchiveButton.title = `Restore ${project.name}`
   undoArchiveButton.setAttribute('aria-label', `Undo archive of ${project.name}`)
   undoArchiveButton.onclick = () => void toggleWorkstreamArchive(project, 'undo')
-  archiveUndoTimer = window.setTimeout(() => showArchiveUndo(), 8000)
+  archiveUndoTimer = window.setTimeout(() => {
+    archiveUndoTracker.clear()
+    showArchiveUndo()
+  }, 8000)
 }
 
 async function toggleWorkstreamArchive(project: Project, source: 'sidebar' | 'detail' | 'undo') {
@@ -8014,8 +9512,10 @@ async function toggleWorkstreamArchive(project: Project, source: 'sidebar' | 'de
     return
   }
 
+  const archiveSeq = restoring ? null : archiveUndoTracker.beginArchive()
   pendingArchives.add(id)
-  if (currentDetail?.project.id === id) archiveWorkstreamButton.disabled = true
+  if (undoArchiveButton.dataset.projectId === id) undoArchiveButton.disabled = true
+  syncPendingArchiveControls(id)
   renderProjectsList()
 
   try {
@@ -8024,8 +9524,11 @@ async function toggleWorkstreamArchive(project: Project, source: 'sidebar' | 'de
       : await window.gogoagent.workstreams.archive(id)
     projectDetailCache.delete(id)
     lastProjectListFingerprint = null
-    if (!restoring) showArchiveUndo(updated)
-    else if (undoArchiveButton.dataset.projectId === id) showArchiveUndo()
+    if (!restoring && archiveSeq !== null) {
+      showArchiveUndo(archiveUndoTracker.completeArchive(archiveSeq, updated))
+    } else if (restoring) {
+      showArchiveUndo(archiveUndoTracker.markRestored(id))
+    }
 
     // Only the detail menu's Restore action should open the restored workstream.
     if (restoring && source === 'detail' && selectedProjectId === id && showArchivedWorkstreams) {
@@ -8051,10 +9554,14 @@ async function toggleWorkstreamArchive(project: Project, source: 'sidebar' | 'de
     // Supersede any list request started before the archive was saved.
     if (loadAllProjectsInFlight || refreshProjectsInFlight) void loadAllProjects({ preserveActiveDetail: true })
   } catch (error) {
+    if (!restoring && archiveSeq !== null) {
+      showArchiveUndo(archiveUndoTracker.failArchive(archiveSeq))
+    }
     setAppNotice(`${restoring ? 'Restore' : 'Archive'} failed: ${(error as Error).message}`)
   } finally {
     pendingArchives.delete(id)
-    if (currentDetail?.project.id === id) archiveWorkstreamButton.disabled = false
+    if (undoArchiveButton.dataset.projectId === id) undoArchiveButton.disabled = false
+    syncPendingArchiveControls(id)
     if (projectRows.has(`card:${id}`)) renderProjectsList()
   }
 }
@@ -8491,7 +9998,7 @@ async function runRefine() {
 
 async function runSuggestTitle() {
   const projectId = selectedProjectId
-  if (!projectId) return
+  if (!projectId || pendingArchives.has(projectId)) return
   suggestTitleButton.disabled = true
   renameStatus.textContent = 'Suggesting title...'
   try {
@@ -8508,7 +10015,7 @@ async function runSuggestTitle() {
       renameStatus.textContent = `Title suggestion failed: ${(error as Error).message}`
     }
   } finally {
-    suggestTitleButton.disabled = false
+    suggestTitleButton.disabled = isWorkstreamArchivePending()
   }
 }
 
@@ -9018,21 +10525,18 @@ labelWorkstreamsRetryButton.addEventListener('click', () => {
   void labelWorkstreamNames({ projectIds })
 })
 refineButton.addEventListener('click', () => void runRefine())
-let resumeConversationInFlight = false
 for (const container of [terminalConversations, terminalResumeMenu]) {
   container.addEventListener('click', async event => {
     if (!currentDetail || container.dataset.workstreamId !== currentDetail.project.id) return
     const button = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('.resume-conversation') : null
     const kind = button?.dataset.agentKind
-    if (resumeConversationInFlight || !button?.dataset.sessionId || (kind !== 'agy' && kind !== 'claude' && kind !== 'codex')) return
+    if (!button?.dataset.sessionId || (kind !== 'agy' && kind !== 'claude' && kind !== 'codex')) return
     terminalResumeMenu.hidePopover()
-    resumeConversationInFlight = true
     button.disabled = true
     try {
       await createTerminal(kind, button.dataset.sessionId)
     } finally {
-      resumeConversationInFlight = false
-      button.disabled = false
+      button.disabled = !canLaunch(kind)
     }
   })
 }
@@ -9064,18 +10568,52 @@ documentPendingBanner.addEventListener('click', (event) => {
   else if (action === 'dismiss') void dismissPendingAutoDraftInUi()
 })
 documentEditButton.addEventListener('click', () => {
-  if (currentWorkstreamDocument) {
+  if (currentWorkstreamDocument && !isWorkstreamArchivePending()) {
     documentStatus.textContent = ''
     showDocumentEditor(currentWorkstreamDocument)
   }
 })
 documentSaveButton.addEventListener('click', () => void saveWorkstreamDocument())
 documentCancelButton.addEventListener('click', () => {
+  if (documentDraftSuspendedManual && selectedProjectId) {
+    const rawManual = documentDraftSuspendedManual
+    documentDraftSuspendedManual = undefined
+    const restored: DocumentDraftState = currentWorkstreamDocument
+      ? rebaseManualDraftOntoDocument(rawManual, currentWorkstreamDocument).rebased
+      : { ...rawManual }
+    workstreamDrafts.setDocument(currentDraftHostKey(), selectedProjectId, restored)
+    showDocumentEditor(restored.document, undefined, { restoreDraft: restored, focus: true })
+    if (restored.conflictSections && Object.keys(restored.conflictSections).length > 0) {
+      documentStatus.textContent = 'Restored your manual draft. Compare the latest saved sections with your draft before saving.'
+    } else {
+      documentStatus.textContent = 'Restored your manual draft.'
+    }
+    return
+  }
   pendingWorkstreamDocument = null
   documentEditing = false
+  documentDraftBaseRevision = null
+  documentDraftBaseSections = null
+  documentDraftReview = undefined
+  documentDraftConflictRevision = undefined
+  documentDraftConflictSections = undefined
+  documentDraftSuspendedManual = undefined
+  if (selectedProjectId) workstreamDrafts.clearDocument(currentDraftHostKey(), selectedProjectId)
   documentStatus.textContent = ''
   renderWorkstreamDocument()
 })
+documentForm.addEventListener('focusin', (event) => {
+  const target = event.target
+  if (!(target instanceof HTMLTextAreaElement)) return
+  const match = target.id.match(/^document-section-input-(.+)$/)
+  if (match) documentDraftActiveField = match[1] as keyof WorkstreamDocumentSections
+  captureCurrentDocumentDraft()
+})
+documentForm.addEventListener('input', () => noteDocumentDraftEdited())
+for (const eventName of ['keyup', 'mouseup', 'select'] as const) {
+  documentForm.addEventListener(eventName, () => captureCurrentDocumentDraft())
+}
+documentForm.addEventListener('scroll', () => captureCurrentDocumentDraft(), true)
 // Preserve the highlighted sentence while the share button takes a pointer click.
 for (const source of [documentArticle, overviewChatHistory]) {
   source.addEventListener('mousedown', event => {
@@ -9092,7 +10630,11 @@ documentArticle.addEventListener('click', (event) => {
   if (target.closest('button[data-queue-open-question]')) prefillInvestigation(currentWorkstreamDocument?.sections.openQuestions ?? '')
   if (target.closest('[data-share-selection]')) reviewSelectedFinding(target.closest('section')?.querySelector('p') ?? null, currentWorkstreamDocument?.sections.findings ?? '')
 })
-overviewChatMode.addEventListener('change', renderOverviewChat)
+overviewChatMode.addEventListener('change', () => {
+  renderOverviewChat()
+  captureCurrentAskDraft()
+})
+overviewChatSection.addEventListener('change', () => captureCurrentAskDraft())
 workstreamsToggle.addEventListener('click', () => setWorkstreamListOpen(!appShell.classList.contains('sidebar-open')))
 sidebarReturnButton.addEventListener('click', () => setWorkstreamListOpen(false))
 overviewChatToggle.addEventListener('click', () => setKnowledgeOpen(!detailRoot.classList.contains('knowledge-open')))
@@ -9119,6 +10661,10 @@ document.addEventListener('keydown', (event) => {
   }
 })
 overviewChatSend.addEventListener('click', () => void sendOverviewChat())
+overviewChatQuestion.addEventListener('input', () => noteAskDraftEdited())
+for (const eventName of ['keyup', 'mouseup', 'select', 'scroll'] as const) {
+  overviewChatQuestion.addEventListener(eventName, () => captureCurrentAskDraft())
+}
 overviewChatQuestion.addEventListener('keydown', (event) => {
   if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
     event.preventDefault()
@@ -9203,11 +10749,10 @@ readerRecentRefresh.addEventListener('click', (event) => {
   if (selectedProjectId) void loadWorkstreamReadableFiles(selectedProjectId)
 })
 readerRecentList.addEventListener('click', (event) => {
-  const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button[data-recent-file-index]') : null
+  const target = event.target instanceof Element ? event.target.closest<HTMLButtonElement>('button[data-recent-file-path]') : null
   if (!target || !selectedProjectId) return
-  const index = Number(target.dataset.recentFileIndex)
-  const file = Number.isInteger(index) ? readerSuggestedFiles[index] : undefined
-  if (file) void openFileReader(file.path, selectedProjectId, activeTerminalId)
+  const filePath = target.dataset.recentFilePath
+  if (filePath) void openFileReader(filePath, selectedProjectId, activeTerminalId)
 })
 terminalHost.addEventListener('pointerdown', (event) => {
   if (event.button !== 2) return
@@ -9488,7 +11033,10 @@ fileReaderHtmlScripts.addEventListener('click', () => {
 fileReaderRefresh.addEventListener('click', () => {
   if (!readerFile || !readerWorkstreamId) return
   fileReaderPath.value = readerFile.path
-  readerTerminalId = readerLastOpenByWorkstream.get(readerWorkstreamId)?.terminalId ?? null
+  readerTerminalId = resolveWorkstreamTerminalId(
+    readerWorkstreamId,
+    readerLastOpenByWorkstream.get(readerWorkstreamId)?.terminalId,
+  ) ?? null
   void readReaderPath()
 })
 fileReaderKeep.addEventListener('click', () => {
@@ -9631,13 +11179,21 @@ keyboardHelpOpen.addEventListener('click', () => {
   openKeyboardHelp()
 })
 switcherDialog.addEventListener('close', () => {
+  switcherFrozenOrder = null
+  switcherUserMovedSelection = false
+  resetSwitcherFileSearch()
   if (!switcherSelecting) switcherReturnFocus?.focus()
   switcherSelecting = false
   switcherReturnFocus = null
 })
 switcherQuery.addEventListener('input', () => {
   switcherIndex = 0
-  renderSwitcher()
+  switcherUserMovedSelection = false
+  if (switcherScope === 'current') {
+    scheduleSwitcherFileSearch(switcherQuery.value)
+  } else {
+    renderSwitcher(false)
+  }
 })
 switcherQuery.addEventListener('keydown', (event) => {
   if (switcherScope === 'workstreams' && event.altKey && !event.ctrlKey && !event.metaKey) {
@@ -9656,11 +11212,17 @@ switcherQuery.addEventListener('keydown', (event) => {
     } else {
       return
     }
+    switcherFrozenOrder = buildQuickSwitchOrder({
+      sidebarProjectIds: projects.map((project) => project.id),
+      recentProjectIds: workstreamVisitTracker.recentIds(selectedProjectId),
+      currentProjectId: selectedProjectId,
+      limit: projects.length,
+    })
     renderSwitcher()
     const selectedIndex = switcherItems.findIndex((item) => item.kind === 'workstream' && item.id === target.id)
     if (selectedIndex >= 0) {
       switcherIndex = selectedIndex
-      renderSwitcher()
+      renderSwitcher('index')
       switcherResults.querySelector<HTMLElement>('.switcher-row.active')?.scrollIntoView({ block: 'nearest' })
     }
     return
@@ -9668,11 +11230,34 @@ switcherQuery.addEventListener('keydown', (event) => {
   if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
     event.preventDefault()
     if (!switcherItems.length) return
+    switcherPendingEnter = null
+    switcherUserMovedSelection = true
     switcherIndex = (switcherIndex + (event.key === 'ArrowDown' ? 1 : -1) + switcherItems.length) % switcherItems.length
-    renderSwitcher()
+    renderSwitcher('index')
     switcherResults.querySelector<HTMLElement>('.switcher-row.active')?.scrollIntoView({ block: 'nearest' })
   } else if (event.key === 'Enter') {
     event.preventDefault()
+    const query = switcherQuery.value.trim()
+    if (
+      switcherScope === 'current'
+      && query
+      && !switcherUserMovedSelection
+      && selectedProjectId
+      && (switcherFileSearchLoading || switcherFileSearchTimer !== null || (switcherFileSearchCompletedQuery !== query && !switcherFileSearchFallbackLocal))
+    ) {
+      if (!switcherFileSearchLoading && switcherFileSearchTimer === null) {
+        scheduleSwitcherFileSearch(query)
+      }
+      switcherPendingEnter = {
+        openGeneration: switcherOpenGeneration,
+        searchGeneration: switcherFileSearchGeneration,
+        workstreamId: selectedProjectId,
+        query,
+      }
+      switcherFileSearchFlush?.()
+      return
+    }
+    switcherPendingEnter = null
     void chooseSwitcherTarget(switcherIndex)
   }
 })
@@ -9680,7 +11265,10 @@ switcherResults.addEventListener('click', (event) => {
   const target = event.target
   if (!(target instanceof Element)) return
   const row = target.closest<HTMLButtonElement>('button[data-switcher-index]')
-  if (row?.dataset.switcherIndex) void chooseSwitcherTarget(Number(row.dataset.switcherIndex))
+  if (row?.dataset.switcherIndex) {
+    switcherPendingEnter = null
+    void chooseSwitcherTarget(Number(row.dataset.switcherIndex))
+  }
 })
 document.addEventListener('keydown', (event) => {
   if (event.key === 'F1' && !event.altKey && !event.ctrlKey && !event.metaKey) {
@@ -9706,6 +11294,20 @@ document.addEventListener('keydown', (event) => {
     event.preventDefault()
     event.stopPropagation()
     setReaderNotesOpen(!readerNotesOpen, !readerNotesOpen)
+    return
+  }
+  if (!event.altKey && event.shiftKey && (event.ctrlKey || event.metaKey) && key === 'b') {
+    if (document.querySelector('dialog[open]')) return
+    event.preventDefault()
+    event.stopPropagation()
+    void switchToPreviousWorkstream()
+    return
+  }
+  if (!event.altKey && event.shiftKey && (event.ctrlKey || event.metaKey) && key === 'j') {
+    if (document.querySelector('dialog[open]')) return
+    event.preventDefault()
+    event.stopPropagation()
+    void jumpToNextWaitingTerminal()
   }
 }, true)
 settingsToggle.addEventListener('click', () => {
@@ -10150,6 +11752,7 @@ async function boot() {
   try {
     if (await waitForSidecar()) {
       await checkHealth()
+      void refreshAgentAvailability()
       void loadAutoDocumentSettings()
       await syncWorkspaceUiStateFromSidecar(true)
       await loadExistingTerminals()

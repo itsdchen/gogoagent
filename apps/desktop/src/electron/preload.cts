@@ -4,9 +4,9 @@ import { Agent as HttpAgent, get as httpGet, request as httpRequest } from 'node
 import os from 'node:os'
 import path from 'node:path'
 import QRCode from 'qrcode'
-import type { LocalEditor } from './localEditors.js'
+import type { LocalEditor, LocalEditorOption } from './localEditors.js'
 import type { ProjectMovePreview, ProjectMoveProgress, ProjectMoveRequest, ProjectMoveResult } from '@gogoagent/shared'
-import type { AgentHarnessKind, AttentionItem, AutoDocumentSettings, CrossCheckDossierPreview, CrossCheckFindingsReport, DebugState, HealthResponse, HostSessionInfo, LinkedInvestigation, MessageSearchResponse, RemoteHostProfile, RepositoryState, SessionDetail, SidecarSnapshot, SupervisorHudDeepCheckState, TerminalDecision, TerminalDecisionReceipt, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamHandoffImportResult, WorkstreamImageFile, WorkstreamOverviewExcerpts, WorkstreamReadableFile, WorkstreamState, WorkstreamSupervisorHudState, WorkstreamReaderFile, WorkstreamTextFile, WorkspaceUiState, WorkspaceUiStatePatch } from '@gogoagent/shared'
+import type { AgentHarnessKind, AttentionItem, AutoDocumentSettings, CrossCheckDossierPreview, CrossCheckFindingsReport, DebugState, HealthResponse, HostSessionInfo, LinkedInvestigation, MessageSearchResponse, RemoteHostProfile, RepositoryState, SessionDetail, SidecarSnapshot, SupervisorHudDeepCheckState, TerminalDecision, TerminalDecisionReceipt, WorkstreamChatResponse, WorkstreamDocument, WorkstreamDocumentSections, WorkstreamFileSearchResponse, WorkstreamHandoffImportResult, WorkstreamImageFile, WorkstreamOverviewExcerpts, WorkstreamReadableFile, WorkstreamState, WorkstreamSupervisorHudState, WorkstreamReaderFile, WorkstreamTextFile, WorkspaceUiState, WorkspaceUiStatePatch } from '@gogoagent/shared'
 
 type PreloadReaderFile =
   | WorkstreamTextFile
@@ -450,7 +450,7 @@ contextBridge.exposeInMainWorld('gogoagent', {
       return response.projects
     },
     get: getProjectDetail,
-    listEditors: () => ipcRenderer.invoke('gogoagent:editors:list') as Promise<LocalEditor[]>,
+    listEditors: () => ipcRenderer.invoke('gogoagent:editors:list') as Promise<LocalEditorOption[]>,
     openInEditor: async (projectId: string, editor: LocalEditor) => {
       if (process.env.GOGOAGENT_REMOTE_ATTACH === '1') throw new Error('Only local folders can be opened.')
       let repoRoot: string | undefined
@@ -544,6 +544,11 @@ contextBridge.exposeInMainWorld('gogoagent', {
       const response = await requestJson<{ files: WorkstreamReadableFile[]; partial?: boolean }>(`/workstreams/${encodeURIComponent(id)}/readable-files`)
       return { files: response.files, partial: Boolean(response.partial) }
     },
+    searchFiles: async (id: string, query: string, limit?: number) => {
+      const params = new URLSearchParams({ q: query })
+      if (typeof limit === 'number' && Number.isFinite(limit)) params.set('limit', String(limit))
+      return requestJson<WorkstreamFileSearchResponse>(`/workstreams/${encodeURIComponent(id)}/search-files?${params.toString()}`)
+    },
     getOverviewExcerpts: (id: string, since?: string) => {
       const suffix = since ? `?since=${encodeURIComponent(since)}` : ''
       return requestJson<WorkstreamOverviewExcerpts>(`/workstreams/${encodeURIComponent(id)}/overview-excerpts${suffix}`)
@@ -591,6 +596,7 @@ contextBridge.exposeInMainWorld('gogoagent', {
       requestJson<import('@gogoagent/shared').RefineJobStatus>(`/lessons/refine/status/${encodeURIComponent(jobId)}`),
   },
   terminals: {
+    availableAgents: () => requestJson<AgentHarnessKind[] | null>('/terminals/available-agents'),
     create: (input: { kind?: TerminalKind; cwd?: string; title?: string; task?: string; branchFrom?: string; handoff?: string; directoryContextReviewed?: boolean; reviewedContext?: string; workstreamId?: string; gitBranch?: string; resumeSessionId?: string; cols?: number; rows?: number }) =>
       requestJson<TerminalSessionRecord>('/terminals', { method: 'POST', body: input }),
     list: async () => {

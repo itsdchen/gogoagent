@@ -1,4 +1,10 @@
-import type { HealthResponse, Project, WorkstreamView } from '@gogoagent/shared'
+import type {
+  HealthResponse,
+  Project,
+  WorkstreamDocument,
+  WorkstreamDocumentSections,
+  WorkstreamView,
+} from '@gogoagent/shared'
 
 const PROJECT_REFRESH_ACTIVITY_PATTERN = /title|Renamed|terminal|Updated|Imported|Auto-updated|Staged|Deep check|Cross-check/i
 
@@ -216,4 +222,294 @@ export class HealthPollTracker {
       recovered: false,
     }
   }
+}
+
+export interface ArchiveUndoEntry {
+  seq: number
+  project: Project
+}
+
+export class ArchiveUndoTracker {
+  private nextSeq = 1
+  private entries: ArchiveUndoEntry[] = []
+
+  beginArchive(): number {
+    return this.nextSeq++
+  }
+
+  completeArchive(seq: number, project: Project): Project | null {
+    this.entries = this.entries.filter((entry) => entry.project.id !== project.id)
+    this.entries.push({ seq, project })
+    this.entries.sort((a, b) => a.seq - b.seq)
+    return this.current()
+  }
+
+  failArchive(seq: number): Project | null {
+    this.entries = this.entries.filter((entry) => entry.seq !== seq)
+    return this.current()
+  }
+
+  markRestored(projectId: string): Project | null {
+    this.entries = this.entries.filter((entry) => entry.project.id !== projectId)
+    return this.current()
+  }
+
+  current(): Project | null {
+    return this.entries.length ? this.entries[this.entries.length - 1].project : null
+  }
+
+  clear(): void {
+    this.entries = []
+  }
+}
+
+export class WorkstreamVisitTracker {
+  private history: string[] = []
+
+  recordVisit(workstreamId: string): void {
+    if (!workstreamId) return
+    this.history = [workstreamId, ...this.history.filter((id) => id !== workstreamId)]
+  }
+
+  previousTarget(currentId: string | null, isEligible: (id: string) => boolean): string | null {
+    for (const id of this.history) {
+      if (id === currentId) continue
+      if (isEligible(id)) return id
+    }
+    return null
+  }
+
+  recentIds(excludeId?: string | null): string[] {
+    if (!excludeId) return [...this.history]
+    return this.history.filter((id) => id !== excludeId)
+  }
+
+  clear(): void {
+    this.history = []
+  }
+}
+
+export function buildQuickSwitchOrder(options: {
+  sidebarProjectIds: string[]
+  recentProjectIds: string[]
+  currentProjectId: string | null
+  limit?: number
+}): string[] {
+  const { sidebarProjectIds, recentProjectIds, currentProjectId, limit = 20 } = options
+  const available = new Set(sidebarProjectIds)
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const id of recentProjectIds) {
+    if (id === currentProjectId || !available.has(id) || seen.has(id)) continue
+    seen.add(id)
+    result.push(id)
+  }
+  for (const id of sidebarProjectIds) {
+    if (seen.has(id)) continue
+    seen.add(id)
+    result.push(id)
+  }
+  return result.slice(0, limit)
+}
+
+export interface WaitingWorkstreamEntry {
+  workstreamId: string
+  terminalIds: string[]
+  waitingTerminalIds: string[]
+}
+
+export interface WaitingJumpTarget {
+  workstreamId: string
+  terminalId: string
+}
+
+export function findNextWaitingTarget(options: {
+  entries: WaitingWorkstreamEntry[]
+  currentWorkstreamId: string | null
+  currentTerminalId: string | null
+  currentViewIsTerminal: boolean
+}): WaitingJumpTarget | null {
+  const { entries, currentWorkstreamId, currentTerminalId, currentViewIsTerminal } = options
+  if (!entries.length) return null
+
+  const candidates: WaitingJumpTarget[] = []
+  const currentIndex = currentWorkstreamId
+    ? entries.findIndex((entry) => entry.workstreamId === currentWorkstreamId)
+    : -1
+
+  if (currentIndex < 0) {
+    for (const entry of entries) {
+      for (const terminalId of entry.waitingTerminalIds) {
+        candidates.push({ workstreamId: entry.workstreamId, terminalId })
+      }
+    }
+    return candidates[0] ?? null
+  }
+
+  const currentEntry = entries[currentIndex]
+  const waitingSet = new Set(currentEntry.waitingTerminalIds)
+  const trailingSameWorkstream: WaitingJumpTarget[] = []
+
+  if (currentViewIsTerminal && currentTerminalId) {
+    const orderedIds = currentEntry.terminalIds.length
+      ? currentEntry.terminalIds
+      : currentEntry.waitingTerminalIds
+    const curTermIdx = orderedIds.indexOf(currentTerminalId)
+    if (curTermIdx >= 0) {
+      for (let i = curTermIdx + 1; i < orderedIds.length; i += 1) {
+        if (waitingSet.has(orderedIds[i])) {
+          candidates.push({ workstreamId: currentEntry.workstreamId, terminalId: orderedIds[i] })
+        }
+      }
+      for (let i = 0; i < curTermIdx; i += 1) {
+        if (waitingSet.has(orderedIds[i])) {
+          trailingSameWorkstream.push({ workstreamId: currentEntry.workstreamId, terminalId: orderedIds[i] })
+        }
+      }
+    } else {
+      for (const terminalId of currentEntry.waitingTerminalIds) {
+        if (terminalId !== currentTerminalId) {
+          candidates.push({ workstreamId: currentEntry.workstreamId, terminalId })
+        }
+      }
+    }
+  } else {
+    for (const terminalId of currentEntry.waitingTerminalIds) {
+      candidates.push({ workstreamId: currentEntry.workstreamId, terminalId })
+    }
+  }
+
+  for (let i = currentIndex + 1; i < entries.length; i += 1) {
+    for (const terminalId of entries[i].waitingTerminalIds) {
+      candidates.push({ workstreamId: entries[i].workstreamId, terminalId })
+    }
+  }
+  for (let i = 0; i < currentIndex; i += 1) {
+    for (const terminalId of entries[i].waitingTerminalIds) {
+      candidates.push({ workstreamId: entries[i].workstreamId, terminalId })
+    }
+  }
+  candidates.push(...trailingSameWorkstream)
+
+  return candidates[0] ?? null
+}
+
+export interface TextFieldSelection {
+  start: number
+  end: number
+  scrollTop: number
+}
+
+export interface AskDraftState {
+  text: string
+  mode: 'answer' | 'rewrite'
+  section: keyof WorkstreamDocumentSections
+  drawerOpen: boolean
+  selection: TextFieldSelection
+  generation: number
+}
+
+export interface DocumentDraftReviewMeta {
+  section: keyof WorkstreamDocumentSections
+  original: string
+  sourceKey?: string
+  initialProposal?: string
+}
+
+export interface DocumentDraftSnapshot {
+  document: WorkstreamDocument
+  baseRevision: number
+  baseSections: WorkstreamDocumentSections
+  draftVersion: number
+  review?: DocumentDraftReviewMeta
+  sections: WorkstreamDocumentSections
+  activeField: keyof WorkstreamDocumentSections
+  selections: Partial<Record<keyof WorkstreamDocumentSections, TextFieldSelection>>
+  pageScrollTop: number
+  conflictRevision?: number
+  conflictSections?: Partial<Record<keyof WorkstreamDocumentSections, string>>
+}
+
+export interface DocumentDraftState extends DocumentDraftSnapshot {
+  suspendedManualDraft?: DocumentDraftSnapshot
+}
+
+export interface WorkstreamPlaceSnapshot {
+  view: 'overview' | 'terminal' | 'reader' | 'activity'
+  focusTarget: 'ask' | 'document' | 'terminal' | 'reader' | 'view-tab' | 'none'
+  documentField?: keyof WorkstreamDocumentSections
+  terminalId?: string | null
+  askDrawerOpen?: boolean
+}
+
+export class WorkstreamDraftStore {
+  private readonly askDrafts = new Map<string, AskDraftState>()
+  private readonly documentDrafts = new Map<string, DocumentDraftState>()
+  private readonly placeSnapshots = new Map<string, WorkstreamPlaceSnapshot>()
+
+  private key(hostKey: string, workstreamId: string): string {
+    return `${hostKey}::${workstreamId}`
+  }
+
+  getAsk(hostKey: string, workstreamId: string): AskDraftState | undefined {
+    return this.askDrafts.get(this.key(hostKey, workstreamId))
+  }
+
+  setAsk(hostKey: string, workstreamId: string, draft: AskDraftState): void {
+    this.askDrafts.set(this.key(hostKey, workstreamId), draft)
+  }
+
+  clearAsk(hostKey: string, workstreamId: string): void {
+    this.askDrafts.delete(this.key(hostKey, workstreamId))
+  }
+
+  hasAskDraftText(hostKey: string, workstreamId: string): boolean {
+    const draft = this.getAsk(hostKey, workstreamId)
+    return Boolean(draft && draft.text.trim().length > 0)
+  }
+
+  getDocument(hostKey: string, workstreamId: string): DocumentDraftState | undefined {
+    return this.documentDrafts.get(this.key(hostKey, workstreamId))
+  }
+
+  setDocument(hostKey: string, workstreamId: string, draft: DocumentDraftState): void {
+    this.documentDrafts.set(this.key(hostKey, workstreamId), draft)
+  }
+
+  clearDocument(hostKey: string, workstreamId: string): void {
+    this.documentDrafts.delete(this.key(hostKey, workstreamId))
+  }
+
+  hasDocumentDraft(hostKey: string, workstreamId: string): boolean {
+    return this.documentDrafts.has(this.key(hostKey, workstreamId))
+  }
+
+  getPlace(hostKey: string, workstreamId: string): WorkstreamPlaceSnapshot | undefined {
+    return this.placeSnapshots.get(this.key(hostKey, workstreamId))
+  }
+
+  setPlace(hostKey: string, workstreamId: string, place: WorkstreamPlaceSnapshot): void {
+    this.placeSnapshots.set(this.key(hostKey, workstreamId), place)
+  }
+}
+
+export function scoreWorkstreamFileMatch(query: string, name: string, displayPath: string): number {
+  const normalizedQuery = query.trim().toLowerCase().replace(/\\/g, '/').replace(/^\.\//, '')
+  if (!normalizedQuery) return 0
+  const nameLower = name.toLowerCase()
+  const displayLower = displayPath.toLowerCase().replace(/\\/g, '/')
+  const terms = normalizedQuery.split(/\s+/).filter(Boolean)
+  if (!terms.length) return 0
+  for (const term of terms) {
+    if (!displayLower.includes(term) && !nameLower.includes(term)) return 0
+  }
+  if (nameLower === normalizedQuery || displayLower === normalizedQuery) return 600
+  const stem = nameLower.replace(/\.[^.]+$/, '')
+  if (stem && stem === normalizedQuery) return 520
+  if (nameLower.startsWith(normalizedQuery)) return 440
+  if (displayLower.endsWith(`/${normalizedQuery}`)) return 380
+  if (terms.every((term) => nameLower.includes(term))) return 320
+  if (displayLower.startsWith(normalizedQuery)) return 240
+  if (displayLower.includes(normalizedQuery)) return 180
+  return 120
 }

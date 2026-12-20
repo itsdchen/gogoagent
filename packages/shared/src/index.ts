@@ -586,12 +586,24 @@ export type WorkstreamReadableFileSource =
   | 'agent_written'
   | 'agent_read'
   | 'terminal_mention'
+  | 'saved'
+  | 'indexed'
 
 export interface WorkstreamReadableFile extends WorkstreamFileInfo {
   displayPath: string
   name: string
   kind: WorkstreamReaderFile['kind']
   source: WorkstreamReadableFileSource
+}
+
+export interface WorkstreamFileSearchResult extends WorkstreamReadableFile {
+  saved?: boolean
+}
+
+export interface WorkstreamFileSearchResponse {
+  query: string
+  files: WorkstreamFileSearchResult[]
+  partial?: boolean
 }
 
 export interface OverviewDigestExcerpt {

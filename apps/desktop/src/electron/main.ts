@@ -6,7 +6,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { ProjectMovePreview, ProjectMoveProgress, ProjectMoveResult } from '@gogoagent/shared'
-import { findLocalEditors, openLocalEditor, type LocalEditor } from './localEditors.js'
+import { editors, findLocalEditors, openLocalEditor, type LocalEditor } from './localEditors.js'
 import {
   getCurrentHostSessionInfo,
   listRemoteHostProfiles,
@@ -128,7 +128,10 @@ ipcMain.handle(SELECT_DIRECTORY_CHANNEL, async (event, defaultPath?: unknown) =>
 })
 
 const localEditors = findLocalEditors()
-ipcMain.handle('gogoagent:editors:list', async () => [...(await localEditors).keys()])
+ipcMain.handle('gogoagent:editors:list', async () => {
+  const launchers = await localEditors
+  return editors.map(({ name }) => ({ name, available: launchers.has(name) }))
+})
 ipcMain.handle('gogoagent:editors:open', async (event, editor: LocalEditor, directory: unknown) => {
   const launcher = (await localEditors).get(editor)
   if (event.senderFrame !== event.sender.mainFrame || !launcher || typeof directory !== 'string') {

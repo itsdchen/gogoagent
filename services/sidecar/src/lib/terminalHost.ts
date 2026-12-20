@@ -1,6 +1,8 @@
+import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { promisify } from 'node:util'
 import * as pty from 'node-pty'
 import type { TerminalContextStatus } from '@gogoagent/shared'
 import { canonicalDirectory } from './directoryFindings.js'
@@ -151,6 +153,35 @@ function resolveAgentShell(userShell: string) {
     return { shell: fallback, shellName: path.basename(fallback), quoteArg: shellArgPosix }
   }
   return { shell: userShell, shellName, quoteArg: shellArgPosix }
+}
+
+// Check the login shell used by makeTerminalCommand. Its PATH can differ
+// from the sidecar's, especially on macOS and over SSH. Never start an agent.
+export async function availableTerminalAgents() {
+  const { shell, shellName } = resolveAgentShell(process.env.SHELL || '/bin/bash')
+  if (shellName !== 'fish' && !isPosixShellName(shellName)) return null
+  const agents = ['claude', 'codex', 'agy'] as const
+  const checks = agents.map(kind => {
+    if (shellName === 'fish') return `type -q ${kind}; and echo gogoagent:${kind}`
+    // command -v can also report non-executable files. Accept a shell
+    // function (reported by name) or an executable file.
+    return `
+      agent_path=$(command -v ${kind}) || agent_path=''
+      if [ "$agent_path" = ${kind} ] || { [ -f "$agent_path" ] && [ -x "$agent_path" ]; }; then
+        echo gogoagent:${kind}
+      fi`
+  })
+  // Ignore profile chatter and distinguish an incomplete probe from no installs.
+  const script = ['echo', ...checks, 'echo gogoagent:done'].join('\n')
+  try {
+    const { stdout } = await promisify(execFile)(shell, ['-lc', script], {
+      cwd: os.homedir(), timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 64 * 1024,
+    })
+    const lines = new Set(stdout.split(/\r?\n/))
+    return lines.has('gogoagent:done') ? agents.filter(kind => lines.has(`gogoagent:${kind}`)) : null
+  } catch {
+    return null
+  }
 }
 
 function sanitizeHeaderField(value: string) {

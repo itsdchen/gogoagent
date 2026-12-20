@@ -20,7 +20,9 @@ Green means running, amber means waiting for input, and gray means inactive.
 Click an amber dot to jump to the prompt.
 
 Click **IDE** beside **+ Terminal** to open a local workstream's folder
-in VS Code or Antigravity. You can also right-click the workstream in the sidebar.
+in VS Code, Cursor, or Antigravity. You can also right-click the workstream in the sidebar.
+Missing IDEs and agent commands appear grayed out. For remote workstreams,
+gogoagent checks agent commands on the remote machine.
 
 Open images in **Reader** from the recent files list, or Ctrl-click a file
 path in Terminal (Cmd-click on macOS). Click the image to toggle actual size.
@@ -53,6 +55,8 @@ terminal log. Expand a step to ask Codex a question while the approval stays pen
 Check the Overview tab for decisions and next steps. In Terminal, the buttons
 beside **+ Terminal** resume each agent’s latest saved conversation. Choose
 **Earlier** for older sessions. If a tab is open, use the **Resume** menu.
+Resume opens the saved conversation directly. To add context, open the
+active tab’s menu and choose **Paste context**.
 
 ![Resume Antigravity, Codex, or Claude beside the button for a new terminal.](./docs/screenshots/resume.png)
 
